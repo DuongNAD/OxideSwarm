@@ -852,21 +852,71 @@ pub(super) async fn run_submit_with_secret(
     .await
 }
 
-async fn run_submit_with_secret_inner(
-    args: SubmitArgs,
-    config_file: Option<ConfigFile>,
-    secret_opts: SecretOpts,
-) -> ExitCode {
+struct PreparedSubmitFiles {
+    is_compile: bool,
+    inputs: crate::blobs::PreparedInputs,
+    workspace_ref: Option<rusty_grid_core::task::WorkspaceRef>,
+    workspace_scan: Option<crate::blobs::WorkspaceScan>,
+    output_globs: Vec<String>,
+}
+
+struct SubmitMasterTarget<'a> {
+    master_addr: &'a str,
+    secret: Option<&'a rusty_grid_core::cluster_auth::ClusterSecret>,
+    had_secret: bool,
+}
+
+#[derive(Default)]
+struct LiveStreamStats {
+    clean: bool,
+    stdout_bytes: usize,
+    stderr_bytes: usize,
+}
+
+enum FollowStreamOutcome {
+    Immediate(ClientResponse),
+    Poll {
+        submitted_id: rusty_grid_core::task::TaskId,
+        deadline: std::time::Instant,
+        ctrl_c_rx: tokio::sync::watch::Receiver<bool>,
+        live_stats: LiveStreamStats,
+    },
+}
+
+struct CompletedTaskContext<'a> {
+    args: &'a SubmitArgs,
+    target: &'a SubmitMasterTarget<'a>,
+    placement: &'a Placement,
+    is_compile: bool,
+    submit_started: std::time::Instant,
+    verify_template: Option<Task>,
+    upload: Option<crate::blobs::UploadReport>,
+    live_stats: LiveStreamStats,
+}
+
+struct CompletedTaskArtifacts {
+    worker_name: Option<String>,
+    saved_outputs: Option<Vec<PathBuf>>,
+    download_failed: bool,
+    summary: crate::run_summary::RunSummary,
+    verify_outcome: Option<Result<crate::verify::Report, String>>,
+    saved_artifacts: Option<Vec<PathBuf>>,
+    artifact_save_error: Option<String>,
+}
+
+fn prepare_submit_spec_and_matrix(
+    args: &SubmitArgs,
+) -> Result<(TaskSpec, Placement, Option<Vec<crate::matrix::MatrixCell>>), ExitCode> {
     // Everything wrong with the arguments is reported before connecting.
-    let (spec, placement) = match build_task_spec(&args).and_then(|spec| {
-        let mut placement = build_placement(&args)?;
+    let (spec, placement) = match build_task_spec(args).and_then(|spec| {
+        let mut placement = build_placement(args)?;
         apply_default_spec_placement(&spec, &mut placement);
         Ok((spec, placement))
     }) {
         Ok(built) => built,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
 
@@ -875,13 +925,13 @@ async fn run_submit_with_secret_inner(
     } else {
         if args.verify.is_some() {
             eprintln!("--matrix cannot be combined with --verify");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
         if args.output.is_some() {
             eprintln!(
                 "--matrix cannot be combined with -o/--output-asset; use --output and --output-dir"
             );
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
         let max_cells = args
             .max_matrix_cells
@@ -890,7 +940,7 @@ async fn run_submit_with_secret_inner(
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         };
         let allow_env = matches!(
@@ -901,11 +951,18 @@ async fn run_submit_with_secret_inner(
             Ok(cells) => Some(cells),
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         }
     };
 
+    Ok((spec, placement, matrix_cells))
+}
+
+fn prepare_submit_files_and_outputs(
+    args: &SubmitArgs,
+    spec: &TaskSpec,
+) -> Result<PreparedSubmitFiles, ExitCode> {
     // Inputs are hashed (and directories listed) before connecting, so a typo in a path never
     // reaches the master. When `--type compile` was given without `--source`, `args.inputs` was
     // already loaded into `TaskSpec::RustCompilation.source_files`.
@@ -917,7 +974,7 @@ async fn run_submit_with_secret_inner(
             Ok(inputs) => inputs,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         }
     };
@@ -947,7 +1004,7 @@ async fn run_submit_with_secret_inner(
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("{e}");
-                        return ExitCode::FAILURE;
+                        return Err(ExitCode::FAILURE);
                     }
                 };
                 for skipped in &scan.prepared.skipped {
@@ -971,7 +1028,7 @@ async fn run_submit_with_secret_inner(
     let mut output_globs = if !args.outputs.is_empty() {
         if let Err(e) = rusty_grid_core::blob::validate_output_patterns(&args.outputs) {
             eprintln!("--output: {e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
         args.outputs.clone()
     } else {
@@ -979,13 +1036,13 @@ async fn run_submit_with_secret_inner(
     };
     if args.cache && args.verify.is_some() {
         eprintln!("--cache cannot be combined with --verify: verification runs replicas directly on workers");
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
     if args.cache && workspace_ref.as_ref().is_some_and(|ws| ws.source.is_none()) {
         eprintln!(
             "action cache (--cache) cannot be used with an unsynced persistent workspace (--no-sync)"
         );
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
     if args.cache
         && args.inputs.is_empty()
@@ -994,7 +1051,7 @@ async fn run_submit_with_secret_inner(
         eprintln!(
             "action cache (--cache) requires at least one declared input (--input or a synced --workspace)"
         );
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
     if let Some(replicas) = args.verify {
         if let Err(e) = crate::verify::check_options(
@@ -1004,7 +1061,7 @@ async fn run_submit_with_secret_inner(
             args.worker.is_some(),
         ) {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
         if let Some(file) = &args.verify_file {
             if !output_globs.contains(file) {
@@ -1024,8 +1081,892 @@ async fn run_submit_with_secret_inner(
             "--input and --output work with command and shell tasks, not --type {}",
             args.task_type
         );
+        return Err(ExitCode::FAILURE);
+    }
+
+    Ok(PreparedSubmitFiles {
+        is_compile,
+        inputs,
+        workspace_ref,
+        workspace_scan,
+        output_globs,
+    })
+}
+
+async fn warn_submit_preflight_workers(
+    transport: &mut MessageTransport<GridStream>,
+    target: &SubmitMasterTarget<'_>,
+    spec: &TaskSpec,
+    placement: &Placement,
+    workspace_ref: Option<&rusty_grid_core::task::WorkspaceRef>,
+    is_gpu: bool,
+    vram_mb: Option<u64>,
+) {
+    let requires_blender = matches!(
+        spec,
+        TaskSpec::AutoRig(rig)
+            if rig
+                .preferred_provider
+                .as_deref()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("blender"))
+    );
+    let preflight_vram_mb = preflight_required_vram_mb(spec, is_gpu, vram_mb);
+
+    // A constrained or workspace task nobody can take would wait silently; say so (it is still
+    // submitted, a matching worker may connect later).
+    if !placement.is_empty()
+        || workspace_ref.is_some()
+        || preflight_vram_mb.is_some()
+        || requires_blender
+    {
+        if let Some(workers) = fetch_workers(transport, target.master_addr, target.had_secret).await
+        {
+            if workspace_ref.is_some()
+                && !workers
+                    .iter()
+                    .any(|w| listed_as_connected(w) && listed_supports_workspaces(w))
+            {
+                eprintln!(
+                    "Warning: no connected worker supports workspaces yet; the task will wait"
+                );
+            }
+            if !placement.is_empty()
+                && !workers
+                    .iter()
+                    .any(|w| listed_as_connected(w) && placement.matches_listed(w))
+            {
+                eprintln!(
+                    "Warning: no connected worker matches the placement constraints ({placement}); the task waits in the queue until one does"
+                );
+            }
+            if let Some(req_vram) = preflight_vram_mb {
+                if !any_connected_worker_satisfies_vram(&workers, req_vram) {
+                    eprintln!(
+                        "Warning: no connected GPU worker advertises >= {req_vram} MB VRAM; the task waits in the queue until one does"
+                    );
+                }
+            }
+            if requires_blender && !any_connected_worker_has_blender(&workers) {
+                eprintln!(
+                    "Warning: no connected worker has Blender available; the task waits in the queue until one does"
+                );
+            }
+        }
+    }
+}
+
+async fn upload_submit_blobs(
+    args: &SubmitArgs,
+    workspace_scan: Option<&crate::blobs::WorkspaceScan>,
+    inputs: &crate::blobs::PreparedInputs,
+    target: &SubmitMasterTarget<'_>,
+) -> Result<Option<crate::blobs::UploadReport>, ExitCode> {
+    // Only the input blobs the master lacks are sent, on a connection of their own.
+    if let Some(scan) = workspace_scan {
+        let uploaded =
+            match crate::blobs::BlobConnection::connect(target.master_addr, target.secret).await {
+                Ok(connection) => crate::blobs::upload_inputs(&connection, &scan.prepared).await,
+                Err(e) => Err(e.to_string()),
+            };
+        match uploaded {
+            Ok(report) => {
+                if scan.prepared.skipped.is_empty() {
+                    eprintln!(
+                        "Workspace '{}': {} files ({}); sent {} of {} blobs ({}), {} already on the master",
+                        args.workspace.as_deref().unwrap_or(""),
+                        scan.prepared.files,
+                        rusty_grid_worker::staging::human_bytes(scan.prepared.bytes),
+                        report.uploaded,
+                        report.blobs,
+                        rusty_grid_worker::staging::human_bytes(report.bytes),
+                        report.blobs - report.uploaded
+                    );
+                } else {
+                    eprintln!(
+                        "Workspace '{}': {} files ({}), {} skipped ({}); sent {} of {} blobs ({}), {} already on the master",
+                        args.workspace.as_deref().unwrap_or(""),
+                        scan.prepared.files,
+                        rusty_grid_worker::staging::human_bytes(scan.prepared.bytes),
+                        scan.prepared.skipped.len(),
+                        scan.prepared.skipped.join("; "),
+                        report.uploaded,
+                        report.blobs,
+                        rusty_grid_worker::staging::human_bytes(report.bytes),
+                        report.blobs - report.uploaded
+                    );
+                }
+                Ok(Some(report))
+            }
+            Err(e) => {
+                eprintln!("Uploading the workspace files failed: {e}");
+                Err(ExitCode::FAILURE)
+            }
+        }
+    } else if inputs.inputs.is_empty() {
+        Ok(None)
+    } else {
+        let uploaded =
+            match crate::blobs::BlobConnection::connect(target.master_addr, target.secret).await {
+                Ok(connection) => crate::blobs::upload_inputs(&connection, inputs).await,
+                Err(e) => Err(e.to_string()),
+            };
+        match uploaded {
+            Ok(report) => {
+                eprintln!(
+                    "Inputs: {} files ({}); sent {} of {} blobs ({}), {} already on the master",
+                    inputs.files,
+                    rusty_grid_worker::staging::human_bytes(inputs.bytes),
+                    report.uploaded,
+                    report.blobs,
+                    rusty_grid_worker::staging::human_bytes(report.bytes),
+                    report.blobs - report.uploaded
+                );
+                Ok(Some(report))
+            }
+            Err(e) => {
+                eprintln!("Uploading the input files failed: {e}");
+                Err(ExitCode::FAILURE)
+            }
+        }
+    }
+}
+
+async fn run_follow_live_stream(
+    args: &SubmitArgs,
+    target: &SubmitMasterTarget<'_>,
+    transport: &mut MessageTransport<GridStream>,
+    task: Task,
+    wait_secs: u64,
+) -> Result<FollowStreamOutcome, ExitCode> {
+    // Race-free streaming submission (design 0109 D4):
+    // 1. Submit with `wait: false` to obtain `TaskSubmitted { task_id }`.
+    // 2. Open a companion `SubscribeTaskOutput { follow: true }` connection immediately.
+    // 3. Fetch final `GetTaskResult` once the stream ends (or on fallback).
+    // `Ctrl+C` sends best-effort `CancelTask` and exits with code 130.
+    let submit_msg = ClientMessage::SubmitTask { task, wait: false };
+    let initial = exchange(
+        transport,
+        target.master_addr,
+        target.had_secret,
+        &submit_msg,
+        "Failed to send task to Master",
+    )
+    .await?;
+    let submitted_id = match initial {
+        ClientResponse::TaskSubmitted {
+            task_id: submitted_id,
+        } => submitted_id,
+        other => return Ok(FollowStreamOutcome::Immediate(other)),
+    };
+
+    let (ctrl_c_tx, ctrl_c_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = ctrl_c_tx.send(true);
+        }
+    });
+    let deadline = crate::matrix::safe_std_deadline(Duration::from_secs(wait_secs));
+    let mut emitter = super::logs::LiveChunkEmitter::new(submitted_id, args.json);
+    let stream_res = super::logs::stream_task_output_live(
+        target.master_addr,
+        target.secret,
+        submitted_id,
+        None,
+        true,
+        Some(deadline),
+        ctrl_c_rx.clone(),
+        &mut emitter,
+    )
+    .await;
+
+    let mut live_stream_clean = false;
+    match stream_res {
+        Ok(outcome) => {
+            if outcome.interrupted {
+                emitter.finish_decoders();
+                send_best_effort_cancel(transport, target.master_addr, target.secret, submitted_id)
+                    .await;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "cancelled",
+                            "task_id": submitted_id.to_string(),
+                        })
+                    );
+                } else {
+                    eprintln!("Interrupted; requested cancellation of task {submitted_id}");
+                }
+                return Err(ExitCode::from(super::logs::CTRL_C_EXIT_CODE));
+            }
+            if outcome.timed_out {
+                emitter.finish_decoders();
+                let msg = format!(
+                    "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
+                );
+                eprintln!("{msg}");
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "timeout",
+                            "task_id": submitted_id.to_string(),
+                            "error": msg,
+                        })
+                    );
+                }
+                return Err(ExitCode::FAILURE);
+            }
+            if let Some(ref err) = outcome.server_error {
+                if !args.json {
+                    eprintln!(
+                        "[oxideswarm] live output unavailable ({err}); waiting for task result"
+                    );
+                }
+            } else if outcome.received_chunks
+                && outcome.dropped_bytes == 0
+                && outcome.terminal_status.is_some()
+            {
+                live_stream_clean = true;
+            }
+        }
+        Err(e) => {
+            if !args.json {
+                eprintln!("[oxideswarm] live output stream ended ({e}); waiting for task result");
+            }
+        }
+    }
+    emitter.finish_decoders();
+
+    Ok(FollowStreamOutcome::Poll {
+        submitted_id,
+        deadline,
+        ctrl_c_rx,
+        live_stats: LiveStreamStats {
+            clean: live_stream_clean,
+            stdout_bytes: emitter.streamed_stdout_bytes,
+            stderr_bytes: emitter.streamed_stderr_bytes,
+        },
+    })
+}
+
+async fn poll_follow_task_result(
+    args: &SubmitArgs,
+    target: &SubmitMasterTarget<'_>,
+    transport: &mut MessageTransport<GridStream>,
+    submitted_id: rusty_grid_core::task::TaskId,
+    deadline: std::time::Instant,
+    wait_secs: u64,
+    mut ctrl_c_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<ClientResponse, ExitCode> {
+    // Poll `GetTaskResult` until terminal, still honoring `deadline` and `Ctrl+C`.
+    let get_result_msg = ClientMessage::GetTaskResult {
+        task_id: submitted_id,
+    };
+    let mut reconnected_once = false;
+    loop {
+        if *ctrl_c_rx.borrow() {
+            send_best_effort_cancel(transport, target.master_addr, target.secret, submitted_id)
+                .await;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "cancelled",
+                        "task_id": submitted_id.to_string(),
+                    })
+                );
+            } else {
+                eprintln!("Interrupted; requested cancellation of task {submitted_id}");
+            }
+            return Err(ExitCode::from(super::logs::CTRL_C_EXIT_CODE));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let msg =
+                format!("Timed out after {wait_secs}s waiting for task {submitted_id} to complete");
+            eprintln!("{msg}");
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "timeout",
+                        "task_id": submitted_id.to_string(),
+                        "error": msg,
+                    })
+                );
+            }
+            return Err(ExitCode::FAILURE);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let resp = tokio::select! {
+            biased;
+            _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => {
+                continue;
+            }
+            res = tokio::time::timeout(remaining, async {
+                match transport.send_msg(&get_result_msg).await {
+                    Ok(()) => match transport.recv_msg::<ClientResponse>().await {
+                        Ok(Some(r)) => Ok(r),
+                        Ok(None) => Err(GridError::ConnectionClosed),
+                        Err(e) => Err(GridError::from(e)),
+                    },
+                    Err(e) => Err(GridError::from(e)),
+                }
+            }) => match res {
+                Ok(inner) => inner,
+                Err(_) => {
+                    let msg = format!(
+                        "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
+                    );
+                    eprintln!("{msg}");
+                    if args.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "timeout",
+                                "task_id": submitted_id.to_string(),
+                                "error": msg,
+                            })
+                        );
+                    }
+                    return Err(ExitCode::FAILURE);
+                }
+            },
+        };
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                // A long live stream can let the idle submit socket time out (e.g.
+                // over QUIC/P2P); reconnect once before failing `GetTaskResult`.
+                if !reconnected_once {
+                    reconnected_once = true;
+                    let reconnect_rem =
+                        deadline.saturating_duration_since(std::time::Instant::now());
+                    if !reconnect_rem.is_zero() {
+                        let reconnect = tokio::select! {
+                            biased;
+                            _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => None,
+                            res = tokio::time::timeout(
+                                reconnect_rem,
+                                connect_master(target.master_addr, target.secret),
+                            ) => res.ok().and_then(Result::ok),
+                        };
+                        if *ctrl_c_rx.borrow() {
+                            continue;
+                        }
+                        if let Some(fresh) = reconnect {
+                            *transport = fresh;
+                            continue;
+                        }
+                    }
+                }
+                return Err(report_master_failure(
+                    target.master_addr,
+                    target.had_secret,
+                    "Failed to fetch task result",
+                    &e,
+                ));
+            }
+        };
+        match resp {
+            ClientResponse::TaskStatusInfo {
+                status,
+                state_name,
+                error,
+                ..
+            } => {
+                if status.is_terminal() {
+                    if args.json {
+                        let mut payload = serde_json::json!({
+                            "status": state_name,
+                            "task_id": submitted_id.to_string(),
+                        });
+                        if let Some(err) = error {
+                            payload["error"] = serde_json::Value::String(err);
+                        }
+                        println!("{payload}");
+                    } else if let Some(err) = error {
+                        eprintln!("Task {submitted_id} ended ({state_name}): {err}");
+                    } else {
+                        eprintln!("Task {submitted_id} ended ({state_name})");
+                    }
+                    return Err(if status == TaskStatus::Cancelled {
+                        ExitCode::from(super::logs::CTRL_C_EXIT_CODE)
+                    } else {
+                        ExitCode::FAILURE
+                    });
+                }
+                let sleep_for = Duration::from_millis(50)
+                    .min(deadline.saturating_duration_since(std::time::Instant::now()));
+                tokio::select! {
+                    biased;
+                    _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => {
+                        continue;
+                    }
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            }
+            terminal_or_err => return Ok(terminal_or_err),
+        }
+    }
+}
+
+async fn submit_and_wait_response(
+    args: &SubmitArgs,
+    target: &SubmitMasterTarget<'_>,
+    transport: &mut MessageTransport<GridStream>,
+    task: Task,
+    wait: bool,
+    wait_secs: u64,
+) -> Result<ClientResponse, ExitCode> {
+    let task_id = task.id;
+    let submit_msg = ClientMessage::SubmitTask { task, wait };
+    if wait {
+        if let Err(e) = transport.send_msg(&submit_msg).await {
+            return Err(report_master_failure(
+                target.master_addr,
+                target.had_secret,
+                "Failed to send task to Master",
+                &GridError::from(e),
+            ));
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(wait_secs),
+            transport.recv_msg::<ClientResponse>(),
+        )
+        .await
+        {
+            Ok(Ok(Some(response))) => Ok(response),
+            Ok(Ok(None)) => Err(report_master_failure(
+                target.master_addr,
+                target.had_secret,
+                "Master closed the connection before replying",
+                &GridError::ConnectionClosed,
+            )),
+            Ok(Err(e)) => Err(report_master_failure(
+                target.master_addr,
+                target.had_secret,
+                "Communication error with Master",
+                &GridError::from(e),
+            )),
+            Err(_) => {
+                let msg =
+                    format!("Timed out after {wait_secs}s waiting for task {task_id} to complete");
+                eprintln!("{msg}");
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "timeout",
+                            "task_id": task_id.to_string(),
+                            "error": msg,
+                        })
+                    );
+                }
+                Err(ExitCode::FAILURE)
+            }
+        }
+    } else {
+        exchange(
+            transport,
+            target.master_addr,
+            target.had_secret,
+            &submit_msg,
+            "Failed to send task to Master",
+        )
+        .await
+    }
+}
+
+async fn save_completed_task_assets_and_outputs(
+    args: &SubmitArgs,
+    target: &SubmitMasterTarget<'_>,
+    result: &rusty_grid_core::task::TaskResult,
+    is_compile: bool,
+    output_dir: &Path,
+) -> Result<(Option<Vec<PathBuf>>, bool), ExitCode> {
+    let asset_output_path = args.output.clone();
+
+    if let (Some(ref out_path), Some(ref asset_bytes)) = (&asset_output_path, &result.asset_bytes) {
+        if let Err(e) = validate_glb_header(asset_bytes.as_slice()) {
+            eprintln!("Asset validation failed before writing to disk: {e}");
+            return Err(ExitCode::FAILURE);
+        }
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!(
+                        "Failed to create output directory '{}': {e}",
+                        parent.display()
+                    );
+                    return Err(ExitCode::FAILURE);
+                }
+            }
+        }
+        if let Err(e) = std::fs::write(out_path, asset_bytes.as_slice()) {
+            eprintln!("Failed to write asset to '{}': {e}", out_path.display());
+            return Err(ExitCode::FAILURE);
+        }
+    }
+
+    let mut download_failed = false;
+    let saved_outputs = if result.outputs.is_empty() {
+        None
+    } else {
+        let downloaded =
+            match crate::blobs::BlobConnection::connect(target.master_addr, target.secret).await {
+                Ok(connection) => {
+                    crate::blobs::download_outputs(&connection, &result.outputs, output_dir).await
+                }
+                Err(e) => Err(e.to_string()),
+            };
+        match downloaded {
+            Ok(saved) => {
+                if is_compile && result.asset_bytes.is_none() {
+                    if let (Some(ref out_path), Some(first)) = (&asset_output_path, saved.first()) {
+                        if let Some(parent) = out_path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                        }
+                        if let Err(e) = std::fs::copy(first, out_path) {
+                            eprintln!(
+                                "Failed to write compiled output to '{}': {e}",
+                                out_path.display()
+                            );
+                            download_failed = true;
+                        }
+                    }
+                }
+                Some(saved)
+            }
+            Err(e) => {
+                eprintln!("Downloading the output files failed: {e}");
+                download_failed = true;
+                None
+            }
+        }
+    };
+
+    Ok((saved_outputs, download_failed))
+}
+
+fn render_completed_task_outcome(
+    args: &SubmitArgs,
+    task_id: rusty_grid_core::task::TaskId,
+    result: &rusty_grid_core::task::TaskResult,
+    output_dir: &Path,
+    upload: Option<crate::blobs::UploadReport>,
+    live_stats: &LiveStreamStats,
+    artifacts: CompletedTaskArtifacts,
+) -> ExitCode {
+    if args.json {
+        let mut value = serde_json::to_value(result).unwrap_or_default();
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "worker_name".to_string(),
+                serde_json::json!(artifacts.worker_name),
+            );
+            if let Some(ref saved) = artifacts.saved_artifacts {
+                let saved_strs: Vec<String> =
+                    saved.iter().map(|p| p.display().to_string()).collect();
+                obj.insert("saved_artifacts".to_string(), serde_json::json!(saved_strs));
+            }
+            if let Some(ref err) = artifacts.artifact_save_error {
+                obj.insert("artifact_save_error".to_string(), serde_json::json!(err));
+            }
+            match &artifacts.verify_outcome {
+                Some(Ok(report)) => {
+                    obj.insert("verify".to_string(), report.to_json());
+                }
+                Some(Err(e)) => {
+                    obj.insert(
+                        "verify".to_string(),
+                        serde_json::json!({"status": "error", "error": e}),
+                    );
+                }
+                None => {}
+            }
+            if let Some(ref saved) = artifacts.saved_outputs {
+                let saved_strs: Vec<String> =
+                    saved.iter().map(|p| p.display().to_string()).collect();
+                obj.insert("saved_outputs".to_string(), serde_json::json!(saved_strs));
+            }
+            if let Some(report) = upload {
+                obj.insert("input_upload".to_string(), serde_json::json!(report));
+            }
+            artifacts.summary.insert_json_fields(obj);
+        }
+        if args.follow {
+            println!("{}", serde_json::to_string(&value).unwrap());
+        } else {
+            println!("{}", serde_json::to_string_pretty(&value).unwrap());
+        }
+    } else {
+        if result.is_success() {
+            println!("Task {task_id} completed successfully.");
+        } else {
+            println!("Task {task_id} failed.");
+        }
+        match &artifacts.worker_name {
+            Some(name) => println!("Worker: {name} ({})", result.worker_id),
+            None => println!("Worker: {}", result.worker_id),
+        }
+        println!("Exit Code: {}", result.exit_code);
+        println!("Execution Time: {}ms", result.execution_time_ms);
+        println!("{}", artifacts.summary.tasks_line());
+        println!("{}", artifacts.summary.waited_line());
+        if result.cached {
+            println!("Cached: yes");
+        }
+        if let Some(ref saved) = artifacts.saved_artifacts {
+            println!(
+                "Artifacts ({} saved to {}):",
+                saved.len(),
+                output_dir.display()
+            );
+            for (artifact, path) in result.artifacts.iter().zip(saved.iter()) {
+                println!(
+                    "  - {} ({} bytes, sha256: {}) -> {}",
+                    artifact.path,
+                    artifact.size,
+                    artifact.sha256_hex(),
+                    path.display()
+                );
+            }
+        }
+        if let Some(ref saved) = artifacts.saved_outputs {
+            println!(
+                "Output files ({} saved to {}):",
+                saved.len(),
+                output_dir.display()
+            );
+            for (output, path) in result.outputs.iter().zip(saved.iter()) {
+                println!(
+                    "  - {} ({} bytes, blake3: {}) -> {}",
+                    output.path,
+                    output.size,
+                    output.id.short(),
+                    path.display()
+                );
+            }
+        }
+        let stdout_streamed_all =
+            live_stats.clean && live_stats.stdout_bytes == result.stdout.len();
+        let stderr_streamed_all =
+            live_stats.clean && live_stats.stderr_bytes == result.stderr.len();
+        if !stdout_streamed_all && !result.stdout.is_empty() {
+            println!("Stdout:\n{}", result.stdout_str().trim());
+        }
+        if !stderr_streamed_all && !result.stderr.is_empty() {
+            eprintln!("Stderr:\n{}", result.stderr_str().trim());
+        }
+        if let Some(ref error) = result.error {
+            eprintln!("Error: {error}");
+        }
+        if let Some(Ok(report)) = &artifacts.verify_outcome {
+            println!("{}", report.text());
+        }
+    }
+    if let Some(Err(e)) = &artifacts.verify_outcome {
+        eprintln!("Verification failed: {e}");
+    }
+    if let Some(err) = artifacts.artifact_save_error {
+        eprintln!("Failed to save output artifacts: {err}");
         return ExitCode::FAILURE;
     }
+    if artifacts.download_failed {
+        ExitCode::FAILURE
+    } else if result.is_success() {
+        match artifacts.verify_outcome {
+            Some(Ok(report)) if !report.verified() => {
+                ExitCode::from(crate::verify::MISMATCH_EXIT_CODE)
+            }
+            Some(Err(_)) => ExitCode::FAILURE,
+            _ => ExitCode::SUCCESS,
+        }
+    } else if result.exit_code != 0 {
+        super::exit_code_from_i32(result.exit_code)
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+async fn handle_completed_task_response(
+    transport: &mut MessageTransport<GridStream>,
+    task_id: rusty_grid_core::task::TaskId,
+    result: rusty_grid_core::task::TaskResult,
+    ctx: CompletedTaskContext<'_>,
+) -> ExitCode {
+    let worker_name = fetch_workers(transport, ctx.target.master_addr, ctx.target.had_secret)
+        .await
+        .and_then(|workers| listed_worker_name(&workers, result.worker_id));
+
+    let output_dir = ctx.args.output_dir.as_deref().unwrap_or(Path::new("."));
+    let (saved_outputs, download_failed) = match save_completed_task_assets_and_outputs(
+        ctx.args,
+        ctx.target,
+        &result,
+        ctx.is_compile,
+        output_dir,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(code) => return code,
+    };
+
+    let waited_ms = ctx
+        .submit_started
+        .elapsed()
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    let summary =
+        crate::run_summary::RunSummary::from_results(std::slice::from_ref(&result), waited_ms);
+    let verify_outcome = match (ctx.args.verify, &ctx.verify_template) {
+        (Some(replicas), Some(template)) if result.is_success() => Some(
+            verify_on_other_workers(
+                ctx.target.master_addr,
+                ctx.target.secret,
+                template,
+                ctx.placement,
+                &result,
+                worker_name.clone(),
+                replicas,
+                ctx.args.verify_file.as_deref(),
+                ctx.args.verify_any_system,
+            )
+            .await,
+        ),
+        _ => None,
+    };
+    let mut artifact_save_error: Option<String> = None;
+    let saved_artifacts = if !result.artifacts.is_empty() {
+        match crate::connect::save_output_artifacts(&result.artifacts, output_dir) {
+            Ok(saved) => Some(saved),
+            Err(e) => {
+                artifact_save_error = Some(e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    render_completed_task_outcome(
+        ctx.args,
+        task_id,
+        &result,
+        output_dir,
+        ctx.upload,
+        &ctx.live_stats,
+        CompletedTaskArtifacts {
+            worker_name,
+            saved_outputs,
+            download_failed,
+            summary,
+            verify_outcome,
+            saved_artifacts,
+            artifact_save_error,
+        },
+    )
+}
+
+async fn dispatch_submit_request(
+    args: &SubmitArgs,
+    target: &SubmitMasterTarget<'_>,
+    transport: &mut MessageTransport<GridStream>,
+    task: Task,
+    wait: bool,
+    wait_secs: u64,
+) -> Result<(ClientResponse, LiveStreamStats), ExitCode> {
+    let mut live_stats = LiveStreamStats::default();
+    let response = if args.follow {
+        match run_follow_live_stream(args, target, transport, task, wait_secs).await? {
+            FollowStreamOutcome::Immediate(other) => other,
+            FollowStreamOutcome::Poll {
+                submitted_id,
+                deadline,
+                ctrl_c_rx,
+                live_stats: stats,
+            } => {
+                live_stats = stats;
+                poll_follow_task_result(
+                    args,
+                    target,
+                    transport,
+                    submitted_id,
+                    deadline,
+                    wait_secs,
+                    ctrl_c_rx,
+                )
+                .await?
+            }
+        }
+    } else {
+        submit_and_wait_response(args, target, transport, task, wait, wait_secs).await?
+    };
+    Ok((response, live_stats))
+}
+
+async fn handle_submit_response(
+    transport: &mut MessageTransport<GridStream>,
+    response: ClientResponse,
+    ctx: CompletedTaskContext<'_>,
+) -> ExitCode {
+    match response {
+        ClientResponse::TaskSubmitted { task_id } => {
+            if ctx.args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "submitted",
+                        "task_id": task_id.to_string()
+                    })
+                );
+            } else {
+                println!("Task submitted successfully. Task ID: {task_id}");
+            }
+            ExitCode::SUCCESS
+        }
+        ClientResponse::TaskCompleted { task_id, result } => {
+            handle_completed_task_response(transport, task_id, result, ctx).await
+        }
+        ClientResponse::Error { message } => {
+            if ctx.args.json {
+                println!("{}", serde_json::json!({"error": message}));
+            } else {
+                eprintln!("Master error: {message}");
+            }
+            ExitCode::FAILURE
+        }
+        other => {
+            eprintln!("Unexpected master response: {other:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_submit_with_secret_inner(
+    args: SubmitArgs,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+) -> ExitCode {
+    let (spec, placement, matrix_cells) = match prepare_submit_spec_and_matrix(&args) {
+        Ok(res) => res,
+        Err(code) => return code,
+    };
+    let PreparedSubmitFiles {
+        is_compile,
+        inputs,
+        workspace_ref,
+        workspace_scan,
+        output_globs,
+    } = match prepare_submit_files_and_outputs(&args, &spec) {
+        Ok(res) => res,
+        Err(code) => return code,
+    };
 
     let submit_cfg = config_file.as_ref().and_then(|c| c.submit.clone());
     let master_addr = resolve_string(
@@ -1103,124 +2044,25 @@ async fn run_submit_with_secret_inner(
         .await;
     }
 
-    let requires_blender = matches!(
+    let target = SubmitMasterTarget {
+        master_addr: &master_addr,
+        secret: secret.as_ref(),
+        had_secret,
+    };
+    warn_submit_preflight_workers(
+        &mut transport,
+        &target,
         &spec,
-        TaskSpec::AutoRig(rig)
-            if rig
-                .preferred_provider
-                .as_deref()
-                .is_some_and(|p| p.trim().eq_ignore_ascii_case("blender"))
-    );
-    let preflight_vram_mb = preflight_required_vram_mb(&spec, is_gpu, vram_mb);
+        &placement,
+        workspace_ref.as_ref(),
+        is_gpu,
+        vram_mb,
+    )
+    .await;
 
-    // A constrained or workspace task nobody can take would wait silently; say so (it is still
-    // submitted, a matching worker may connect later).
-    if !placement.is_empty()
-        || workspace_ref.is_some()
-        || preflight_vram_mb.is_some()
-        || requires_blender
-    {
-        if let Some(workers) = fetch_workers(&mut transport, &master_addr, had_secret).await {
-            if workspace_ref.is_some()
-                && !workers
-                    .iter()
-                    .any(|w| listed_as_connected(w) && listed_supports_workspaces(w))
-            {
-                eprintln!(
-                    "Warning: no connected worker supports workspaces yet; the task will wait"
-                );
-            }
-            if !placement.is_empty()
-                && !workers
-                    .iter()
-                    .any(|w| listed_as_connected(w) && placement.matches_listed(w))
-            {
-                eprintln!(
-                    "Warning: no connected worker matches the placement constraints ({placement}); the task waits in the queue until one does"
-                );
-            }
-            if let Some(req_vram) = preflight_vram_mb {
-                if !any_connected_worker_satisfies_vram(&workers, req_vram) {
-                    eprintln!(
-                        "Warning: no connected GPU worker advertises >= {req_vram} MB VRAM; the task waits in the queue until one does"
-                    );
-                }
-            }
-            if requires_blender && !any_connected_worker_has_blender(&workers) {
-                eprintln!(
-                    "Warning: no connected worker has Blender available; the task waits in the queue until one does"
-                );
-            }
-        }
-    }
-
-    // Only the input blobs the master lacks are sent, on a connection of their own.
-    let upload = if let Some(ref scan) = workspace_scan {
-        let uploaded =
-            match crate::blobs::BlobConnection::connect(&master_addr, secret.as_ref()).await {
-                Ok(connection) => crate::blobs::upload_inputs(&connection, &scan.prepared).await,
-                Err(e) => Err(e.to_string()),
-            };
-        match uploaded {
-            Ok(report) => {
-                if scan.prepared.skipped.is_empty() {
-                    eprintln!(
-                        "Workspace '{}': {} files ({}); sent {} of {} blobs ({}), {} already on the master",
-                        args.workspace.as_deref().unwrap_or(""),
-                        scan.prepared.files,
-                        rusty_grid_worker::staging::human_bytes(scan.prepared.bytes),
-                        report.uploaded,
-                        report.blobs,
-                        rusty_grid_worker::staging::human_bytes(report.bytes),
-                        report.blobs - report.uploaded
-                    );
-                } else {
-                    eprintln!(
-                        "Workspace '{}': {} files ({}), {} skipped ({}); sent {} of {} blobs ({}), {} already on the master",
-                        args.workspace.as_deref().unwrap_or(""),
-                        scan.prepared.files,
-                        rusty_grid_worker::staging::human_bytes(scan.prepared.bytes),
-                        scan.prepared.skipped.len(),
-                        scan.prepared.skipped.join("; "),
-                        report.uploaded,
-                        report.blobs,
-                        rusty_grid_worker::staging::human_bytes(report.bytes),
-                        report.blobs - report.uploaded
-                    );
-                }
-                Some(report)
-            }
-            Err(e) => {
-                eprintln!("Uploading the workspace files failed: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else if inputs.inputs.is_empty() {
-        None
-    } else {
-        let uploaded =
-            match crate::blobs::BlobConnection::connect(&master_addr, secret.as_ref()).await {
-                Ok(connection) => crate::blobs::upload_inputs(&connection, &inputs).await,
-                Err(e) => Err(e.to_string()),
-            };
-        match uploaded {
-            Ok(report) => {
-                eprintln!(
-                    "Inputs: {} files ({}); sent {} of {} blobs ({}), {} already on the master",
-                    inputs.files,
-                    rusty_grid_worker::staging::human_bytes(inputs.bytes),
-                    report.uploaded,
-                    report.blobs,
-                    rusty_grid_worker::staging::human_bytes(report.bytes),
-                    report.blobs - report.uploaded
-                );
-                Some(report)
-            }
-            Err(e) => {
-                eprintln!("Uploading the input files failed: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
+    let upload = match upload_submit_blobs(&args, workspace_scan.as_ref(), &inputs, &target).await {
+        Ok(report) => report,
+        Err(code) => return code,
     };
 
     let mut task = Task::new(spec, requirements)
@@ -1244,621 +2086,40 @@ async fn run_submit_with_secret_inner(
             return ExitCode::FAILURE;
         }
     }
-    let task_id = task.id;
     let verify_template = args.verify.map(|_| task.clone());
     let wait =
         args.wait || args.follow || args.output.is_some() || !output_globs.is_empty() || is_compile;
     let wait_secs = crate::matrix::resolve_run_wait_secs(args.wait_secs, 1, timeout_secs);
 
-    let mut live_stream_clean = false;
-    let mut live_streamed_stdout_bytes = 0usize;
-    let mut live_streamed_stderr_bytes = 0usize;
-    let response = if args.follow {
-        // Race-free streaming submission (design 0109 D4):
-        // 1. Submit with `wait: false` to obtain `TaskSubmitted { task_id }`.
-        // 2. Open a companion `SubscribeTaskOutput { follow: true }` connection immediately.
-        // 3. Fetch final `GetTaskResult` once the stream ends (or on fallback).
-        // `Ctrl+C` sends best-effort `CancelTask` and exits with code 130.
-        let submit_msg = ClientMessage::SubmitTask { task, wait: false };
-        let initial = match exchange(
-            &mut transport,
-            &master_addr,
-            had_secret,
-            &submit_msg,
-            "Failed to send task to Master",
-        )
-        .await
-        {
-            Ok(response) => response,
-            Err(code) => return code,
-        };
-        match initial {
-            ClientResponse::TaskSubmitted {
-                task_id: submitted_id,
-            } => {
-                let (ctrl_c_tx, mut ctrl_c_rx) = tokio::sync::watch::channel(false);
-                tokio::spawn(async move {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        let _ = ctrl_c_tx.send(true);
-                    }
-                });
-                let deadline = crate::matrix::safe_std_deadline(Duration::from_secs(wait_secs));
-                let mut emitter = super::logs::LiveChunkEmitter::new(submitted_id, args.json);
-                let stream_res = super::logs::stream_task_output_live(
-                    &master_addr,
-                    secret.as_ref(),
-                    submitted_id,
-                    None,
-                    true,
-                    Some(deadline),
-                    ctrl_c_rx.clone(),
-                    &mut emitter,
-                )
-                .await;
-
-                match stream_res {
-                    Ok(outcome) => {
-                        if outcome.interrupted {
-                            emitter.finish_decoders();
-                            send_best_effort_cancel(
-                                &mut transport,
-                                &master_addr,
-                                secret.as_ref(),
-                                submitted_id,
-                            )
-                            .await;
-                            if args.json {
-                                println!(
-                                    "{}",
-                                    serde_json::json!({
-                                        "status": "cancelled",
-                                        "task_id": submitted_id.to_string(),
-                                    })
-                                );
-                            } else {
-                                eprintln!(
-                                    "Interrupted; requested cancellation of task {submitted_id}"
-                                );
-                            }
-                            return ExitCode::from(super::logs::CTRL_C_EXIT_CODE);
-                        }
-                        if outcome.timed_out {
-                            emitter.finish_decoders();
-                            let msg = format!(
-                                "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
-                            );
-                            eprintln!("{msg}");
-                            if args.json {
-                                println!(
-                                    "{}",
-                                    serde_json::json!({
-                                        "status": "timeout",
-                                        "task_id": submitted_id.to_string(),
-                                        "error": msg,
-                                    })
-                                );
-                            }
-                            return ExitCode::FAILURE;
-                        }
-                        if let Some(ref err) = outcome.server_error {
-                            if !args.json {
-                                eprintln!(
-                                    "[oxideswarm] live output unavailable ({err}); waiting for task result"
-                                );
-                            }
-                        } else if outcome.received_chunks
-                            && outcome.dropped_bytes == 0
-                            && outcome.terminal_status.is_some()
-                        {
-                            live_stream_clean = true;
-                        }
-                    }
-                    Err(e) => {
-                        if !args.json {
-                            eprintln!(
-                                "[oxideswarm] live output stream ended ({e}); waiting for task result"
-                            );
-                        }
-                    }
-                }
-                emitter.finish_decoders();
-                live_streamed_stdout_bytes = emitter.streamed_stdout_bytes;
-                live_streamed_stderr_bytes = emitter.streamed_stderr_bytes;
-
-                // Poll `GetTaskResult` until terminal, still honoring `deadline` and `Ctrl+C`.
-                let get_result_msg = ClientMessage::GetTaskResult {
-                    task_id: submitted_id,
-                };
-                let mut reconnected_once = false;
-                loop {
-                    if *ctrl_c_rx.borrow() {
-                        send_best_effort_cancel(
-                            &mut transport,
-                            &master_addr,
-                            secret.as_ref(),
-                            submitted_id,
-                        )
-                        .await;
-                        if args.json {
-                            println!(
-                                "{}",
-                                serde_json::json!({
-                                    "status": "cancelled",
-                                    "task_id": submitted_id.to_string(),
-                                })
-                            );
-                        } else {
-                            eprintln!("Interrupted; requested cancellation of task {submitted_id}");
-                        }
-                        return ExitCode::from(super::logs::CTRL_C_EXIT_CODE);
-                    }
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        let msg = format!(
-                            "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
-                        );
-                        eprintln!("{msg}");
-                        if args.json {
-                            println!(
-                                "{}",
-                                serde_json::json!({
-                                    "status": "timeout",
-                                    "task_id": submitted_id.to_string(),
-                                    "error": msg,
-                                })
-                            );
-                        }
-                        return ExitCode::FAILURE;
-                    }
-                    let remaining = deadline.saturating_duration_since(now);
-                    let resp = tokio::select! {
-                        biased;
-                        _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => {
-                            continue;
-                        }
-                        res = tokio::time::timeout(remaining, async {
-                            match transport.send_msg(&get_result_msg).await {
-                                Ok(()) => match transport.recv_msg::<ClientResponse>().await {
-                                    Ok(Some(r)) => Ok(r),
-                                    Ok(None) => Err(GridError::ConnectionClosed),
-                                    Err(e) => Err(GridError::from(e)),
-                                },
-                                Err(e) => Err(GridError::from(e)),
-                            }
-                        }) => match res {
-                            Ok(inner) => inner,
-                            Err(_) => {
-                                let msg = format!(
-                                    "Timed out after {wait_secs}s waiting for task {submitted_id} to complete"
-                                );
-                                eprintln!("{msg}");
-                                if args.json {
-                                    println!(
-                                        "{}",
-                                        serde_json::json!({
-                                            "status": "timeout",
-                                            "task_id": submitted_id.to_string(),
-                                            "error": msg,
-                                        })
-                                    );
-                                }
-                                return ExitCode::FAILURE;
-                            }
-                        },
-                    };
-                    let resp = match resp {
-                        Ok(r) => r,
-                        Err(e) => {
-                            // A long live stream can let the idle submit socket time out (e.g.
-                            // over QUIC/P2P); reconnect once before failing `GetTaskResult`.
-                            if !reconnected_once {
-                                reconnected_once = true;
-                                let reconnect_rem =
-                                    deadline.saturating_duration_since(std::time::Instant::now());
-                                if !reconnect_rem.is_zero() {
-                                    let reconnect = tokio::select! {
-                                        biased;
-                                        _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => None,
-                                        res = tokio::time::timeout(
-                                            reconnect_rem,
-                                            connect_master(&master_addr, secret.as_ref()),
-                                        ) => res.ok().and_then(Result::ok),
-                                    };
-                                    if *ctrl_c_rx.borrow() {
-                                        continue;
-                                    }
-                                    if let Some(fresh) = reconnect {
-                                        transport = fresh;
-                                        continue;
-                                    }
-                                }
-                            }
-                            return report_master_failure(
-                                &master_addr,
-                                had_secret,
-                                "Failed to fetch task result",
-                                &e,
-                            );
-                        }
-                    };
-                    match resp {
-                        ClientResponse::TaskStatusInfo {
-                            status,
-                            state_name,
-                            error,
-                            ..
-                        } => {
-                            if status.is_terminal() {
-                                if args.json {
-                                    let mut payload = serde_json::json!({
-                                        "status": state_name,
-                                        "task_id": submitted_id.to_string(),
-                                    });
-                                    if let Some(err) = error {
-                                        payload["error"] = serde_json::Value::String(err);
-                                    }
-                                    println!("{payload}");
-                                } else if let Some(err) = error {
-                                    eprintln!("Task {submitted_id} ended ({state_name}): {err}");
-                                } else {
-                                    eprintln!("Task {submitted_id} ended ({state_name})");
-                                }
-                                return if status == TaskStatus::Cancelled {
-                                    ExitCode::from(super::logs::CTRL_C_EXIT_CODE)
-                                } else {
-                                    ExitCode::FAILURE
-                                };
-                            }
-                            let sleep_for = Duration::from_millis(50)
-                                .min(deadline.saturating_duration_since(std::time::Instant::now()));
-                            tokio::select! {
-                                biased;
-                                _ = super::logs::wait_for_signal_true(&mut ctrl_c_rx) => {
-                                    continue;
-                                }
-                                _ = tokio::time::sleep(sleep_for) => {}
-                            }
-                        }
-                        terminal_or_err => break terminal_or_err,
-                    }
-                }
-            }
-            other => other,
-        }
-    } else if wait {
-        let submit_msg = ClientMessage::SubmitTask { task, wait };
-        if let Err(e) = transport.send_msg(&submit_msg).await {
-            return report_master_failure(
-                &master_addr,
-                had_secret,
-                "Failed to send task to Master",
-                &GridError::from(e),
-            );
-        }
-        match tokio::time::timeout(
-            Duration::from_secs(wait_secs),
-            transport.recv_msg::<ClientResponse>(),
-        )
-        .await
-        {
-            Ok(Ok(Some(response))) => response,
-            Ok(Ok(None)) => {
-                return report_master_failure(
-                    &master_addr,
-                    had_secret,
-                    "Master closed the connection before replying",
-                    &GridError::ConnectionClosed,
-                );
-            }
-            Ok(Err(e)) => {
-                return report_master_failure(
-                    &master_addr,
-                    had_secret,
-                    "Communication error with Master",
-                    &GridError::from(e),
-                );
-            }
-            Err(_) => {
-                let msg =
-                    format!("Timed out after {wait_secs}s waiting for task {task_id} to complete");
-                eprintln!("{msg}");
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "timeout",
-                            "task_id": task_id.to_string(),
-                            "error": msg,
-                        })
-                    );
-                }
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        let submit_msg = ClientMessage::SubmitTask { task, wait };
-        match exchange(
-            &mut transport,
-            &master_addr,
-            had_secret,
-            &submit_msg,
-            "Failed to send task to Master",
-        )
-        .await
-        {
-            Ok(response) => response,
-            Err(code) => return code,
-        }
+    let (response, live_stats) = match dispatch_submit_request(
+        &args,
+        &target,
+        &mut transport,
+        task,
+        wait,
+        wait_secs,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(code) => return code,
     };
 
-    match response {
-        ClientResponse::TaskSubmitted { task_id } => {
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "submitted",
-                        "task_id": task_id.to_string()
-                    })
-                );
-            } else {
-                println!("Task submitted successfully. Task ID: {task_id}");
-            }
-            ExitCode::SUCCESS
-        }
-        ClientResponse::TaskCompleted { task_id, result } => {
-            let worker_name = fetch_workers(&mut transport, &master_addr, had_secret)
-                .await
-                .and_then(|workers| listed_worker_name(&workers, result.worker_id));
-
-            let asset_output_path = args.output.clone();
-
-            if let (Some(ref out_path), Some(ref asset_bytes)) =
-                (&asset_output_path, &result.asset_bytes)
-            {
-                if let Err(e) = validate_glb_header(asset_bytes.as_slice()) {
-                    eprintln!("Asset validation failed before writing to disk: {e}");
-                    return ExitCode::FAILURE;
-                }
-                if let Some(parent) = out_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        if let Err(e) = std::fs::create_dir_all(parent) {
-                            eprintln!(
-                                "Failed to create output directory '{}': {e}",
-                                parent.display()
-                            );
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                }
-                if let Err(e) = std::fs::write(out_path, asset_bytes.as_slice()) {
-                    eprintln!("Failed to write asset to '{}': {e}", out_path.display());
-                    return ExitCode::FAILURE;
-                }
-            }
-
-            let output_dir = args.output_dir.as_deref().unwrap_or(Path::new("."));
-            let mut download_failed = false;
-            let saved_outputs = if result.outputs.is_empty() {
-                None
-            } else {
-                let downloaded = match crate::blobs::BlobConnection::connect(
-                    &master_addr,
-                    secret.as_ref(),
-                )
-                .await
-                {
-                    Ok(connection) => {
-                        crate::blobs::download_outputs(&connection, &result.outputs, output_dir)
-                            .await
-                    }
-                    Err(e) => Err(e.to_string()),
-                };
-                match downloaded {
-                    Ok(saved) => {
-                        if is_compile && result.asset_bytes.is_none() {
-                            if let (Some(ref out_path), Some(first)) =
-                                (&asset_output_path, saved.first())
-                            {
-                                if let Some(parent) = out_path.parent() {
-                                    if !parent.as_os_str().is_empty() {
-                                        let _ = std::fs::create_dir_all(parent);
-                                    }
-                                }
-                                if let Err(e) = std::fs::copy(first, out_path) {
-                                    eprintln!(
-                                        "Failed to write compiled output to '{}': {e}",
-                                        out_path.display()
-                                    );
-                                    download_failed = true;
-                                }
-                            }
-                        }
-                        Some(saved)
-                    }
-                    Err(e) => {
-                        eprintln!("Downloading the output files failed: {e}");
-                        download_failed = true;
-                        None
-                    }
-                }
-            };
-            let waited_ms = submit_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            let summary = crate::run_summary::RunSummary::from_results(
-                std::slice::from_ref(&result),
-                waited_ms,
-            );
-            let verify_outcome = match (args.verify, &verify_template) {
-                (Some(replicas), Some(template)) if result.is_success() => Some(
-                    verify_on_other_workers(
-                        &master_addr,
-                        secret.as_ref(),
-                        template,
-                        &placement,
-                        &result,
-                        worker_name.clone(),
-                        replicas,
-                        args.verify_file.as_deref(),
-                        args.verify_any_system,
-                    )
-                    .await,
-                ),
-                _ => None,
-            };
-            let mut artifact_save_error: Option<String> = None;
-            let saved_artifacts = if !result.artifacts.is_empty() {
-                match crate::connect::save_output_artifacts(&result.artifacts, output_dir) {
-                    Ok(saved) => Some(saved),
-                    Err(e) => {
-                        artifact_save_error = Some(e);
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            if args.json {
-                let mut value = serde_json::to_value(&result).unwrap_or_default();
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert("worker_name".to_string(), serde_json::json!(worker_name));
-                    if let Some(ref saved) = saved_artifacts {
-                        let saved_strs: Vec<String> =
-                            saved.iter().map(|p| p.display().to_string()).collect();
-                        obj.insert("saved_artifacts".to_string(), serde_json::json!(saved_strs));
-                    }
-                    if let Some(ref err) = artifact_save_error {
-                        obj.insert("artifact_save_error".to_string(), serde_json::json!(err));
-                    }
-                    match &verify_outcome {
-                        Some(Ok(report)) => {
-                            obj.insert("verify".to_string(), report.to_json());
-                        }
-                        Some(Err(e)) => {
-                            obj.insert(
-                                "verify".to_string(),
-                                serde_json::json!({"status": "error", "error": e}),
-                            );
-                        }
-                        None => {}
-                    }
-                    if let Some(ref saved) = saved_outputs {
-                        let saved_strs: Vec<String> =
-                            saved.iter().map(|p| p.display().to_string()).collect();
-                        obj.insert("saved_outputs".to_string(), serde_json::json!(saved_strs));
-                    }
-                    if let Some(report) = upload {
-                        obj.insert("input_upload".to_string(), serde_json::json!(report));
-                    }
-                    summary.insert_json_fields(obj);
-                }
-                if args.follow {
-                    println!("{}", serde_json::to_string(&value).unwrap());
-                } else {
-                    println!("{}", serde_json::to_string_pretty(&value).unwrap());
-                }
-            } else {
-                if result.is_success() {
-                    println!("Task {task_id} completed successfully.");
-                } else {
-                    println!("Task {task_id} failed.");
-                }
-                match &worker_name {
-                    Some(name) => println!("Worker: {name} ({})", result.worker_id),
-                    None => println!("Worker: {}", result.worker_id),
-                }
-                println!("Exit Code: {}", result.exit_code);
-                println!("Execution Time: {}ms", result.execution_time_ms);
-                println!("{}", summary.tasks_line());
-                println!("{}", summary.waited_line());
-                if result.cached {
-                    println!("Cached: yes");
-                }
-                if let Some(ref saved) = saved_artifacts {
-                    println!(
-                        "Artifacts ({} saved to {}):",
-                        saved.len(),
-                        output_dir.display()
-                    );
-                    for (artifact, path) in result.artifacts.iter().zip(saved.iter()) {
-                        println!(
-                            "  - {} ({} bytes, sha256: {}) -> {}",
-                            artifact.path,
-                            artifact.size,
-                            artifact.sha256_hex(),
-                            path.display()
-                        );
-                    }
-                }
-                if let Some(ref saved) = saved_outputs {
-                    println!(
-                        "Output files ({} saved to {}):",
-                        saved.len(),
-                        output_dir.display()
-                    );
-                    for (output, path) in result.outputs.iter().zip(saved.iter()) {
-                        println!(
-                            "  - {} ({} bytes, blake3: {}) -> {}",
-                            output.path,
-                            output.size,
-                            output.id.short(),
-                            path.display()
-                        );
-                    }
-                }
-                let stdout_streamed_all =
-                    live_stream_clean && live_streamed_stdout_bytes == result.stdout.len();
-                let stderr_streamed_all =
-                    live_stream_clean && live_streamed_stderr_bytes == result.stderr.len();
-                if !stdout_streamed_all && !result.stdout.is_empty() {
-                    println!("Stdout:\n{}", result.stdout_str().trim());
-                }
-                if !stderr_streamed_all && !result.stderr.is_empty() {
-                    eprintln!("Stderr:\n{}", result.stderr_str().trim());
-                }
-                if let Some(ref error) = result.error {
-                    eprintln!("Error: {error}");
-                }
-                if let Some(Ok(report)) = &verify_outcome {
-                    println!("{}", report.text());
-                }
-            }
-            if let Some(Err(e)) = &verify_outcome {
-                eprintln!("Verification failed: {e}");
-            }
-            if let Some(err) = artifact_save_error {
-                eprintln!("Failed to save output artifacts: {err}");
-                return ExitCode::FAILURE;
-            }
-            if download_failed {
-                ExitCode::FAILURE
-            } else if result.is_success() {
-                match verify_outcome {
-                    Some(Ok(report)) if !report.verified() => {
-                        ExitCode::from(crate::verify::MISMATCH_EXIT_CODE)
-                    }
-                    Some(Err(_)) => ExitCode::FAILURE,
-                    _ => ExitCode::SUCCESS,
-                }
-            } else if result.exit_code != 0 {
-                super::exit_code_from_i32(result.exit_code)
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        ClientResponse::Error { message } => {
-            if args.json {
-                println!("{}", serde_json::json!({"error": message}));
-            } else {
-                eprintln!("Master error: {message}");
-            }
-            ExitCode::FAILURE
-        }
-        other => {
-            eprintln!("Unexpected master response: {other:?}");
-            ExitCode::FAILURE
-        }
-    }
+    handle_submit_response(
+        &mut transport,
+        response,
+        CompletedTaskContext {
+            args: &args,
+            target: &target,
+            placement: &placement,
+            is_compile,
+            submit_started,
+            verify_template,
+            upload,
+            live_stats,
+        },
+    )
+    .await
 }
 
 async fn send_best_effort_cancel(

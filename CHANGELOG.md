@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Worker (`FEAT-9b`, `JU5`, design 0129): poll whole-card free GPU memory on discrete NVIDIA GPUs every 15 s while idle (via full-path `nvidia-smi`) and re-register cleanly when usable VRAM shifts by more than 1 GiB for 30 s, without a wire protocol change.
+- Packaging and updates (`TRAY-3` part 1, `JU11`, [design 0112](docs/design/0112-tray-app-for-contributors.md)): release archives on Windows and macOS now include `oxideswarm-tray`, `scripts/install.sh` and `scripts/install.ps1` install it when present with honest `gh` provenance notices, and `oxideswarm update` updates and rolls it back as a companion binary with clear guidance when the tray app is still running.
 - BENCH-4 harness (`benchmarks/grid/bench_offload.py`, `tests/test_bench_offload.py`): runs the two commands of W3 locally or through `submit --workspace` (cold, warm, after a one-line edit, with the client's CPU seconds) and applies the reading table of design 0125 D2; `bench_shard_r2_m1.py --build-once` measures M1 on two machines. Runbook in `benchmarks/grid/README.md`.
 - BENCH-4 records of 2026-12-24 (`benchmarks/grid/README.md`): on one Mac and one Windows PC, offload after a one-line edit took 1.06 times (test) and 1.90 times (release build) as long as the Mac alone (1.12 and 2.17 in a first run on a busier PC), and cost the Mac less than 0.1 CPU seconds instead of 21.5 and 347. The README now leads with the free laptop and makes no claim that offload is faster (design 0125 D2).
 - M1 record of 2026-12-24 (`benchmarks/grid/README.md`): `shard --build-once` of one small crate on a Mac and a slower Windows PC took 2.31 times as long as on the Mac alone. `docs/guides/sharded-runs.md` has a new section, "When not to shard".
@@ -16,8 +18,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - Dependencies (`Q119`, `DM3`): upgraded `sysinfo` `0.38.4 -> 0.40.5` (locked) on the workspace MSRV `1.96`, in the main and `fuzz/` workspaces; supersedes dependabot pull request 511.
+- Faster failover after a killed or crashed worker (`SCHED-6`, [design 0126](docs/design/0126-shorter-hold-after-a-closed-connection.md)): closed TCP connections use a 12 s adoption hold instead of 30 s, and workers cap their reconnect dial pause at 1 s while keeping running tasks (`JU1`).
+- Updated the ADOPT-1 round-one study kit templates and `scripts/study_timer.py` examples to `0.5.1`, separated the bilingual participant goal sheet from the facilitator solution commands, and added `tests/test_adopt1_kit_parity.py` (`JU9`).
+- Tightened `docs/guides/cut-a-release.md` after the E9 second-person rehearsal: fixed the wire-diff grep, updated stale `0.4.x` examples to `0.5.x` / protocol 12, added missing checklist items, keg-only `openssl@3` `PATH`, and bounded worker readiness polling (`JU3`).
+- Internal (`MAINT-3`): split `run_submit_with_secret_inner` (`crates/cli/src/cli_app/submit.rs`), `tool_submit` (`crates/cli/src/mcp/submit.rs`), `run_mcp_matrix` (`crates/cli/src/mcp/submit_matrix.rs`), and `WorkerClient::handle_assign_task_with_checkpoint` (`crates/worker/src/client/tasks.rs`) into cohesive helpers under 200 lines (`JM4`, `JD3`, `JU12`, `JW4`).
 
 ### Fixed
+
+- CLI `--version` and `--help` usage lines now print the invoked program name (`oxideswarm` or `rusty-grid`) instead of always printing `rusty-grid` (`BUG-180`, `JU14`).
+- `scripts/agent_bridge.py`: `git_output()` now decodes UTF-8 (`encoding="utf-8", errors="replace"`) so `agent_bridge.py claim item` works on Windows non-UTF-8 code pages (`BUG-179`, `JU13`).
+- `scripts/ci_heartbeat.py`: drains child stdout non-blockingly for at most `--post-exit-drain` seconds (default 10 s) after command exit and prints one warning when a leftover descendant keeps the pipe open, preventing 45-minute Windows CI hangs (`TEST-138`, `JU13`).
+- CLI unit tests (`crates/cli/src/{cli_app/logs,cli_app/tasks,mcp/doctor,mcp/shard}.rs`): acquire `test_env_lock::lock_read_async()` in all six tests that connect to a master so parallel `RUSTY_GRID_WIRE_CODEC=xml` tests do not race them (`TEST-137`, `JU13`).
 
 - `oxideswarm update` also replaces `rusty-grid` and `ox-mode` when they stand beside the updated program, with their own backup and `--rollback`. Before, `rusty-grid` kept the old version without a notice. The update from `0.5.1` or older still has this gap, because the old program runs it: run `rusty-grid update` as well, or run the installer again.
 - A workspace task no longer inherits `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` from a worker without `--isolation`. The build output landed outside the workspace without a message. A value given with the task (`--env`) still applies.

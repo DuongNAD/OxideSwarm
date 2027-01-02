@@ -1,4 +1,4 @@
-# Install OxideSwarm binaries (oxideswarm.exe, rusty-grid.exe, ox-mode.exe) from a pinned release.
+# Install OxideSwarm binaries (oxideswarm.exe, rusty-grid.exe, ox-mode.exe, and oxideswarm-tray.exe when present) from a pinned release.
 # Design 0059 D6 (ADOPT-3): current-user install only; no elevation, no service, no daemon start,
 # no secret handling, and no edits to %USERPROFILE%\.oxideswarm.
 # Pure ASCII for Windows PowerShell 5.1 compatibility.
@@ -15,8 +15,9 @@ function Write-Usage {
 Usage: install.ps1 [--version <VERSION>] [--dir <DIR>] [--gpu] [--dry-run] [-h|--help]
        install.ps1 [-Version <VERSION>] [-Dir <DIR>] [-Gpu] [-DryRun] [-Help]
 
-Install oxideswarm.exe, rusty-grid.exe, and ox-mode.exe for the current user
-after verifying SHA256SUMS (and GitHub build provenance attestation when `gh` is installed and authenticated).
+Install oxideswarm.exe, rusty-grid.exe, and ox-mode.exe (plus oxideswarm-tray.exe when included
+in the archive) for the current user after verifying SHA256SUMS (and GitHub build provenance
+attestation when `gh` is installed and authenticated).
 
 Options:
   --version, -Version <VERSION>  Release version to install (default: 0.5.1; the latest published
@@ -156,8 +157,9 @@ function Test-GhAuthenticated($Cmd) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+        $global:LASTEXITCODE = 1
         & $Cmd.Source auth token 2>$null | Out-Null
-        $code = $LASTEXITCODE
+        $code = $global:LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
@@ -168,11 +170,11 @@ $GhCmd = Get-Command gh -ErrorAction SilentlyContinue
 
 if ($DryRun) {
     if (-not $GhCmd) {
-        $AttestPlan = 'skip (gh CLI not found; SHA256SUMS only)'
+        $AttestPlan = 'skip (gh CLI not found; release origin not checked, SHA256SUMS only)'
     } elseif (Test-GhAuthenticated $GhCmd) {
         $AttestPlan = 'verify with gh attestation verify'
     } else {
-        $AttestPlan = 'skip (gh CLI is not authenticated; SHA256SUMS only)'
+        $AttestPlan = 'skip (gh CLI is not authenticated; release origin not checked, SHA256SUMS only)'
     }
     Write-Output 'Dry run: no files will be downloaded or written.'
     Write-Output "  version:     $Version"
@@ -257,18 +259,19 @@ try {
             Write-Output 'Verifying release provenance attestation with gh...'
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
+            $global:LASTEXITCODE = 1
             & $GhCmd.Source attestation verify $ArchivePath --repo $Repo --signer-workflow $SignerWorkflow --source-ref ("refs/tags/v" + $Version)
-            $ghExit = $LASTEXITCODE
+            $ghExit = $global:LASTEXITCODE
             $ErrorActionPreference = $prevEap
             if ($ghExit -ne 0) {
                 Fail-Install "provenance attestation verification failed for $ArchiveName" 1
             }
-            Write-Output 'Provenance attestation verified.'
+            Write-Output 'Provenance attestation verified (release origin checked with gh).'
         } else {
-            Write-Output "Warning: gh CLI is installed but not authenticated; skipping provenance attestation check (SHA-256 verified). Run 'gh auth login' to enable provenance verification."
+            Write-Output "Warning: gh CLI is installed but not authenticated; skipping provenance attestation check (release origin not checked; matched SHA256SUMS only). Run 'gh auth login' to verify release origin."
         }
     } else {
-        Write-Output 'Note: gh CLI not found; skipping provenance attestation check (SHA-256 verified).'
+        Write-Output "Warning: gh CLI not found; skipping provenance attestation check (release origin not checked; matched SHA256SUMS only). Install GitHub CLI and run 'gh auth login' to verify release origin."
     }
 
     [void][IO.Directory]::CreateDirectory($UnpackDir)
@@ -322,6 +325,21 @@ try {
         }
     }
 
+    $InstallBins = New-Object System.Collections.Generic.List[string]
+    foreach ($b in $Bins) {
+        [void]$InstallBins.Add($b)
+    }
+    $TrayInstalled = $false
+    $SrcTray = Join-Path $SrcDir 'oxideswarm-tray.exe'
+    if (Test-Path -LiteralPath $SrcTray) {
+        $trayItem = Get-Item -LiteralPath $SrcTray -Force
+        if (($trayItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $trayItem.PSIsContainer) {
+            Fail-Install "refusing symlink, reparse point, or non-file binary 'oxideswarm-tray.exe' in archive $ArchiveName" 1
+        }
+        [void]$InstallBins.Add('oxideswarm-tray.exe')
+        $TrayInstalled = $true
+    }
+
     if (Test-Path -LiteralPath $TargetDir) {
         $dstItem = Get-Item -LiteralPath $TargetDir -Force
         if (($dstItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or -not $dstItem.PSIsContainer) {
@@ -331,13 +349,20 @@ try {
         [void][IO.Directory]::CreateDirectory($TargetDir)
     }
 
-    foreach ($b in $Bins) {
+    foreach ($b in $InstallBins) {
         $srcBin = Join-Path $SrcDir $b
         $dstBin = Join-Path $TargetDir $b
         $tmpBin = Join-Path $TargetDir (".$b.tmp.$PID." + [guid]::NewGuid().ToString('N').Substring(0, 8))
         try {
             [IO.File]::Copy($srcBin, $tmpBin, $true)
-            Move-Item -LiteralPath $tmpBin -Destination $dstBin -Force
+            try {
+                Move-Item -LiteralPath $tmpBin -Destination $dstBin -Force
+            } catch {
+                if ($b -eq 'oxideswarm-tray.exe') {
+                    Fail-Install ("failed to replace oxideswarm-tray.exe (close the running tray app first and re-run): " + $_.Exception.Message) 1
+                }
+                throw
+            }
         } finally {
             if (Test-Path -LiteralPath $tmpBin) {
                 Remove-Item -LiteralPath $tmpBin -Force -ErrorAction SilentlyContinue
@@ -352,6 +377,9 @@ try {
     if ($pathParts -notcontains $TargetDir.TrimEnd('\')) {
         Write-Output 'Add it to PATH for this session:'
         Write-Output "  `$env:PATH = `"$TargetDir;`$env:PATH`""
+    }
+    if ($TrayInstalled) {
+        Write-Output 'Tray app installed; start it manually when you want it: oxideswarm-tray.exe'
     }
     Write-Output ''
     Write-Output 'Quick start (three terminals, loopback):'

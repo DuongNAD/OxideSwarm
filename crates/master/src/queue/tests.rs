@@ -2928,3 +2928,435 @@ async fn test128_get_result_or_status_never_returns_terminal_status_without_resu
         }
     }
 }
+
+fn sched6_test_task() -> Task {
+    Task::new(
+        TaskSpec::new_command("echo", vec!["sched6".into()]),
+        TaskRequirements::generic(1, 64),
+    )
+}
+
+/// SCHED-6 T1: a closed TCP disconnect caps the stored adoption-hold deadline at
+/// `CLOSED_CONNECTION_HOLD` (12 s) when the configured hold is larger, keeps shorter holds
+/// intact, and disables the hold when configured to 0.
+#[tokio::test]
+async fn sched6_t1_closed_disconnect_caps_hold_and_respects_shorter_or_zero_config() {
+    let full_hold = Duration::from_secs(30);
+    let queue = TaskQueue::new();
+    queue.set_session_resume_hold(full_hold).await;
+    let w1 = Uuid::new_v4();
+    let w2 = Uuid::new_v4();
+    queue.set_worker_session_resume(w1, true);
+
+    let tid = queue.submit(sched6_test_task()).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(tid, w1, 1)])
+        .await;
+    queue.mark_running(&tid, w1).await.unwrap();
+
+    let before = Instant::now();
+    queue
+        .handle_session_disconnected_with_cause(
+            &w1,
+            Some(1),
+            "TCP connection EOF",
+            false,
+            DisconnectCause::Closed,
+        )
+        .await;
+    let after = Instant::now();
+
+    let (holder, until) = {
+        let inner = queue.inner.read().await;
+        let entry = inner.tasks.get(&tid).expect("task present");
+        assert_eq!(entry.state, TaskState::Queued);
+        assert!(!entry.fail_if_not_adopted);
+        entry.adoptable_by.expect("task must be held for w1")
+    };
+    assert_eq!(holder, w1);
+    assert!(
+        until >= before + CLOSED_CONNECTION_HOLD && until <= after + CLOSED_CONNECTION_HOLD,
+        "closed hold deadline must equal CLOSED_CONNECTION_HOLD (12s), got {:?}",
+        until.saturating_duration_since(before)
+    );
+    assert!(
+        until < before + full_hold,
+        "closed hold must be shorter than the 30s default hold"
+    );
+
+    // While held for w1, another worker cannot take the task.
+    let eligible = queue
+        .ready_views(None, 10)
+        .await
+        .0
+        .into_iter()
+        .filter(|v| v.task_id == tid)
+        .collect::<Vec<_>>();
+    assert!(
+        eligible.is_empty(),
+        "held task must not be schedulable for other workers before CLOSED_CONNECTION_HOLD"
+    );
+
+    // Once the stored deadline passes, release frees it for w2.
+    {
+        let mut inner = queue.inner.write().await;
+        inner.tasks.get_mut(&tid).unwrap().adoptable_by =
+            Some((w1, Instant::now() - Duration::from_millis(1)));
+    }
+    let failed = queue.release_expired_adoption_holds().await;
+    assert!(failed.is_empty());
+    let eligible = queue
+        .ready_views(None, 10)
+        .await
+        .0
+        .into_iter()
+        .filter(|v| v.task_id == tid)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        eligible.len(),
+        1,
+        "expired closed hold must free task for w2"
+    );
+    queue
+        .schedule_tasks_batch_in_sessions(&[(tid, w2, 1)])
+        .await;
+    assert_eq!(
+        queue.get_task(&tid).await.unwrap().assigned_worker_id,
+        Some(w2)
+    );
+
+    // Configured hold under 12 s is used as-is.
+    let short_cfg = Duration::from_secs(5);
+    let q_short = TaskQueue::new();
+    q_short.set_session_resume_hold(short_cfg).await;
+    q_short.set_worker_session_resume(w1, true);
+    let tid_short = q_short.submit(sched6_test_task()).await.unwrap();
+    q_short
+        .schedule_tasks_batch_in_sessions(&[(tid_short, w1, 1)])
+        .await;
+    q_short.mark_running(&tid_short, w1).await.unwrap();
+    let b_short = Instant::now();
+    q_short
+        .handle_session_disconnected_with_cause(
+            &w1,
+            Some(1),
+            "TCP connection EOF",
+            false,
+            DisconnectCause::Closed,
+        )
+        .await;
+    let a_short = Instant::now();
+    let (_, until_short) = q_short
+        .inner
+        .read()
+        .await
+        .tasks
+        .get(&tid_short)
+        .unwrap()
+        .adoptable_by
+        .expect("held for 5s");
+    assert!(until_short >= b_short + short_cfg && until_short <= a_short + short_cfg);
+
+    // Configured hold of 0 disables the hold even on Closed.
+    let q_zero = TaskQueue::new();
+    q_zero.set_session_resume_hold(Duration::ZERO).await;
+    q_zero.set_worker_session_resume(w1, true);
+    let tid_zero = q_zero.submit(sched6_test_task()).await.unwrap();
+    q_zero
+        .schedule_tasks_batch_in_sessions(&[(tid_zero, w1, 1)])
+        .await;
+    q_zero.mark_running(&tid_zero, w1).await.unwrap();
+    q_zero
+        .handle_session_disconnected_with_cause(
+            &w1,
+            Some(1),
+            "TCP connection EOF",
+            true,
+            DisconnectCause::Closed,
+        )
+        .await;
+    assert!(q_zero
+        .inner
+        .read()
+        .await
+        .tasks
+        .get(&tid_zero)
+        .unwrap()
+        .adoptable_by
+        .is_none());
+}
+
+/// SCHED-6 T2: a silent disconnect (reaper) keeps the full configured hold, and the cause is
+/// never inferred from the reason string.
+#[tokio::test]
+async fn sched6_t2_silent_disconnect_keeps_full_hold_regardless_of_reason_text() {
+    let full_hold = Duration::from_secs(30);
+    let queue = TaskQueue::new();
+    queue.set_session_resume_hold(full_hold).await;
+    let w1 = Uuid::new_v4();
+    queue.set_worker_session_resume(w1, true);
+
+    let tid_reaper = queue.submit(sched6_test_task()).await.unwrap();
+    let tid_text = queue.submit(sched6_test_task()).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(tid_reaper, w1, 1)])
+        .await;
+    queue.mark_running(&tid_reaper, w1).await.unwrap();
+
+    let before = Instant::now();
+    queue
+        .handle_session_disconnected_with_cause(
+            &w1,
+            Some(1),
+            "Heartbeat timeout (reaper detected)",
+            false,
+            DisconnectCause::Silent,
+        )
+        .await;
+    let after = Instant::now();
+    let (_, until_reaper) = queue
+        .inner
+        .read()
+        .await
+        .tasks
+        .get(&tid_reaper)
+        .unwrap()
+        .adoptable_by
+        .expect("held for full window");
+    assert!(
+        until_reaper >= before + full_hold && until_reaper <= after + full_hold,
+        "silent disconnect must keep full 30s hold, got {:?}",
+        until_reaper.saturating_duration_since(before)
+    );
+
+    // Even if the reason string looks like TCP EOF, `DisconnectCause::Silent` keeps full hold.
+    queue
+        .schedule_tasks_batch_in_sessions(&[(tid_text, w1, 2)])
+        .await;
+    queue.mark_running(&tid_text, w1).await.unwrap();
+    let before2 = Instant::now();
+    queue
+        .handle_session_disconnected(&w1, Some(2), "TCP connection EOF", false)
+        .await;
+    let after2 = Instant::now();
+    let (_, until_text) = queue
+        .inner
+        .read()
+        .await
+        .tasks
+        .get(&tid_text)
+        .unwrap()
+        .adoptable_by
+        .expect("held for full window");
+    assert!(until_text >= before2 + full_hold && until_text <= after2 + full_hold);
+}
+
+/// SCHED-6 T3: a closed disconnect on a task with `max_retries == 0` keeps the full hold and
+/// fails without running a second copy once the hold expires.
+#[tokio::test]
+async fn sched6_t3_closed_disconnect_zero_retries_keeps_full_hold_and_fails_without_rerun() {
+    let full_hold = Duration::from_secs(30);
+    let queue = TaskQueue::new();
+    queue.set_session_resume_hold(full_hold).await;
+    let w1 = Uuid::new_v4();
+    queue.set_worker_session_resume(w1, true);
+
+    let mut task = sched6_test_task();
+    task.requirements.max_retries = Some(0);
+    let tid = queue.submit(task).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(tid, w1, 1)])
+        .await;
+    queue.mark_running(&tid, w1).await.unwrap();
+
+    let before = Instant::now();
+    queue
+        .handle_session_disconnected_with_cause(
+            &w1,
+            Some(1),
+            "TCP connection EOF",
+            false,
+            DisconnectCause::Closed,
+        )
+        .await;
+    let after = Instant::now();
+
+    let (until, fail_flag) = {
+        let inner = queue.inner.read().await;
+        let entry = inner.tasks.get(&tid).unwrap();
+        (
+            entry.adoptable_by.expect("must hold zero-retry task").1,
+            entry.fail_if_not_adopted,
+        )
+    };
+    assert!(fail_flag);
+    assert!(
+        until >= before + full_hold && until <= after + full_hold,
+        "zero-retry task on Closed must keep full 30s hold, got {:?}",
+        until.saturating_duration_since(before)
+    );
+
+    // Expire the hold: must fail terminally with 0 failovers and never become schedulable.
+    {
+        let mut inner = queue.inner.write().await;
+        inner.tasks.get_mut(&tid).unwrap().adoptable_by =
+            Some((w1, Instant::now() - Duration::from_millis(1)));
+    }
+    let failed = queue.release_expired_adoption_holds().await;
+    assert_eq!(failed, vec![tid]);
+    let info = queue.get_task(&tid).await.unwrap();
+    assert_eq!(info.state, TaskState::Failed);
+    assert_eq!(info.retry_count, 0);
+    assert_eq!(info.failover_count, 0);
+    assert!(queue.ready_views(None, 10).await.0.is_empty());
+
+    // Same when queue-level `RetryPolicy::max_retries == 0`.
+    let q_policy = TaskQueue::with_config(
+        RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        },
+        None,
+    );
+    q_policy.set_session_resume_hold(full_hold).await;
+    q_policy.set_worker_session_resume(w1, true);
+    let tid_p = q_policy.submit(sched6_test_task()).await.unwrap();
+    q_policy
+        .schedule_tasks_batch_in_sessions(&[(tid_p, w1, 1)])
+        .await;
+    q_policy.mark_running(&tid_p, w1).await.unwrap();
+    let bp = Instant::now();
+    q_policy
+        .handle_session_disconnected_with_cause(
+            &w1,
+            Some(1),
+            "TCP connection EOF",
+            false,
+            DisconnectCause::Closed,
+        )
+        .await;
+    let ap = Instant::now();
+    let (_, until_p) = q_policy
+        .inner
+        .read()
+        .await
+        .tasks
+        .get(&tid_p)
+        .unwrap()
+        .adoptable_by
+        .expect("held for full window");
+    assert!(until_p >= bp + full_hold && until_p <= ap + full_hold);
+}
+
+/// SCHED-6 T4: after a closed disconnect, the worker reconnecting with `ResumeSession` inside
+/// the short hold adopts the task back with zero failover charges and one completion.
+#[tokio::test]
+async fn sched6_t4_closed_disconnect_resume_inside_short_hold_adopts_without_failover() {
+    let queue = TaskQueue::new();
+    queue.set_session_resume_hold(Duration::from_secs(30)).await;
+    let w1 = Uuid::new_v4();
+    queue.set_worker_session_resume(w1, true);
+
+    let tid = queue.submit(sched6_test_task()).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(tid, w1, 1)])
+        .await;
+    queue.mark_running(&tid, w1).await.unwrap();
+
+    queue
+        .handle_session_disconnected_with_cause(
+            &w1,
+            Some(1),
+            "TCP connection EOF",
+            false,
+            DisconnectCause::Closed,
+        )
+        .await;
+
+    let outcome = queue.adopt_session_tasks(w1, 2, &[tid]).await;
+    assert_eq!(outcome.newly_adopted, vec![tid]);
+    assert!(outcome.stale_to_cancel.is_empty());
+
+    let info = queue.get_task(&tid).await.unwrap();
+    assert_eq!(info.state, TaskState::Running);
+    assert_eq!(info.retry_count, 0);
+    assert_eq!(info.failover_count, 0);
+
+    let res = queue
+        .record_result_from(
+            w1,
+            Some(2),
+            TaskResult::success(w1, tid, "ran-once", 10, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.disposition, ResultDisposition::Terminal);
+    assert_eq!(res.state, TaskState::Completed);
+    assert_eq!(queue.get_task(&tid).await.unwrap().failover_count, 0);
+}
+
+/// SCHED-6 T5: after a closed disconnect whose short hold expires and a second worker claims
+/// the task, the returning first worker receives `stale_to_cancel` and only one result is kept.
+#[tokio::test]
+async fn sched6_t5_closed_hold_expiry_second_worker_takes_and_first_gets_cancel() {
+    let queue = TaskQueue::new();
+    queue.set_session_resume_hold(Duration::from_secs(30)).await;
+    let w1 = Uuid::new_v4();
+    let w2 = Uuid::new_v4();
+    queue.set_worker_session_resume(w1, true);
+
+    let tid = queue.submit(sched6_test_task()).await.unwrap();
+    queue
+        .schedule_tasks_batch_in_sessions(&[(tid, w1, 1)])
+        .await;
+    queue.mark_running(&tid, w1).await.unwrap();
+
+    queue
+        .handle_session_disconnected_with_cause(
+            &w1,
+            Some(1),
+            "TCP connection EOF",
+            false,
+            DisconnectCause::Closed,
+        )
+        .await;
+
+    {
+        let mut inner = queue.inner.write().await;
+        inner.tasks.get_mut(&tid).unwrap().adoptable_by =
+            Some((w1, Instant::now() - Duration::from_millis(1)));
+    }
+    assert!(queue.release_expired_adoption_holds().await.is_empty());
+
+    queue
+        .schedule_tasks_batch_in_sessions(&[(tid, w2, 1)])
+        .await;
+    queue.mark_running(&tid, w2).await.unwrap();
+
+    let late = queue.adopt_session_tasks(w1, 2, &[tid]).await;
+    assert!(late.newly_adopted.is_empty());
+    assert_eq!(late.stale_to_cancel, vec![tid]);
+
+    // Any late result from w1 is rejected as stale; w2's result is the sole accepted result.
+    let stale_res = queue
+        .record_result_from(
+            w1,
+            Some(2),
+            TaskResult::success(w1, tid, "stale-w1", 10, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_res.disposition, ResultDisposition::Stale);
+
+    let good_res = queue
+        .record_result_from(
+            w2,
+            Some(1),
+            TaskResult::success(w2, tid, "winner-w2", 12, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(good_res.disposition, ResultDisposition::Terminal);
+    assert_eq!(good_res.state, TaskState::Completed);
+    assert_eq!(queue.get_result(&tid).await.unwrap().stdout, "winner-w2");
+}
