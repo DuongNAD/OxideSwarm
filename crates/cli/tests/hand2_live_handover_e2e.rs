@@ -1024,15 +1024,17 @@ async fn bug184_plain_master_after_flags_only_handover_loads_tasks_and_runs_sign
     assert!(!giver_cfg.exists());
     assert!(!taker_cfg.exists());
 
-    // 2. Run `handover give` and `handover take` with FLAGS ONLY (no config file on either side).
+    // 2. Run `handover give` WITHOUT `--listen` (matching the HAND-4 short guide) and `handover
+    //    take` with FLAGS ONLY (no config file on either side). `give` must learn the running
+    //    master's non-8088 bound address (`old_addr`) from `handover.settings.json`, serve
+    //    temporary moving/moved replies on it, save it in `rusty-grid.toml`, and print it in the
+    //    next-start line.
     let mut give_child = base_cmd(&giver_home)
         .args([
             "handover",
             "give",
             "--state-dir",
             &giver_state.display().to_string(),
-            "--listen",
-            &old_addr,
             "--host",
             "127.0.0.1",
         ])
@@ -1040,7 +1042,7 @@ async fn bug184_plain_master_after_flags_only_handover_loads_tasks_and_runs_sign
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn give");
+        .expect("spawn give without --listen");
     if let Some(mut stdin) = give_child.stdin.take() {
         stdin.write_all(b"y\n").expect("write y");
         stdin.flush().expect("flush");
@@ -1090,8 +1092,10 @@ async fn bug184_plain_master_after_flags_only_handover_loads_tasks_and_runs_sign
     let give_out = give_lines.lock().unwrap().join("\n");
     assert!(give_status.success(), "give failed:\n{give_out}");
     assert!(
-        give_out.contains("For the next start (signpost), run: oxideswarm master"),
-        "give must print the next-start command:\n{give_out}"
+        give_out.contains(&format!(
+            "For the next start (signpost on {old_addr}), run: oxideswarm master"
+        )),
+        "give without --listen must print the running master's real address in the next-start line:\n{give_out}"
     );
 
     let new_port = wait_for_port_file(&new_port_file, Duration::from_secs(20));
@@ -1108,9 +1112,14 @@ async fn bug184_plain_master_after_flags_only_handover_loads_tasks_and_runs_sign
     take_master.kill_and_wait();
     old_master.kill_and_wait();
 
-    // Verify both machines persisted their own `state_dir` and `listen` in `rusty-grid.toml`.
+    // Verify both machines persisted their own `state_dir` and real non-default `listen` in `rusty-grid.toml`.
     assert!(taker_cfg.is_file(), "taker rusty-grid.toml must be written");
     assert!(giver_cfg.is_file(), "giver rusty-grid.toml must be written");
+    let giver_cfg_text = fs::read_to_string(&giver_cfg).expect("read giver rusty-grid.toml");
+    assert!(
+        giver_cfg_text.contains(&format!("listen = \"{old_addr}\"")),
+        "giver without --listen must still persist the running master's listen ({old_addr}):\n{giver_cfg_text}"
+    );
 
     // 4. Start a PLAIN `oxideswarm master` (ZERO flags!) on the NEW machine and verify old tasks.
     let plain_new_child = base_cmd(&taker_home)

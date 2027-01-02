@@ -40,9 +40,10 @@ use super::channel::{
     send_giver_control_reply, GiverSpakeOutcome,
 };
 use super::protocol::{
-    DataMessage, FaultInjection, FaultSide, GiverControlReply, HandoverMasterSettings, TakerHello,
-    DISK_SAFETY_MARGIN_BYTES, HANDOVER_BURN_MESSAGE, HANDOVER_CONTROL_STEP_TIMEOUT,
-    HANDOVER_DATA_STEP_TIMEOUT, HANDOVER_SETTINGS_FILE, MAX_METADATA_FILE_BYTES,
+    DataMessage, FaultInjection, FaultSide, GiverControlReply, HandoverMasterSettings,
+    LocalHandoverSettingsFile, TakerHello, DISK_SAFETY_MARGIN_BYTES, HANDOVER_BURN_MESSAGE,
+    HANDOVER_CONTROL_STEP_TIMEOUT, HANDOVER_DATA_STEP_TIMEOUT, HANDOVER_SETTINGS_FILE,
+    MAX_METADATA_FILE_BYTES,
 };
 
 /// Options controlling `handover give` (CLI and library/test entrypoints).
@@ -55,15 +56,15 @@ pub struct GiveOptions {
     pub node_key_path: Option<PathBuf>,
     /// Optional explicit `cluster.secret` file path override.
     pub secret_file_path: Option<PathBuf>,
-    /// Optional TOML config file path where the old master's `state_dir` is recorded when absent
-    /// so a plain `oxideswarm master` after a reboot runs as the signpost (BUG-184).
+    /// Optional TOML config file path where the old master's `state_dir` and `listen` are recorded
+    /// when absent so a plain `oxideswarm master` after a reboot runs as the signpost (BUG-184).
     pub config_path: Option<PathBuf>,
-    /// Explicit non-zero grid listen address passed via CLI/env on `give`, persisted into the old
-    /// machine's config when `[master].state_dir` and `[master].listen` are absent (BUG-184).
-    pub persist_listen: Option<SocketAddr>,
-    /// Old master's TCP grid address to bind temporary `"moving"` / `"moved"` answers on during
-    /// steps 4–7 (when known).
+    /// Explicit old master grid listen address passed via CLI flag or env to `give` (highest
+    /// precedence in `flag/env -> running master -> config file -> default`, BUG-184).
     pub old_master_listen: Option<SocketAddr>,
+    /// Fallback default listen address (`127.0.0.1:8088` in CLI; `None` in unit tests that
+    /// intentionally disable binding a temporary signpost listener).
+    pub default_old_master_listen: Option<SocketAddr>,
     /// How long to wait for a running master to release `store.lock` after `handover.request`.
     pub stop_timeout: Duration,
     /// How long `give` waits for a valid SPAKE2 taker before timing out (600 s in CLI).
@@ -98,6 +99,9 @@ pub struct GiveOutcome {
     pub master_was_running: bool,
     /// Absolute path of the old master's state directory.
     pub abs_state_dir: PathBuf,
+    /// Effective listen address resolved for the old master (`flag/env -> running master ->
+    /// config file -> default`, BUG-184).
+    pub effective_listen: Option<SocketAddr>,
     /// Whether the old master's `state_dir` was persisted into its config file after commit.
     pub config_persist: GiverConfigPersistOutcome,
 }
@@ -264,6 +268,7 @@ where
             master_was_running: false,
             abs_state_dir: resolve_absolute_path(&paths.state_dir)
                 .unwrap_or_else(|_| paths.state_dir.clone()),
+            effective_listen: None,
             config_persist: GiverConfigPersistOutcome::NoConfigPath,
         });
     }
@@ -274,7 +279,14 @@ where
         .await
         .map_err(GridError::Io)?;
     let data_port = data_listener.local_addr().map_err(GridError::Io)?.port();
-    let old_master_probe_addr = opts.old_master_listen.map(|sa| {
+    let peeked_live_listen = peek_live_handover_listen(&paths.state_dir);
+    let step2_old_listen = resolve_old_master_listen(
+        opts.old_master_listen,
+        peeked_live_listen,
+        config_file,
+        opts.default_old_master_listen,
+    );
+    let old_master_probe_addr = step2_old_listen.map(|sa| {
         let ip = normalize_ip(sa.ip());
         let host_ip = if ip.is_unspecified() { local_ip } else { ip };
         SocketAddr::new(host_ip, sa.port()).to_string()
@@ -360,13 +372,29 @@ where
     )
     .await?;
 
-    // Step 4: stop old master cleanly (D4), take store.lock, serve "moving", compact, send delta.
+    // Step 4: stop old master cleanly (D4), take store.lock, read its live settings + bound
+    // listen address, serve "moving" on the exact old address, compact, and send delta.
     let (store, recovered, master_was_running) =
         stop_master_and_open_store(&paths.state_dir, opts.stop_timeout).await?;
     let stopped_at = Instant::now();
 
-    let (temp_listener, auth_creds) = start_moving_listener_if_configured(
+    let live_file = consume_live_handover_settings(&paths.state_dir, master_was_running)?;
+    let live_listen = live_file
+        .as_ref()
+        .and_then(|f| f.listen_addr.as_deref())
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|sa| sa.port() != 0);
+    let effective_old_listen = resolve_old_master_listen(
         opts.old_master_listen,
+        live_listen,
+        config_file,
+        opts.default_old_master_listen,
+    );
+    let effective_settings = live_file.map(|f| f.settings);
+    let effective_auth = effective_settings.as_ref().and_then(|s| s.auth.clone());
+
+    let (temp_listener, auth_creds) = start_moving_listener_if_configured(
+        effective_old_listen,
         paths,
         taker_node_pubkey,
         config_file,
@@ -380,7 +408,7 @@ where
         recovered,
         paths,
         next_epoch,
-        master_was_running,
+        effective_settings,
         taker_is_windows,
         config_file,
         secret_opts,
@@ -389,8 +417,8 @@ where
     )
     .await;
 
-    let (verified_addrs, effective_auth) = match step45_res {
-        Ok(pair) => pair,
+    let verified_addrs = match step45_res {
+        Ok(addrs) => addrs,
         Err(e) => {
             let abort_reason = match &e {
                 GridError::ConnectionFailed(msg) => msg.clone(),
@@ -510,7 +538,7 @@ where
     let config_persist = match record_giver_state_dir_in_config(
         opts.config_path.as_deref(),
         &paths.state_dir,
-        opts.persist_listen,
+        effective_old_listen,
         effective_auth.as_deref(),
     ) {
         Ok(outcome) => outcome,
@@ -534,6 +562,7 @@ where
         master_pause: Some(pause),
         master_was_running,
         abs_state_dir,
+        effective_listen: effective_old_listen,
         config_persist,
     })
 }
@@ -816,13 +845,52 @@ async fn start_moving_listener_if_configured(
     )
 }
 
+/// Resolves the old master's grid listen address in strict precedence order (BUG-184):
+/// 1. CLI `--listen` or env (`RUSTY_GRID_MASTER_LISTEN` / `RUSTY_GRID_LISTEN`) passed to `give`
+/// 2. Concrete bound address of the running master (`handover.settings.json`)
+/// 3. `[master].listen` from the config file
+/// 4. Default (`127.0.0.1:8088` in CLI)
+pub(crate) fn resolve_old_master_listen(
+    explicit_listen: Option<SocketAddr>,
+    live_listen: Option<SocketAddr>,
+    config_file: Option<&ConfigFile>,
+    default_listen: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    let config_listen = config_file
+        .and_then(|c| c.master.as_ref())
+        .and_then(|m| m.listen.as_deref())
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|sa| sa.port() != 0);
+    explicit_listen
+        .filter(|sa| sa.port() != 0)
+        .or_else(|| live_listen.filter(|sa| sa.port() != 0))
+        .or(config_listen)
+        .or_else(|| default_listen.filter(|sa| sa.port() != 0))
+}
+
+/// Peeks the running master's bound `listen_addr` from `<state_dir>/handover.settings.json`
+/// without removing it (used in step 2 to report `old_master_probe_addr` to the taker before step
+/// 4 stops the master).
+fn peek_live_handover_listen(state_dir: &Path) -> Option<SocketAddr> {
+    let path = state_dir.join(HANDOVER_SETTINGS_FILE);
+    let bytes = read_optional_regular(&path, MAX_METADATA_FILE_BYTES)
+        .ok()
+        .flatten()?;
+    let parsed: LocalHandoverSettingsFile = serde_json::from_slice(&bytes).ok()?;
+    parsed
+        .listen_addr
+        .as_deref()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|sa| sa.port() != 0)
+}
+
 /// Reads and removes `<state_dir>/handover.settings.json` written by a live running master before
 /// it released `store.lock`. When no master was running (`!master_was_running`), removes any stale
 /// copy and returns `None` so the config file is used instead.
 fn consume_live_handover_settings(
     state_dir: &Path,
     master_was_running: bool,
-) -> GridResult<Option<HandoverMasterSettings>> {
+) -> GridResult<Option<LocalHandoverSettingsFile>> {
     let path = state_dir.join(HANDOVER_SETTINGS_FILE);
     let raw = read_optional_regular(&path, MAX_METADATA_FILE_BYTES)?;
     let _ = fs::remove_file(&path);
@@ -831,12 +899,13 @@ fn consume_live_handover_settings(
     }
     match raw {
         Some(bytes) => {
-            let parsed: HandoverMasterSettings = serde_json::from_slice(&bytes).map_err(|e| {
-                GridError::Config(format!(
-                    "invalid live master settings in {}: {e}",
-                    path.display()
-                ))
-            })?;
+            let parsed: LocalHandoverSettingsFile =
+                serde_json::from_slice(&bytes).map_err(|e| {
+                    GridError::Config(format!(
+                        "invalid live master settings in {}: {e}",
+                        path.display()
+                    ))
+                })?;
             Ok(Some(parsed))
         }
         None => Ok(None),
@@ -850,13 +919,13 @@ async fn run_steps_4_and_5(
     recovered: rusty_grid_master::store::Recovered,
     paths: &ResolvedMasterPaths,
     next_epoch: u64,
-    master_was_running: bool,
+    effective_settings: Option<HandoverMasterSettings>,
     taker_is_windows: bool,
     config_file: Option<&ConfigFile>,
     secret_opts: &SecretOpts,
     auth_creds: &GiverAuthCreds,
     fault: Option<FaultInjection>,
-) -> GridResult<(Vec<String>, Option<String>)> {
+) -> GridResult<Vec<String>> {
     // Compact without losing `Running`/`Scheduled` state or `max_retries=0` tasks.
     let snapshot = fold_recovered_to_snapshot(recovered);
     store.compact(snapshot.clone())?.await?;
@@ -878,9 +947,6 @@ async fn run_steps_4_and_5(
         HANDOVER_DATA_STEP_TIMEOUT,
     )
     .await?;
-
-    let effective_settings = consume_live_handover_settings(&paths.state_dir, master_was_running)?;
-    let effective_auth = effective_settings.as_ref().and_then(|s| s.auth.clone());
 
     // Generate a fresh ephemeral keypair for the step-5 identity probe so handover never depends
     // on the old machine's `local-host` key still being enrolled (CT0 finding) and step 5 admits
@@ -962,7 +1028,7 @@ async fn run_steps_4_and_5(
         }
         return Err(last_err.unwrap_or(GridError::ConnectionClosed));
     }
-    Ok((verified, effective_auth))
+    Ok(verified)
 }
 
 /// Prints the local machine's best non-loopback address hint if available.

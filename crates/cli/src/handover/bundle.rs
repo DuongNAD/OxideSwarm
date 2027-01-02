@@ -1101,14 +1101,15 @@ pub(crate) enum GiverConfigPersistOutcome {
     NoConfigPath,
 }
 
-/// Records the old machine's absolute `state_dir` (and explicit `listen` / `auth` if absent) in
-/// `[master]` when `[master].state_dir` is not already in `config_path`, so a plain
-/// `oxideswarm master` after a reboot runs as the handover signpost instead of a second empty
-/// master (BUG-184).
+/// Records the old machine's absolute `state_dir` (when absent) and its resolved `listen` /
+/// `auth` (when absent) in `[master]` of `config_path`, so a plain `oxideswarm master` after a
+/// reboot runs as the handover signpost on the right address instead of a second empty master or
+/// loopback-only listener (BUG-184). Never modifies a config file whose `[master].state_dir`
+/// already points to another directory.
 pub(crate) fn record_giver_state_dir_in_config(
     config_path: Option<&Path>,
     state_dir: &Path,
-    explicit_listen: Option<SocketAddr>,
+    resolved_listen: Option<SocketAddr>,
     effective_auth: Option<&str>,
 ) -> GridResult<GiverConfigPersistOutcome> {
     let Some(cfg_path) = config_path else {
@@ -1117,16 +1118,16 @@ pub(crate) fn record_giver_state_dir_in_config(
     let abs_state_dir = resolve_absolute_path_utf8(state_dir)?;
     let mut doc = read_config_toml_doc(cfg_path)?;
 
+    let mut had_matching_state_dir = false;
     if let Some(existing) = existing_master_state_dir(&doc) {
         if paths_refer_to_same_dir(Path::new(existing), state_dir)? {
-            return Ok(GiverConfigPersistOutcome::AlreadyConfigured {
+            had_matching_state_dir = true;
+        } else {
+            return Ok(GiverConfigPersistOutcome::KeptOtherStateDir {
                 path: cfg_path.to_path_buf(),
+                existing: existing.to_string(),
             });
         }
-        return Ok(GiverConfigPersistOutcome::KeptOtherStateDir {
-            path: cfg_path.to_path_buf(),
-            existing: existing.to_string(),
-        });
     }
 
     if !doc.contains_key("master") {
@@ -1138,7 +1139,12 @@ pub(crate) fn record_giver_state_dir_in_config(
             cfg_path.display()
         ))
     })?;
-    table["state_dir"] = toml_edit::value(abs_state_dir);
+
+    let mut changed = false;
+    if !had_matching_state_dir {
+        table["state_dir"] = toml_edit::value(abs_state_dir);
+        changed = true;
+    }
 
     let has_listen = table
         .get("listen")
@@ -1146,8 +1152,9 @@ pub(crate) fn record_giver_state_dir_in_config(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
     if !has_listen {
-        if let Some(sa) = explicit_listen.filter(|sa| sa.port() != 0) {
+        if let Some(sa) = resolved_listen.filter(|sa| sa.port() != 0) {
             table["listen"] = toml_edit::value(sa.to_string());
+            changed = true;
         }
     }
     let has_auth = table
@@ -1158,7 +1165,14 @@ pub(crate) fn record_giver_state_dir_in_config(
     if !has_auth {
         if let Some(auth) = effective_auth.map(str::trim).filter(|s| !s.is_empty()) {
             table["auth"] = toml_edit::value(auth);
+            changed = true;
         }
+    }
+
+    if !changed {
+        return Ok(GiverConfigPersistOutcome::AlreadyConfigured {
+            path: cfg_path.to_path_buf(),
+        });
     }
 
     write_private_durable(cfg_path, doc.to_string().as_bytes()).map_err(GridError::Io)?;

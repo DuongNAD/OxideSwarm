@@ -33,7 +33,9 @@ use self::bundle::{
     GiverConfigPersistOutcome, SeenWorkerRecord, HANDOVER_SEEN_FILE,
 };
 use self::give::{format_give_host_hint, run_give_with_hooks, GiveOptions};
-pub(crate) use self::protocol::{HandoverMasterSettings, HANDOVER_SETTINGS_FILE};
+pub(crate) use self::protocol::{
+    HandoverMasterSettings, LocalHandoverSettingsFile, HANDOVER_SETTINGS_FILE,
+};
 use self::take::{list_sibling_incoming_dirs, run_take_finish, run_take_with_hooks, TakeOptions};
 
 /// Arguments for `oxideswarm handover`.
@@ -315,13 +317,13 @@ async fn run_give_cli(
         })
         .and_then(|s| s.parse::<SocketAddr>().ok())
         .filter(|sa| sa.port() != 0);
-    let listen_str = resolve_string(
+    let fallback_listen_str = resolve_string(
         args.listen,
         &["RUSTY_GRID_MASTER_LISTEN", "RUSTY_GRID_LISTEN"],
         master_cfg.and_then(|m| m.listen.clone()),
         DEFAULT_MASTER_ADDR,
     );
-    let old_master_listen = listen_str.parse::<SocketAddr>().ok();
+    let default_old_master_listen = DEFAULT_MASTER_ADDR.parse::<SocketAddr>().ok();
     let advertise_host = args.host.clone();
     let config_path = resolve_handover_config_path(config_file);
     let explicit_p2p_key = args.p2p_key_file.clone();
@@ -333,8 +335,8 @@ async fn run_give_cli(
         node_key_path: None,
         secret_file_path: None,
         config_path,
-        persist_listen: explicit_listen,
-        old_master_listen,
+        old_master_listen: explicit_listen,
+        default_old_master_listen,
         stop_timeout: Duration::from_secs(args.stop_timeout_secs.max(1)),
         control_accept_timeout: Duration::from_secs(600),
         data_step_timeout: protocol::HANDOVER_DATA_STEP_TIMEOUT,
@@ -377,9 +379,16 @@ async fn run_give_cli(
             pause_ms,
             outcome.moved_to.join(", ")
         );
+        let effective_listen_str = outcome
+            .effective_listen
+            .map(|sa| sa.to_string())
+            .unwrap_or(fallback_listen_str);
         let configured_in = match &outcome.config_persist {
             GiverConfigPersistOutcome::Written { path } => {
-                println!("Saved old master state directory in {}.", path.display());
+                println!(
+                    "Saved old master state directory and listen ({effective_listen_str}) in {}.",
+                    path.display()
+                );
                 Some(path.as_path())
             }
             GiverConfigPersistOutcome::AlreadyConfigured { path } => Some(path.as_path()),
@@ -403,7 +412,7 @@ async fn run_give_cli(
         let next_cmd = format_next_master_start_cmd(
             configured_in,
             &outcome.abs_state_dir,
-            &listen_str,
+            &effective_listen_str,
             secret_opts.file.as_deref(),
             explicit_p2p_key.as_deref(),
         );
@@ -411,10 +420,10 @@ async fn run_give_cli(
             println!(
                 "The running master on this machine is transitioning into the handover signpost."
             );
-            println!("For the next start (signpost), run: {next_cmd}");
+            println!("For the next start (signpost on {effective_listen_str}), run: {next_cmd}");
         } else {
             println!(
-                "Old master was not running; start the signpost on this machine with: {next_cmd}"
+                "Old master was not running; start the signpost on this machine ({effective_listen_str}) with: {next_cmd}"
             );
         }
         println!(

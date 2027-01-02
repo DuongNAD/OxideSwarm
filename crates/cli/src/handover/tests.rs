@@ -41,7 +41,7 @@ use super::bundle::{
 use super::channel::{
     accept_encrypted_data_channel, connect_encrypted_data_channel, create_private_dir,
 };
-use super::give::{run_give_with_hooks, GiveOptions};
+use super::give::{resolve_old_master_listen, run_give_with_hooks, GiveOptions};
 use super::protocol::{FaultInjection, FaultSide, HANDOVER_BURN_MESSAGE};
 use super::take::{run_take_finish, run_take_with_hooks, TakeOptions};
 use super::{cancel_handover_state_dir, inspect_handover_status, retire_moved_master};
@@ -500,8 +500,8 @@ async fn run_pair_for_test(
         node_key_path: Some(fx.giver_node_key.clone()),
         secret_file_path: Some(fx.giver_secret_file.clone()),
         config_path: Some(fx.giver_config.clone()),
-        persist_listen: old_master_listen,
         old_master_listen,
+        default_old_master_listen: None,
         stop_timeout: Duration::from_secs(5),
         control_accept_timeout: Duration::from_millis(800),
         data_step_timeout: Duration::from_secs(5),
@@ -991,7 +991,7 @@ async fn handover_happy_path_live_master_stop_settings_and_round_trip() {
             node_key_path: Some(fx.taker_node_key.clone()),
             secret_file_path: Some(fx.taker_secret_file.clone()),
             config_path: None,
-            persist_listen: None,
+            default_old_master_listen: None,
             old_master_listen: None,
             stop_timeout: Duration::from_secs(5),
             control_accept_timeout: Duration::from_secs(5),
@@ -1165,7 +1165,7 @@ async fn handover_non_goals_replace_renames_old_dir_and_never_deletes() {
             node_key_path: Some(fx.giver_node_key.clone()),
             secret_file_path: Some(fx.giver_secret_file.clone()),
             config_path: None,
-            persist_listen: None,
+            default_old_master_listen: None,
             old_master_listen: None,
             stop_timeout: Duration::from_secs(5),
             control_accept_timeout: Duration::from_secs(5),
@@ -1341,7 +1341,7 @@ async fn handover_d2_wrong_code_burns_on_first_guess() {
             node_key_path: Some(fx.giver_node_key.clone()),
             secret_file_path: Some(fx.giver_secret_file.clone()),
             config_path: None,
-            persist_listen: None,
+            default_old_master_listen: None,
             old_master_listen: None,
             stop_timeout: Duration::from_secs(5),
             control_accept_timeout: Duration::from_secs(5),
@@ -1482,7 +1482,7 @@ async fn handover_refuses_foreign_taker_secret_when_giver_has_no_secret_and_rena
                 node_key_path: Some(fx.giver_node_key.clone()),
                 secret_file_path: Some(fx.giver_secret_file.clone()),
                 config_path: None,
-                persist_listen: None,
+                default_old_master_listen: None,
                 old_master_listen: None,
                 stop_timeout: Duration::from_secs(5),
                 control_accept_timeout: Duration::from_secs(5),
@@ -1614,7 +1614,7 @@ async fn handover_never_overwrites_other_cluster_keys_without_replace_and_allows
                 node_key_path: Some(fx.giver_node_key.clone()),
                 secret_file_path: Some(fx.giver_secret_file.clone()),
                 config_path: None,
-                persist_listen: None,
+                default_old_master_listen: None,
                 old_master_listen: None,
                 stop_timeout: Duration::from_secs(5),
                 control_accept_timeout: Duration::from_secs(5),
@@ -1966,7 +1966,7 @@ async fn bug184_take_refuses_different_config_state_dir_before_commit_and_replac
                 node_key_path: Some(fx.giver_node_key.clone()),
                 secret_file_path: Some(fx.giver_secret_file.clone()),
                 config_path: Some(fx.giver_config.clone()),
-                persist_listen: None,
+                default_old_master_listen: None,
                 old_master_listen: None,
                 stop_timeout: Duration::from_secs(5),
                 control_accept_timeout: Duration::from_secs(5),
@@ -2080,10 +2080,74 @@ fn bug184_giver_config_persist_rules() {
         out3,
         GiverConfigPersistOutcome::KeptOtherStateDir {
             path: cfg.clone(),
-            existing: abs_a,
+            existing: abs_a.clone(),
         }
     );
     assert_eq!(fs::read_to_string(&cfg).unwrap(), before);
+
+    // 4. Existing matching state_dir without listen gets listen filled in without changing state_dir.
+    let state_only_cfg = dir.path().join("state-only.toml");
+    fs::write(
+        &state_only_cfg,
+        format!(
+            "[master]\nstate_dir = {}\n",
+            serde_json::to_string(&abs_a).unwrap()
+        ),
+    )
+    .unwrap();
+    let out4 = record_giver_state_dir_in_config(
+        Some(&state_only_cfg),
+        &state_a,
+        Some("0.0.0.0:18555".parse().unwrap()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        out4,
+        GiverConfigPersistOutcome::Written {
+            path: state_only_cfg.clone()
+        }
+    );
+    let doc4: toml_edit::DocumentMut = fs::read_to_string(&state_only_cfg)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(doc4["master"]["state_dir"].as_str(), Some(abs_a.as_str()));
+    assert_eq!(doc4["master"]["listen"].as_str(), Some("0.0.0.0:18555"));
+
+    // 5. Precedence order for old master listen: flag/env > running master > config > default.
+    let explicit: SocketAddr = "0.0.0.0:19001".parse().unwrap();
+    let live: SocketAddr = "0.0.0.0:19002".parse().unwrap();
+    let cfg_addr: SocketAddr = "0.0.0.0:19003".parse().unwrap();
+    let default: SocketAddr = "127.0.0.1:8088".parse().unwrap();
+    let cfg_with_listen = ConfigFile {
+        master: Some(MasterFileConfig {
+            listen: Some(cfg_addr.to_string()),
+            ..MasterFileConfig::default()
+        }),
+        ..ConfigFile::default()
+    };
+    assert_eq!(
+        resolve_old_master_listen(
+            Some(explicit),
+            Some(live),
+            Some(&cfg_with_listen),
+            Some(default)
+        ),
+        Some(explicit)
+    );
+    assert_eq!(
+        resolve_old_master_listen(None, Some(live), Some(&cfg_with_listen), Some(default)),
+        Some(live)
+    );
+    assert_eq!(
+        resolve_old_master_listen(None, None, Some(&cfg_with_listen), Some(default)),
+        Some(cfg_addr)
+    );
+    assert_eq!(
+        resolve_old_master_listen(None, None, None, Some(default)),
+        Some(default)
+    );
 }
 
 /// BUG-184: step-5 firewall / unreachable-port message names the port, states nothing was moved,
@@ -2127,7 +2191,7 @@ async fn bug184_step5_unreachable_message_names_port_and_firewall_on_both_sides(
             node_key_path: Some(fx.giver_node_key.clone()),
             secret_file_path: Some(fx.giver_secret_file.clone()),
             config_path: Some(fx.giver_config.clone()),
-            persist_listen: None,
+            default_old_master_listen: None,
             old_master_listen: None,
             stop_timeout: Duration::from_secs(5),
             control_accept_timeout: Duration::from_secs(5),
