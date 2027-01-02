@@ -349,6 +349,31 @@ pub struct TaskStore {
     shared: Arc<Shared>,
 }
 
+/// Exclusive advisory lock guard on `<state_dir>/store.lock` for offline administrative tools
+/// (such as `oxideswarm members owner --offline`, design 0130 D2).
+pub struct StateDirLockGuard {
+    file: File,
+}
+
+impl Drop for StateDirLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Acquires `<state_dir>/store.lock` without blocking, returning `Ok(None)` when a running master
+/// or another offline tool currently holds it.
+pub fn try_acquire_state_dir_lock(state_dir: &Path) -> GridResult<Option<StateDirLockGuard>> {
+    prepare_dir(state_dir)?;
+    let lock_path = state_dir.join(LOCK_FILE);
+    let file = open_rw(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(StateDirLockGuard { file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(storage_io(&lock_path, "lock", e)),
+    }
+}
+
 impl std::fmt::Debug for TaskStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskStore").field("dir", &self.dir).finish()

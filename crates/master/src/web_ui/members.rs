@@ -20,7 +20,7 @@ use rusty_grid_core::GridError;
 
 use crate::auth::AuthIdentity;
 use crate::member_connections::ActiveMemberConnection;
-use crate::server::{revoke_member_with_teardown, run_member_store_blocking};
+use crate::server::{revoke_member_with_teardown, run_member_store_blocking, AdminCaller};
 
 use super::{json_error, WebUiState};
 
@@ -149,6 +149,7 @@ fn parse_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, (StatusCo
 
 fn map_member_store_error(err: GridError, not_found_prefix: &str) -> Response {
     match err {
+        GridError::AuthFailed(inner) => json_error(StatusCode::FORBIDDEN, inner),
         GridError::Config(inner) if inner.starts_with(not_found_prefix) => {
             json_error(StatusCode::NOT_FOUND, inner)
         }
@@ -285,8 +286,10 @@ pub(super) async fn api_approve_member(
     };
 
     let members_store = state.auth_ctx.members.clone();
-    match run_member_store_blocking(move || members_store.approve_pending(&target, &formatted_code))
-        .await
+    match run_member_store_blocking(move || {
+        members_store.approve_pending(&target, &formatted_code, AdminCaller::Dashboard)
+    })
+    .await
     {
         Ok(entry) => {
             tracing::info!(actor = actor(&identity), member = %entry.id, name = %entry.name, "dashboard: member approved");
@@ -325,6 +328,7 @@ pub(super) async fn api_revoke_member(
 ) -> Response {
     match revoke_member_with_teardown(
         target,
+        AdminCaller::Dashboard,
         None,
         &state.auth_ctx,
         &state.registry,
@@ -364,8 +368,10 @@ pub(super) async fn api_rename_member(
         Err((status, msg)) => return json_error(status, msg),
     };
     let members_store = state.auth_ctx.members.clone();
-    match run_member_store_blocking(move || members_store.rename_member(&target, &payload.name))
-        .await
+    match run_member_store_blocking(move || {
+        members_store.rename_member(&target, &payload.name, AdminCaller::Dashboard)
+    })
+    .await
     {
         Ok(entry) => {
             tracing::info!(actor = actor(&identity), member = %entry.id, name = %entry.name, "dashboard: member renamed");
@@ -465,10 +471,13 @@ pub(super) async fn api_create_invite(
     let auth_ctx = state.auth_ctx.clone();
     let create_res = run_member_store_blocking(move || {
         let pk = auth_ctx.ensure_v3_key_persisted()?;
-        let rec =
-            auth_ctx
-                .members
-                .create_invite(roles, max_uses, expires_in_secs, require_approval)?;
+        let rec = auth_ctx.members.create_invite(
+            roles,
+            max_uses,
+            expires_in_secs,
+            require_approval,
+            AdminCaller::Dashboard,
+        )?;
         Ok((pk, rec))
     })
     .await;
@@ -1207,5 +1216,182 @@ mod tests {
         let (st, _) =
             response_json(api_revoke_member(State(state), Path(member_id), None).await).await;
         assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn ct1_dashboard_refuses_all_four_admin_ops_when_owner_is_set_and_protects_last_admin() {
+        use rusty_grid_core::noise_auth::{compute_enroll_proof, derive_pairing_code, NodeKeypair};
+
+        let host_kp = NodeKeypair::generate().unwrap();
+        let phone_kp = NodeKeypair::generate().unwrap();
+        let other_admin_kp = NodeKeypair::generate().unwrap();
+        let worker_kp = NodeKeypair::generate().unwrap();
+
+        let store = crate::server::MemberStore::from_entries(vec![
+            MemberEntry::new("local-host", *host_kp.public_key(), vec![MemberRole::Admin]),
+            MemberEntry::new("phone", *phone_kp.public_key(), vec![MemberRole::Admin]),
+            MemberEntry::new(
+                "other-admin",
+                *other_admin_kp.public_key(),
+                vec![MemberRole::Admin],
+            ),
+            MemberEntry::new(
+                "worker-1",
+                *worker_kp.public_key(),
+                vec![MemberRole::Worker],
+            ),
+        ]);
+        store.set_owner("phone").unwrap();
+
+        // Queue a pending admin enrollment so we can test dashboard approve refusal.
+        let admin_inv = store
+            .create_invite(
+                vec![MemberRole::Admin],
+                1,
+                3600,
+                true,
+                AdminCaller::LocalHost,
+            )
+            .unwrap();
+        let cand_kp = NodeKeypair::generate().unwrap();
+        let hash = [0x42u8; 32];
+        let proof = compute_enroll_proof(&admin_inv.invite_secret.0, &hash);
+        let (pending_id, _rx) = match store
+            .handle_enroll_request(
+                *cand_kp.public_key(),
+                &hash,
+                "1111-2222-3333-4444",
+                "127.0.0.1:47000",
+                &admin_inv.invite_id,
+                &proof,
+                "cand-admin".into(),
+                "linux".into(),
+                "x86_64".into(),
+            )
+            .unwrap()
+        {
+            crate::server::members::EnrollOutcome::Pending {
+                pending_id,
+                decision_rx,
+            } => (pending_id, decision_rx),
+            _ => panic!("expected Pending"),
+        };
+        let code = derive_pairing_code(&hash).as_str().to_string();
+
+        let state = members_test_state(crate::server::AuthMode::Both, store.clone(), true);
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+
+        // 1. Create admin invite -> 403 FORBIDDEN naming the owner's device.
+        let (st, body) = response_json(
+            api_create_invite(
+                State(state.clone()),
+                None,
+                json_headers.clone(),
+                Bytes::from_static(br#"{"roles": ["admin"], "max_uses": 1}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(body["message"].as_str().unwrap().contains("owner's device"));
+
+        // 2. Approve admin enrollment -> 403 FORBIDDEN naming the owner's device.
+        let (st, body) = response_json(
+            api_approve_member(
+                State(state.clone()),
+                Path(pending_id),
+                None,
+                Ok(Json(ApproveMemberPayload {
+                    pairing_code: code,
+                    fingerprint: None,
+                })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(body["message"].as_str().unwrap().contains("owner's device"));
+
+        // 3. Rename admin -> 403 FORBIDDEN naming the owner's device.
+        let (st, body) = response_json(
+            api_rename_member(
+                State(state.clone()),
+                Path(other_admin_kp.member_id()),
+                None,
+                Ok(Json(RenameMemberPayload {
+                    name: "renamed-by-dash".into(),
+                })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(body["message"].as_str().unwrap().contains("owner's device"));
+
+        // 4. Revoke admin (and revoke owner) -> 403 FORBIDDEN.
+        let (st, body) = response_json(
+            api_revoke_member(State(state.clone()), Path(other_admin_kp.member_id()), None).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(body["message"].as_str().unwrap().contains("owner's device"));
+
+        let (st, body) = response_json(
+            api_revoke_member(State(state.clone()), Path(phone_kp.member_id()), None).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(body["message"].as_str().unwrap().contains("from afar"));
+
+        // 5. Worker operations still succeed from the dashboard.
+        let (st, _) = response_json(
+            api_create_invite(
+                State(state.clone()),
+                None,
+                json_headers,
+                Bytes::from_static(br#"{"roles": ["worker"], "max_uses": 1}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = response_json(
+            api_rename_member(
+                State(state.clone()),
+                Path(worker_kp.member_id()),
+                None,
+                Ok(Json(RenameMemberPayload {
+                    name: "worker-renamed".into(),
+                })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) =
+            response_json(api_revoke_member(State(state), Path(worker_kp.member_id()), None).await)
+                .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 6. With no owner set, dashboard cannot revoke the last admin -> 400 BAD_REQUEST.
+        let sole_store = crate::server::MemberStore::from_entries(vec![MemberEntry::new(
+            "sole-admin",
+            *host_kp.public_key(),
+            vec![MemberRole::Admin],
+        )]);
+        let sole_state = members_test_state(crate::server::AuthMode::Both, sole_store, true);
+        let (st, body) = response_json(
+            api_revoke_member(State(sole_state), Path(host_kp.member_id()), None).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("enrol another admin first"));
     }
 }
