@@ -607,6 +607,16 @@ pub(crate) fn master_messages() -> Vec<(&'static str, MasterMessage)> {
                 },
             },
         ),
+        (
+            "PrepareTakeover",
+            MasterMessage::PrepareTakeover {
+                handover_secret: crate::noise_auth::RedactedBytes32([0x7c; 32]),
+                data_port: 18_444,
+                next_epoch: 2,
+                old_master_probe_addr: Some("192.0.2.10:8088".into()),
+                giver_data_addr: Some("192.0.2.10:18444".into()),
+            },
+        ),
     ];
     check_instances("MasterMessage", &all, |msg| match msg {
         MasterMessage::RegisterAck { .. } => "RegisterAck",
@@ -618,6 +628,7 @@ pub(crate) fn master_messages() -> Vec<(&'static str, MasterMessage)> {
         MasterMessage::RoleHandoverAck { .. } => "RoleHandoverAck",
         MasterMessage::UnknownVariant { .. } => "UnknownVariant",
         MasterMessage::BlobReply { .. } => "BlobReply",
+        MasterMessage::PrepareTakeover { .. } => "PrepareTakeover",
     });
     all
 }
@@ -739,6 +750,18 @@ pub(crate) fn client_messages() -> Vec<(&'static str, ClientMessage)> {
                 follow: true,
             },
         ),
+        (
+            "PlanHandover",
+            ClientMessage::PlanHandover {
+                worker_id: worker_id(),
+            },
+        ),
+        (
+            "ConfirmHandover",
+            ClientMessage::ConfirmHandover {
+                plan_id: "plan-0123456789abcdef".into(),
+            },
+        ),
     ];
     check_instances("ClientMessage", &all, |msg| match msg {
         ClientMessage::SubmitTask { .. } => "SubmitTask",
@@ -763,6 +786,8 @@ pub(crate) fn client_messages() -> Vec<(&'static str, ClientMessage)> {
         ClientMessage::RenameMember { .. } => "RenameMember",
         ClientMessage::ReleaseWorkerId { .. } => "ReleaseWorkerId",
         ClientMessage::SubscribeTaskOutput { .. } => "SubscribeTaskOutput",
+        ClientMessage::PlanHandover { .. } => "PlanHandover",
+        ClientMessage::ConfirmHandover { .. } => "ConfirmHandover",
     });
     all
 }
@@ -1000,6 +1025,30 @@ pub(crate) fn client_responses() -> Vec<(&'static str, ClientResponse)> {
                 terminal_status: Some(TaskStatus::Completed),
             },
         ),
+        (
+            "HandoverPlan",
+            ClientResponse::HandoverPlan {
+                plan_id: "plan-0123456789abcdef".into(),
+                target_worker_id: worker_id(),
+                target_name: "standby-box".into(),
+                target_key_short: "a1b2c3d4e5f6".into(),
+                tasks_waiting: 4,
+                tasks_running: 2,
+                tasks_zero_retry_running: 1,
+                files_bytes: 1_048_576,
+                members_count: 5,
+                warnings: vec![
+                    "target worker runs tasks without isolation; tasks running there can read the keys of this cluster".into(),
+                ],
+                expires_in_secs: 120,
+            },
+        ),
+        (
+            "HandoverProgress",
+            ClientResponse::HandoverProgress {
+                step: "pre-copy".into(),
+            },
+        ),
     ];
     check_instances("ClientResponse", &all, |msg| match msg {
         ClientResponse::TaskSubmitted { .. } => "TaskSubmitted",
@@ -1030,6 +1079,8 @@ pub(crate) fn client_responses() -> Vec<(&'static str, ClientResponse)> {
         ClientResponse::WorkerIdReleased { .. } => "WorkerIdReleased",
         ClientResponse::TaskOutputChunk { .. } => "TaskOutputChunk",
         ClientResponse::TaskOutputEnd { .. } => "TaskOutputEnd",
+        ClientResponse::HandoverPlan { .. } => "HandoverPlan",
+        ClientResponse::HandoverProgress { .. } => "HandoverProgress",
     });
     all
 }

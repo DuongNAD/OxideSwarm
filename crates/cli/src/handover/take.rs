@@ -259,6 +259,106 @@ where
     }
 }
 
+/// Runs `handover take` steps 2–7 using a pre-shared 32-byte handover secret delivered via
+/// `MasterMessage::PrepareTakeover` and piped on stdin (design 0131 D6).
+///
+/// Reuses `run_taker_data_steps_on_channel` directly (no second handover implementation).
+pub(crate) async fn run_take_with_preshared_secret(
+    giver_data_addr: &str,
+    handover_secret: &ClusterSecret,
+    next_epoch: u64,
+    old_master_probe_addr: Option<&str>,
+    opts: TakeOptions,
+) -> GridResult<TakeOutcome> {
+    check_taker_target_state_dir(&opts.state_dir, opts.replace)?;
+    check_taker_config_state_dir(opts.config_path.as_deref(), &opts.state_dir, opts.replace)?;
+
+    let node_key = load_or_create_taker_node_key(opts.node_key_path.as_deref())?;
+    let data_addr = tokio::net::lookup_host(giver_data_addr)
+        .await
+        .map_err(GridError::Io)?
+        .next()
+        .ok_or_else(|| {
+            GridError::Config(format!(
+                "could not resolve handover giver address '{giver_data_addr}'"
+            ))
+        })?;
+
+    if opts.fault.is_some_and(|f| f.matches(1, FaultSide::Taker)) {
+        return Err(GridError::ConnectionClosed);
+    }
+
+    let (mut data_tx, local_data_ip) =
+        connect_encrypted_data_channel(data_addr, handover_secret, HANDOVER_DATA_STEP_TIMEOUT)
+            .await?;
+
+    if opts.fault.is_some_and(|f| f.matches(2, FaultSide::Taker)) {
+        return Err(GridError::ConnectionClosed);
+    }
+
+    let advertised = if let Some(ref explicit) = opts.advertise_addr {
+        validate_target_addr(explicit).map_err(|e| GridError::Config(e.to_string()))?;
+        vec![explicit.clone()]
+    } else {
+        build_taker_advertised_addrs(opts.listen_addr, local_data_ip)
+    };
+    let (existing_secret_blake3, existing_p2p_key_blake3) = compute_existing_taker_key_hashes(
+        opts.secret_file_path.as_deref(),
+        opts.p2p_key_path.as_deref(),
+    )?;
+    let free_disk = opts
+        .free_disk_override
+        .unwrap_or_else(|| available_disk_bytes(&opts.state_dir));
+    let hello = TakerHello {
+        version: HANDOVER_PROTOCOL_VERSION,
+        protocol_version: PROTOCOL_VERSION_CURRENT,
+        store_format_version: STORE_FORMAT_VERSION,
+        min_store_format_version: MIN_STORE_FORMAT_VERSION,
+        free_disk_bytes: free_disk,
+        hostname: sysinfo::System::host_name().unwrap_or_else(|_| "new-master".to_string()),
+        node_public_key_hex: Some(node_key.public_key().to_hex()),
+        advertised_addrs: advertised,
+        existing_secret_blake3,
+        existing_p2p_key_blake3,
+        replace: opts.replace,
+        os: Some(std::env::consts::OS.to_string()),
+    };
+    send_data_msg(
+        &mut data_tx,
+        &DataMessage::RemoteTakerHello(Box::new(hello)),
+        HANDOVER_DATA_STEP_TIMEOUT,
+    )
+    .await?;
+
+    let incoming_dir = incoming_state_dir_path(&opts.state_dir, next_epoch).ok_or_else(|| {
+        GridError::Config(format!(
+            "cannot determine staging directory for {}",
+            opts.state_dir.display()
+        ))
+    })?;
+    prepare_incoming_dir(&incoming_dir, next_epoch)?;
+
+    let res = run_taker_data_steps_on_channel(
+        data_tx,
+        local_data_ip,
+        &opts,
+        &incoming_dir,
+        next_epoch,
+        &node_key,
+        old_master_probe_addr,
+    )
+    .await;
+
+    match res {
+        Ok(outcome) => Ok(outcome),
+        Err(TakerStepError::CleanupIncoming(err)) => {
+            let _ = fs::remove_dir_all(&incoming_dir);
+            Err(err)
+        }
+        Err(TakerStepError::KeepIncomingForFinish(err)) => Err(err),
+    }
+}
+
 enum TakerStepError {
     /// Failed before step 6 commit (or giver explicitly aborted): remove `<state_dir>.incoming-<epoch>`.
     CleanupIncoming(GridError),
@@ -276,10 +376,31 @@ async fn run_taker_data_steps(
     node_key: &NodeKeypair,
     old_master_probe_addr: Option<&str>,
 ) -> Result<TakeOutcome, TakerStepError> {
-    let (mut data_tx, local_data_ip) =
+    let (data_tx, local_data_ip) =
         connect_encrypted_data_channel(data_addr, handover_secret, HANDOVER_DATA_STEP_TIMEOUT)
             .await
             .map_err(TakerStepError::CleanupIncoming)?;
+    run_taker_data_steps_on_channel(
+        data_tx,
+        local_data_ip,
+        opts,
+        incoming_dir,
+        next_epoch,
+        node_key,
+        old_master_probe_addr,
+    )
+    .await
+}
+
+async fn run_taker_data_steps_on_channel(
+    mut data_tx: rusty_grid_core::protocol::MessageTransport<TcpStream>,
+    local_data_ip: IpAddr,
+    opts: &TakeOptions,
+    incoming_dir: &Path,
+    next_epoch: u64,
+    node_key: &NodeKeypair,
+    old_master_probe_addr: Option<&str>,
+) -> Result<TakeOutcome, TakerStepError> {
     let incoming_blobs = incoming_dir.join("blobs");
 
     // Step 3: receive pre-copy blobs while old master keeps running.

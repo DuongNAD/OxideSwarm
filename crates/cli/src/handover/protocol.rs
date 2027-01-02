@@ -264,8 +264,17 @@ pub enum DataMessage {
     BlobResp(BlobReply),
     PreCopyDone,
     InstallBundle(Box<HandoverBundle>),
-    ReadyToVerify { verify_addrs: Vec<String> },
-    Committed { epoch: u64 },
+    ReadyToVerify {
+        verify_addrs: Vec<String>,
+    },
+    Committed {
+        epoch: u64,
+    },
     AckCommitted,
-    Abort { reason: String },
+    Abort {
+        reason: String,
+    },
+    /// Taker compatibility and identity envelope exchanged over the already-authenticated data
+    /// channel in owner-initiated remote handovers (`--pre-shared-secret-stdin`, design 0131 D6).
+    RemoteTakerHello(Box<TakerHello>),
 }

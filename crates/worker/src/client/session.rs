@@ -61,6 +61,35 @@ const PAUSE_ANNOUNCE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg(feature = "p2p")]
 const P2P_STALE_ERROR_AFTER: u32 = 3;
 
+/// Extracts the host component from a `host:port`, `[ipv6]:port`, or bare host string.
+fn extract_master_host(addr: &str) -> Option<String> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(sa.ip().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.split_once(']').map(|(host, _)| host.to_string());
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if !host.is_empty() && port.parse::<u16>().is_ok() {
+            return Some(host.to_string());
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+/// Formats `host` and `port` into a valid `host:port` (bracketing IPv6 literals).
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// Resolves when shutdown was requested (the flag is `true`) or the sender was dropped.
 /// Cancel-safe, so it can sit in a `select!` next to any connect/handshake future.
 pub(super) async fn shutdown_requested(rx: &mut watch::Receiver<bool>) {
@@ -1767,6 +1796,21 @@ impl WorkerClient {
                         debug!(request_id, "Blob reply for a request nobody waits for");
                     }
                 }
+                MasterMessage::PrepareTakeover {
+                    handover_secret,
+                    data_port,
+                    next_epoch,
+                    old_master_probe_addr,
+                    giver_data_addr,
+                } => {
+                    self.handle_prepare_takeover(
+                        handover_secret,
+                        data_port,
+                        next_epoch,
+                        old_master_probe_addr,
+                        giver_data_addr,
+                    );
+                }
             },
             Some(Inbound::Closed(lane)) => {
                 info!(lane, "Master closed the connection (EOF)");
@@ -1779,6 +1823,91 @@ impl WorkerClient {
             None => return Some(Err(GridError::ConnectionClosed)),
         }
         None
+    }
+
+    /// Handles an inbound `MasterMessage::PrepareTakeover` (design 0131 D6, protocol 13).
+    /// Enforces local `--standby-master` opt-in, active OXS-AUTH v3 member authentication (never
+    /// secret-only), and negotiated `STANDBY_MASTER` capability before invoking the detached
+    /// takeover launcher callback.
+    fn handle_prepare_takeover(
+        &self,
+        handover_secret: rusty_grid_core::noise_auth::RedactedBytes32,
+        data_port: u16,
+        next_epoch: u64,
+        old_master_probe_addr: Option<String>,
+        giver_data_addr: Option<String>,
+    ) {
+        if !self.config.standby_master {
+            warn!(
+                worker_id = %self.worker_id,
+                "Refusing PrepareTakeover: --standby-master is not enabled on this worker"
+            );
+            return;
+        }
+        if !self.session_is_v3_member.load(Ordering::Acquire) {
+            warn!(
+                worker_id = %self.worker_id,
+                "Refusing PrepareTakeover: session is not authenticated with a v3 member key"
+            );
+            return;
+        }
+        if !self
+            .negotiated_features()
+            .contains(ProtocolCapabilities::STANDBY_MASTER)
+        {
+            warn!(
+                worker_id = %self.worker_id,
+                "Refusing PrepareTakeover: STANDBY_MASTER capability was not negotiated"
+            );
+            return;
+        }
+        let fallback_host = extract_master_host(&self.config.master_addr);
+        let resolved_data_addr = match giver_data_addr {
+            Some(addr) if !addr.trim().is_empty() => addr,
+            _ => match fallback_host.as_deref() {
+                Some(host) => format_host_port(host, data_port),
+                None => {
+                    warn!(
+                        worker_id = %self.worker_id,
+                        data_port,
+                        "Refusing PrepareTakeover: cannot determine giver host address"
+                    );
+                    return;
+                }
+            },
+        };
+        let resolved_probe_addr = old_master_probe_addr.and_then(|raw| {
+            let trimmed = raw.trim();
+            if let Some(port_str) = trimmed.strip_prefix(':') {
+                let port: u16 = port_str.parse().ok()?;
+                fallback_host
+                    .as_deref()
+                    .map(|host| format_host_port(host, port))
+            } else if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        let Some(ref callback) = self.config.standby_takeover_callback else {
+            warn!(
+                worker_id = %self.worker_id,
+                "Received PrepareTakeover but no standby takeover callback is configured"
+            );
+            return;
+        };
+        info!(
+            worker_id = %self.worker_id,
+            giver_data_addr = %resolved_data_addr,
+            next_epoch,
+            "Accepted PrepareTakeover on standby-master member session; launching detached handover take"
+        );
+        (callback.0)(super::TakeoverDirective {
+            handover_secret,
+            giver_data_addr: resolved_data_addr,
+            next_epoch,
+            old_master_probe_addr: resolved_probe_addr,
+        });
     }
 
     fn handle_session_watchdog_tick(
@@ -2639,6 +2768,8 @@ impl WorkerClient {
         &self,
         transport: &mut MessageTransport<S>,
     ) -> GridResult<Duration> {
+        self.session_is_v3_member.store(false, Ordering::Release);
+        let mut is_v3_member = false;
         if let Some(master_pub) = self.config.master_public_key.as_ref() {
             let node_key = self.config.node_key.as_ref().ok_or_else(|| {
                 GridError::Config(
@@ -2660,6 +2791,8 @@ impl WorkerClient {
                 "Master authenticated via OXS-AUTH v3 (Noise IK)"
             );
             transport.enable_encryption(&session_key, EndpointRole::Client);
+            is_v3_member = true;
+            self.session_is_v3_member.store(true, Ordering::Release);
         } else if let Some(secret) = self.config.cluster_secret.as_ref() {
             // Upgrade transport to AEAD record layer upon successful authentication.
             let session_key = tokio::time::timeout(
@@ -2682,7 +2815,7 @@ impl WorkerClient {
         self.current_session_hold_secs.store(0, Ordering::Release);
         self.negotiated_features.store(0, Ordering::Release);
         self.negotiated_protocol_version.store(0, Ordering::Release);
-        let advertised = self.advertised_features();
+        let advertised = self.advertised_features_for_session(is_v3_member);
         let mut capabilities = self.capabilities.clone();
         capabilities.mobile = self.mobile.snapshot();
         let register_msg = WorkerMessage::Register {

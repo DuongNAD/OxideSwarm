@@ -20,6 +20,7 @@ pub mod owner_request;
 pub mod queue;
 pub mod reaper;
 pub mod registry;
+pub mod remote_handover;
 pub mod rendezvous;
 pub mod scheduler;
 pub mod server;

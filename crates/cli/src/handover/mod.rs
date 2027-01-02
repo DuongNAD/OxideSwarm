@@ -4,6 +4,7 @@ mod bundle;
 mod channel;
 mod give;
 mod protocol;
+pub(crate) mod remote;
 mod take;
 
 use std::fs;
@@ -104,6 +105,33 @@ pub struct HandoverGiveArgs {
         help = "Seconds to wait for the running master to stop cleanly"
     )]
     pub stop_timeout_secs: u64,
+
+    #[arg(
+        long,
+        value_name = "WORKER",
+        help = "Target --standby-master worker name or UUID for an owner-initiated remote handover (design 0131 D6)"
+    )]
+    pub to: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "ADDR",
+        help = "Master address when running `handover give --to <worker>` from an owner device"
+    )]
+    pub master: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "TICKET",
+        help = "Master P2P ticket when running `handover give --to <worker>` over P2P"
+    )]
+    pub p2p_ticket: Option<String>,
+
+    #[arg(long, hide = true)]
+    pub pre_shared_secret_stdin: bool,
+
+    #[arg(long, hide = true, value_name = "HEX")]
+    pub expected_taker_pubkey: Option<String>,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -166,6 +194,18 @@ pub struct HandoverTakeArgs {
         help = "Destination path for master_key.bin (default: ~/.oxideswarm/master_key.bin)"
     )]
     pub p2p_key_file: Option<PathBuf>,
+
+    #[arg(long, hide = true)]
+    pub pre_shared_secret_stdin: bool,
+
+    #[arg(long, hide = true, value_name = "HOST:PORT")]
+    pub giver_data_addr: Option<String>,
+
+    #[arg(long, hide = true)]
+    pub next_epoch: Option<u64>,
+
+    #[arg(long, hide = true, value_name = "HOST:PORT")]
+    pub old_master_probe_addr: Option<String>,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -305,6 +345,19 @@ async fn run_give_cli(
     config_file: Option<&ConfigFile>,
     secret_opts: &SecretOpts,
 ) -> GridResult<()> {
+    if let Some(target_worker) = args.to {
+        return remote::run_remote_give_to_cli(
+            &target_worker,
+            args.master,
+            args.p2p_ticket,
+            config_file,
+            secret_opts,
+        )
+        .await;
+    }
+    if args.pre_shared_secret_stdin {
+        return run_give_preshared_cli(args, config_file, secret_opts).await;
+    }
     let state_dir = require_state_dir(args.state_dir, config_file)?;
     let master_cfg = config_file.and_then(|c| c.master.as_ref());
     let explicit_listen = args
@@ -430,6 +483,70 @@ async fn run_give_cli(
             "Note: until you run `oxideswarm handover retire`, both machines still hold the cluster keys."
         );
     }
+    Ok(())
+}
+
+async fn run_give_preshared_cli(
+    args: HandoverGiveArgs,
+    config_file: Option<&ConfigFile>,
+    secret_opts: &SecretOpts,
+) -> GridResult<()> {
+    let state_dir = require_state_dir(args.state_dir, config_file)?;
+    let expected_hex = args.expected_taker_pubkey.ok_or_else(|| {
+        GridError::Config("--pre-shared-secret-stdin requires --expected-taker-pubkey".into())
+    })?;
+    let expected_pubkey = rusty_grid_core::noise_auth::PublicKey::from_hex(&expected_hex)?;
+    let handover_secret = remote::read_preshared_secret_from_stdin()?;
+
+    let explicit_listen = args
+        .listen
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|sa| sa.port() != 0);
+    let default_old_master_listen = DEFAULT_MASTER_ADDR.parse::<SocketAddr>().ok();
+    let config_path = resolve_handover_config_path(config_file);
+
+    let opts = GiveOptions {
+        state_dir,
+        blob_dir: args.blob_dir,
+        p2p_key_file: args.p2p_key_file,
+        node_key_path: None,
+        secret_file_path: None,
+        config_path,
+        old_master_listen: explicit_listen,
+        default_old_master_listen,
+        stop_timeout: Duration::from_secs(args.stop_timeout_secs.max(1)),
+        control_accept_timeout: Duration::from_secs(600),
+        data_step_timeout: protocol::HANDOVER_DATA_STEP_TIMEOUT,
+        code_override: None,
+        bind_ip_override: None,
+        udp_port_override: None,
+        post_commit_grace: Duration::from_secs(2),
+        fault: None,
+    };
+
+    give::run_give_with_preshared_secret(
+        opts,
+        handover_secret,
+        expected_pubkey,
+        config_file,
+        secret_opts,
+        |port| {
+            println!(
+                "{}{port}",
+                rusty_grid_master::remote_handover::HANDOVER_DATA_PORT_PREFIX
+            );
+            let _ = io::stdout().flush();
+        },
+        |step| {
+            println!(
+                "{}{step}",
+                rusty_grid_master::remote_handover::HANDOVER_PROGRESS_PREFIX
+            );
+            let _ = io::stdout().flush();
+        },
+        || {},
+    )
+    .await?;
     Ok(())
 }
 
@@ -652,6 +769,51 @@ async fn run_take_cli(
             config_path.as_deref(),
             listen_override,
             prompt_yes_no_stdin,
+        )
+        .await;
+    }
+
+    if args.pre_shared_secret_stdin {
+        let giver_data_addr = args.giver_data_addr.ok_or_else(|| {
+            GridError::Config("--pre-shared-secret-stdin requires --giver-data-addr".into())
+        })?;
+        let next_epoch = args.next_epoch.ok_or_else(|| {
+            GridError::Config("--pre-shared-secret-stdin requires --next-epoch".into())
+        })?;
+        let handover_secret = remote::read_preshared_secret_from_stdin()?;
+        let master_cfg = config_file.and_then(|c| c.master.as_ref());
+        let listen_str = resolve_string(
+            args.listen,
+            &["RUSTY_GRID_MASTER_LISTEN", "RUSTY_GRID_LISTEN"],
+            master_cfg.and_then(|m| m.listen.clone()),
+            "0.0.0.0:8088",
+        );
+        let listen_addr: SocketAddr = listen_str.parse().map_err(|e| {
+            GridError::Config(format!("invalid --listen address '{listen_str}': {e}"))
+        })?;
+        let opts = TakeOptions {
+            state_dir,
+            p2p_key_path: args.p2p_key_file,
+            secret_file_path: secret_opts.file.clone(),
+            node_key_path: None,
+            config_path,
+            host: None,
+            listen_addr,
+            advertise_addr: args.advertise_addr,
+            replace: args.replace,
+            bind_ip_override: None,
+            udp_port_override: None,
+            free_disk_override: None,
+            commit_poll_timeout: Duration::from_secs(15),
+            commit_poll_interval: Duration::from_secs(1),
+            fault: None,
+        };
+        return take::run_take_with_preshared_secret(
+            &giver_data_addr,
+            &handover_secret,
+            next_epoch,
+            args.old_master_probe_addr.as_deref(),
+            opts,
         )
         .await;
     }

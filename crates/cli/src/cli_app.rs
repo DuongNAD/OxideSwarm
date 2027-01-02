@@ -647,6 +647,26 @@ pub struct WorkerArgs {
 
     #[arg(
         long,
+        help = "Allow this enrolled member worker to accept owner-initiated remote handovers (off by default; never toggled remotely; env RUSTY_GRID_STANDBY_MASTER, config [worker].standby_master; design 0131 D6)"
+    )]
+    pub standby_master: bool,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Master state directory used when this --standby-master worker takes over or restarts an active master after reboot"
+    )]
+    pub standby_state_dir: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "ADDR",
+        help = "Master listen address used when this --standby-master worker takes over (default: [master].listen or 0.0.0.0:8088)"
+    )]
+    pub standby_listen: Option<String>,
+
+    #[arg(
+        long,
         help = "Do not serve the standby portal (HTTP on 0.0.0.0:8080 that sends a browser to the master's dashboard); env RUSTY_GRID_NO_PORTAL. Useful for a second worker on one machine"
     )]
     pub no_portal: bool,

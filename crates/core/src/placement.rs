@@ -70,6 +70,9 @@ pub const OPT_USABLE_VRAM_MB_PREFIX: &str = "opt:usable-vram-mb=";
 pub const SPEED_TAG_PREFIX: &str = "speed:";
 /// Tag the master adds to a listed worker when it negotiated `ProtocolCapabilities::WORKSPACES`.
 pub const FEAT_WORKSPACES_TAG: &str = "feat:workspaces";
+/// Tag the master adds to a listed worker when it opted into `--standby-master` on a v3 member
+/// session and negotiated `ProtocolCapabilities::STANDBY_MASTER` (design 0131 D6, protocol 13).
+pub const FEAT_STANDBY_MASTER_TAG: &str = "feat:standby-master";
 /// Tag prefixes only the worker or the master (or dedicated task option flags) may set.
 pub const RESERVED_TAG_PREFIXES: [&str; 13] = [
     OS_TAG_PREFIX,

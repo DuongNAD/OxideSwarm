@@ -67,6 +67,10 @@ pub const PROTOCOL_VERSION_CANCELLED_TASKS_SINCE: u32 = 11;
 /// [`PROTOCOL_VERSION_CURRENT`] so protocol-12 (`v0.5.1`) peers keep live output and `cached`
 /// under protocol 13+ masters (design 0131 D1).
 pub const PROTOCOL_VERSION_LIVE_OUTPUT_SINCE: u32 = 12;
+/// Protocol version that introduced owner-initiated remote handover (`PlanHandover`,
+/// `ConfirmHandover`, `HandoverPlan`, `HandoverProgress`, `PrepareTakeover`, and
+/// `ProtocolCapabilities::STANDBY_MASTER`; design 0131 D6).
+pub const PROTOCOL_VERSION_REMOTE_HANDOVER_SINCE: u32 = 13;
 /// Protocol version assumed when a JSON peer omits `protocol_version`.
 pub const LEGACY_UNVERSIONED_PROTOCOL_VERSION: u32 = 2;
 
@@ -150,6 +154,12 @@ impl ProtocolCapabilities {
     pub const TREE_V2: Self = Self(1 << 13);
     /// Live task stdout/stderr chunk streaming (`WorkerMessage::TaskOutputChunk`, AX-3, design 0109).
     pub const LIVE_OUTPUT: Self = Self(1 << 14);
+    /// Opt-in standby master handover target (`--standby-master` / `[worker].standby_master = true`,
+    /// design 0131 D6, protocol 13). Not advertised in [`ProtocolCapabilities::all_supported`]: only
+    /// a worker explicitly enabled by the person at the machine and authenticated as a v3 member may
+    /// negotiate this bit. Bits `1 << 15` (`REMOTE_PAUSE`) and `1 << 16` (`GPU_MEMORY`) belong to
+    /// design 0131 D4 and D5.
+    pub const STANDBY_MASTER: Self = Self(1 << 17);
 
     pub const fn all_supported() -> Self {
         Self(
@@ -508,6 +518,18 @@ pub enum MasterMessage {
         request_id: u64,
         reply: crate::blob_transfer::BlobReply,
     },
+    /// Directs an opt-in `--standby-master` v3 member worker to spawn `oxideswarm handover take`
+    /// using the single-use 32-byte handover secret passed on standard input (design 0131 D6,
+    /// protocol 13, gated by [`ProtocolCapabilities::STANDBY_MASTER`]). Never sent over a
+    /// cluster-secret-only session; carries neither cluster keys nor task queues. Appended last so
+    /// existing positional (bincode) variant indices do not move.
+    PrepareTakeover {
+        handover_secret: crate::noise_auth::RedactedBytes32,
+        data_port: u16,
+        next_epoch: u64,
+        old_master_probe_addr: Option<String>,
+        giver_data_addr: Option<String>,
+    },
 }
 
 /// Features a Master announces in the `message` of an accepted `RegisterAck`
@@ -689,6 +711,7 @@ impl MasterMessage {
             Self::RoleHandoverAck { .. } => "RoleHandoverAck",
             Self::UnknownVariant { .. } => "UnknownVariant",
             Self::BlobReply { .. } => "BlobReply",
+            Self::PrepareTakeover { .. } => "PrepareTakeover",
         }
     }
 }
@@ -777,6 +800,15 @@ pub enum ClientMessage {
         after_seq: Option<u64>,
         follow: bool,
     },
+    /// Requests a planned handover summary targeting an enrolled `--standby-master` worker
+    /// (design 0131 D6, protocol 13; owner device key or master machine key only). Appended last
+    /// so existing positional indices do not move.
+    PlanHandover { worker_id: Uuid },
+    /// Confirms an active handover plan created by the same caller (design 0131 D6, protocol 13;
+    /// owner device key or master machine key only). Streams [`ClientResponse::HandoverProgress`]
+    /// frames until the old master closes the connection for step 4. Appended last so existing
+    /// positional indices do not move.
+    ConfirmHandover { plan_id: String },
 }
 
 /// Responses sent from the Master node to the CLI client.
@@ -926,6 +958,28 @@ pub enum ClientResponse {
         dropped_bytes: u64,
         terminal_status: Option<TaskStatus>,
     },
+    /// Answer to `ClientMessage::PlanHandover` summarizing the cluster state, target standby
+    /// worker, and warnings (design 0131 D6, protocol 13). Never carries cluster keys or queues.
+    /// Appended last so existing positional indices do not move.
+    HandoverPlan {
+        plan_id: String,
+        target_worker_id: Uuid,
+        target_name: String,
+        target_key_short: String,
+        tasks_waiting: usize,
+        tasks_running: usize,
+        tasks_zero_retry_running: usize,
+        files_bytes: u64,
+        members_count: usize,
+        warnings: Vec<String>,
+        expires_in_secs: u64,
+    },
+    /// Streaming step update sent in response to `ClientMessage::ConfirmHandover` until the old
+    /// master closes the connection for step 4 (design 0131 D6, protocol 13). Appended last so
+    /// existing positional indices do not move.
+    HandoverProgress {
+        step: String,
+    },
 }
 
 impl ClientResponse {
@@ -943,6 +997,16 @@ impl ClientResponse {
     /// `version < PROTOCOL_VERSION_CANCELLED_TASKS_SINCE` (`< 11`), `ClusterStatus` also folds
     /// `cancelled_tasks` into `failed_tasks`.
     pub fn for_peer(&self, version: u32) -> Self {
+        if version < PROTOCOL_VERSION_REMOTE_HANDOVER_SINCE
+            && matches!(
+                self,
+                Self::HandoverPlan { .. } | Self::HandoverProgress { .. }
+            )
+        {
+            return Self::Error {
+                message: "Remote handover requires protocol 13 or newer".to_string(),
+            };
+        }
         if version >= PROTOCOL_VERSION_LIVE_OUTPUT_SINCE {
             return self.clone();
         }

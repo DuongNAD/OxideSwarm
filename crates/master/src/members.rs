@@ -1289,6 +1289,22 @@ impl MemberStore {
             .contains(pubkey)
     }
 
+    /// Returns `true` if `pubkey` is an active owner key or the running master machine's own key
+    /// (enrolled as an active admin member and not revoked; design 0131 D4/D6).
+    pub fn is_owner_or_local_host(&self, pubkey: &PublicKey) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let is_active_admin = guard
+            .state
+            .by_pubkey
+            .get(pubkey)
+            .is_some_and(MemberEntry::has_admin_role)
+            && !guard.state.revoked_keys.contains(pubkey);
+        if !is_active_admin {
+            return false;
+        }
+        guard.state.owner_keys.contains(pubkey) || guard.local_host_pubkey == Some(*pubkey)
+    }
+
     /// Returns the live public key of this master machine's own `node.key`, if enrolled.
     pub fn local_host_pubkey(&self) -> Option<PublicKey> {
         self.inner

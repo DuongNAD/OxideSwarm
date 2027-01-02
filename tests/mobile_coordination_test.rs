@@ -450,6 +450,7 @@ async fn test_adaptive_rrc_keepalive_controller_and_dynamic_master_timeout() {
         reported_active_tasks: 0,
         remote_addr: "127.0.0.1:9099".parse().unwrap(),
         sender: tx,
+        control_sender: None,
         abort_handle: None,
         cpu_usage_pct: 0.0,
         ram_available_mb: 8192,

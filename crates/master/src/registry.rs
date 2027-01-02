@@ -97,6 +97,9 @@ pub struct WorkerEntry {
     pub remote_addr: SocketAddr,
     /// Outbound channel sender to worker's writer task.
     pub sender: mpsc::Sender<MasterMessage>,
+    /// High-priority control-lane sender (`ctrl_reply_tx`) for urgent control directives such as
+    /// `PrepareTakeover` (and `SetPause`) that must never queue behind tasks or blob chunks.
+    pub control_sender: Option<mpsc::Sender<MasterMessage>>,
     /// Optional abort handle to terminate worker connection tasks when unregistering/reaping.
     pub abort_handle: Option<AbortHandle>,
     pub cpu_usage_pct: f32,
@@ -569,6 +572,7 @@ impl WorkerRegistry {
             existing.last_heartbeat_timestamp = now_epoch;
             existing.remote_addr = remote_addr;
             existing.sender = sender;
+            existing.control_sender = None;
             existing.abort_handle = abort_handle;
             existing.ram_available_mb = ram;
             // The old session's tasks are failed over by the caller; the new session starts empty.
@@ -663,6 +667,7 @@ impl WorkerRegistry {
                 reported_active_tasks: 0,
                 remote_addr,
                 sender,
+                control_sender: None,
                 abort_handle,
                 cpu_usage_pct: 0.0,
                 ram_available_mb: ram,
@@ -1741,6 +1746,63 @@ impl WorkerRegistry {
                 return Err(GridError::ConnectionClosed);
             }
             entry.sender.clone()
+        };
+
+        sender
+            .send(msg)
+            .await
+            .map_err(|_| GridError::ConnectionClosed)?;
+        Ok(())
+    }
+
+    /// Attaches a session's dedicated control-lane sender (`ctrl_reply_tx`) so urgent directives
+    /// (`PrepareTakeover`, etc.) bypass full task/blob queues on both TCP and QUIC.
+    pub async fn set_control_sender(
+        &self,
+        worker_id: &Uuid,
+        session_id: u64,
+        control_sender: mpsc::Sender<MasterMessage>,
+    ) {
+        let mut inner = self.inner.write().await;
+        if let Some(entry) = inner.workers.get_mut(worker_id) {
+            if entry.session_id == session_id && entry.status != WorkerStatus::Disconnected {
+                entry.control_sender = Some(control_sender);
+            }
+        }
+    }
+
+    /// Returns the enrolled OXS-AUTH v3 member ID owning `worker_id`, or `None` for v2/open workers.
+    pub async fn get_worker_owner_member_id(&self, worker_id: &Uuid) -> Option<String> {
+        let inner = self.inner.read().await;
+        inner
+            .owner_member_ids
+            .get(worker_id)
+            .and_then(|opt| opt.clone())
+    }
+
+    /// Sends a control-lane `MasterMessage` to `(worker_id, expected_session)`, using its dedicated
+    /// `control_sender` when registered (falling back to `sender` in unit tests).
+    pub async fn send_control_to_worker_session(
+        &self,
+        worker_id: &Uuid,
+        expected_session: Option<u64>,
+        msg: MasterMessage,
+    ) -> GridResult<()> {
+        let sender = {
+            let inner = self.inner.read().await;
+            let entry = inner
+                .workers
+                .get(worker_id)
+                .ok_or(GridError::WorkerNotFound(*worker_id))?;
+            if entry.status == WorkerStatus::Disconnected
+                || expected_session.is_some_and(|s| entry.session_id != s)
+            {
+                return Err(GridError::ConnectionClosed);
+            }
+            entry
+                .control_sender
+                .clone()
+                .unwrap_or_else(|| entry.sender.clone())
         };
 
         sender

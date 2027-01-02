@@ -127,6 +127,16 @@ pub(super) enum HumanClientMessage {
         #[serde(default = "default_protocol_version")]
         protocol_version: u32,
     },
+    PlanHandover {
+        worker_id: Uuid,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
+    ConfirmHandover {
+        plan_id: String,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -223,6 +233,14 @@ pub(super) enum BinaryClientMessage {
         task_id: TaskId,
         after_seq: Option<u64>,
         follow: bool,
+        protocol_version: u32,
+    },
+    PlanHandover {
+        worker_id: Uuid,
+        protocol_version: u32,
+    },
+    ConfirmHandover {
+        plan_id: String,
         protocol_version: u32,
     },
 }
@@ -484,6 +502,14 @@ impl HumanClientMessage {
                 follow,
                 protocol_version,
             },
+            ClientMessage::PlanHandover { worker_id } => HumanClientMessage::PlanHandover {
+                worker_id,
+                protocol_version,
+            },
+            ClientMessage::ConfirmHandover { plan_id } => HumanClientMessage::ConfirmHandover {
+                plan_id,
+                protocol_version,
+            },
         }
     }
 
@@ -539,6 +565,12 @@ impl HumanClientMessage {
                 protocol_version, ..
             }
             | Self::SubscribeTaskOutput {
+                protocol_version, ..
+            }
+            | Self::PlanHandover {
+                protocol_version, ..
+            }
+            | Self::ConfirmHandover {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -651,6 +683,14 @@ impl BinaryClientMessage {
                 follow,
                 protocol_version,
             },
+            ClientMessage::PlanHandover { worker_id } => BinaryClientMessage::PlanHandover {
+                worker_id,
+                protocol_version,
+            },
+            ClientMessage::ConfirmHandover { plan_id } => BinaryClientMessage::ConfirmHandover {
+                plan_id,
+                protocol_version,
+            },
         }
     }
 
@@ -706,6 +746,12 @@ impl BinaryClientMessage {
                 protocol_version, ..
             }
             | Self::SubscribeTaskOutput {
+                protocol_version, ..
+            }
+            | Self::PlanHandover {
+                protocol_version, ..
+            }
+            | Self::ConfirmHandover {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -805,6 +851,12 @@ impl From<HumanClientMessage> for ClientMessage {
                 after_seq,
                 follow,
             },
+            HumanClientMessage::PlanHandover { worker_id, .. } => {
+                ClientMessage::PlanHandover { worker_id }
+            }
+            HumanClientMessage::ConfirmHandover { plan_id, .. } => {
+                ClientMessage::ConfirmHandover { plan_id }
+            }
         }
     }
 }
@@ -904,6 +956,12 @@ impl From<BinaryClientMessage> for ClientMessage {
                 after_seq,
                 follow,
             },
+            BinaryClientMessage::PlanHandover { worker_id, .. } => {
+                ClientMessage::PlanHandover { worker_id }
+            }
+            BinaryClientMessage::ConfirmHandover { plan_id, .. } => {
+                ClientMessage::ConfirmHandover { plan_id }
+            }
         }
     }
 }

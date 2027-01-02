@@ -177,6 +177,12 @@ pub struct WorkerFileConfig {
     pub workspace_limit_mb: Option<u64>,
     /// Maximum number of workspaces kept on disk before LRU eviction (`worker --max-workspaces`, default 8).
     pub max_workspaces: Option<usize>,
+    /// Allow this enrolled member worker to accept owner-initiated remote handovers (`worker --standby-master`, design 0131 D6). Off by default.
+    pub standby_master: Option<bool>,
+    /// Optional master state directory used when this `--standby-master` worker takes over or restarts an active master.
+    pub standby_master_state_dir: Option<String>,
+    /// Optional master listen address used when this `--standby-master` worker takes over.
+    pub standby_master_listen: Option<String>,
     /// Leave out the standby portal on :8080 (`worker --no-portal`).
     pub no_portal: Option<bool>,
     pub cores: Option<usize>,

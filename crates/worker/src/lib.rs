@@ -46,8 +46,8 @@ pub mod workspace;
 pub use backoff::{BackoffConfig, ExponentialBackoff};
 pub use blob_cache::{BlobCache, CachePin, DEFAULT_BLOB_CACHE_MAX_BYTES};
 pub use client::{
-    compute_effective_resume_grace, MasterHandoverCallback, MasterHandoverEvent, WorkerClient,
-    WorkerConfig, RESUME_SAFETY_MARGIN,
+    compute_effective_resume_grace, MasterHandoverCallback, MasterHandoverEvent,
+    StandbyTakeoverCallback, TakeoverDirective, WorkerClient, WorkerConfig, RESUME_SAFETY_MARGIN,
 };
 pub use control::{
     discover_control_worker_name, select_discovered_worker_name, worker_names_from_pipe_names,

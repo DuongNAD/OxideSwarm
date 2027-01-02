@@ -33,7 +33,7 @@ pub use members::{
 
 mod client_and_members;
 mod handshakes;
-mod tasks_and_blobs;
+pub(crate) mod tasks_and_blobs;
 
 #[cfg(test)]
 mod auth_and_member_tests;
@@ -259,6 +259,9 @@ pub struct ServerConfig {
     /// Minimum handover epoch announced in `RegisterAck` (`master-epoch=<n>`, design 0127 D5).
     /// When `state_dir` holds a `handover.json` with a higher epoch, that epoch takes precedence.
     pub handover_epoch: u64,
+    /// Optional custom coordinator for owner-initiated remote handovers (design 0131 D6; used by
+    /// tests to override plan TTL or inject deterministic launchers).
+    pub remote_handover: Option<Arc<crate::remote_handover::RemoteHandoverCoordinator>>,
 }
 
 impl Default for ServerConfig {
@@ -319,6 +322,7 @@ impl Default for ServerConfig {
             members: Arc::new(MemberStore::new()),
             members_explicit: false,
             handover_epoch: 0,
+            remote_handover: None,
         }
     }
 }
@@ -855,6 +859,7 @@ impl MasterServer {
                 )
             })
         });
+        let effective_blob_dir = effective_blob_store.as_ref().map(|b| b.dir.clone());
         let blob_store = match effective_blob_store {
             Some(store_config) => {
                 let opened = tokio::task::spawn_blocking(move || {
@@ -1027,6 +1032,16 @@ impl MasterServer {
             info!(port = local_addr.port(), path = %port_path.display(), "Port file published");
         }
 
+        let remote_handover = config.remote_handover.clone().unwrap_or_else(|| {
+            Arc::new(crate::remote_handover::RemoteHandoverCoordinator::new(
+                config.state_dir.clone(),
+                effective_blob_dir.clone(),
+                config.p2p_key_file.clone(),
+                config.max_retries,
+            ))
+        });
+        remote_handover.set_listen_addr(local_addr);
+
         let auth_ctx = MasterAuthContext {
             auth_mode: config.auth_mode,
             master_noise_key: config.master_noise_key.clone(),
@@ -1038,6 +1053,7 @@ impl MasterServer {
             p2p_ticket: p2p_ticket.clone(),
             enroll_confirm_timeout: Duration::from_secs(ENROLL_CONFIRM_TIMEOUT_SECS),
             master_epoch,
+            remote_handover,
         };
 
         Ok(Self {

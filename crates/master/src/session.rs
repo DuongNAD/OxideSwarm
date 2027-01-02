@@ -324,12 +324,14 @@ fn try_take_shutdown(
 /// first.
 async fn single_writer_loop<C: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut writer: MessageWriter<WriteHalf<StampedStream<C>>>,
+    mut ctrl_outbound_rx: mpsc::Receiver<MasterMessage>,
     mut outbound_rx: mpsc::Receiver<MasterMessage>,
     mut blob_outbound_rx: mpsc::Receiver<MasterMessage>,
     mut shutdown_flush_rx: Option<oneshot::Receiver<MasterMessage>>,
     err_ctx: OutboundErrorContext,
 ) {
     let mut deferred_blobs: VecDeque<MasterMessage> = VecDeque::new();
+    let mut ctrl_closed = false;
     let mut blob_closed = false;
 
     loop {
@@ -338,9 +340,18 @@ async fn single_writer_loop<C: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             break;
         }
 
-        // 1. Drain any ready non-blob message from `outbound_rx` ahead of all queued blobs.
+        // 0. Drain any urgent control-lane message ahead of both tasks and blobs.
         let mut next_msg: Option<MasterMessage> = None;
-        loop {
+        if !ctrl_closed {
+            match ctrl_outbound_rx.try_recv() {
+                Ok(msg) => next_msg = Some(msg),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => ctrl_closed = true,
+            }
+        }
+
+        // 1. Drain any ready non-blob message from `outbound_rx` ahead of all queued blobs.
+        while next_msg.is_none() {
             match outbound_rx.try_recv() {
                 Ok(msg @ MasterMessage::BlobReply { .. })
                     if deferred_blobs.len() < MAX_PENDING_DATA_MESSAGES =>
@@ -387,6 +398,15 @@ async fn single_writer_loop<C: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             break;
                         }
                         continue;
+                    }
+                    maybe_ctrl = ctrl_outbound_rx.recv(), if !ctrl_closed => {
+                        match maybe_ctrl {
+                            Some(msg) => msg,
+                            None => {
+                                ctrl_closed = true;
+                                continue;
+                            }
+                        }
                     }
                     maybe_msg = outbound_rx.recv() => {
                         let Some(msg) = maybe_msg else {
@@ -1372,9 +1392,16 @@ impl<
         let is_v2_authenticated = v3_peer.is_none() && pre_auth.is_encrypted();
 
         // 3. Register in WorkerRegistry (atomically checks/claims owner_member_id and MemberStore
-        // under the single registry write lock).
-        let negotiated_features = worker_features
-            & (ProtocolCapabilities::all_supported() | ProtocolCapabilities::WORKSPACES);
+        // under the single registry write lock). STANDBY_MASTER is negotiated ONLY for OXS-AUTH v3
+        // member workers on protocol 13+ (never for cluster-secret-only sessions, design 0131 D6).
+        let mut master_supported =
+            ProtocolCapabilities::all_supported() | ProtocolCapabilities::WORKSPACES;
+        if v3_peer.is_some()
+            && peer_version >= rusty_grid_core::protocol::PROTOCOL_VERSION_REMOTE_HANDOVER_SINCE
+        {
+            master_supported.insert(ProtocolCapabilities::STANDBY_MASTER);
+        }
+        let negotiated_features = worker_features & master_supported;
         let worker_supports_resume =
             negotiated_features.contains(ProtocolCapabilities::SESSION_RESUME);
 
@@ -1597,9 +1624,11 @@ impl<
                     #[cfg(feature = "dashboard")]
                     broadcast_tx: broadcast_tx.clone(),
                 };
+                let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel::<MasterMessage>(64);
                 let (shutdown_flush_tx, shutdown_flush_rx) = oneshot::channel::<MasterMessage>();
                 let writer_task = tokio::spawn(single_writer_loop(
                     writer,
+                    ctrl_out_rx,
                     outbound_rx,
                     blob_outbound_rx,
                     Some(shutdown_flush_rx),
@@ -1608,7 +1637,7 @@ impl<
                 let writer_abort = writer_task.abort_handle();
                 ActiveLanes::Single {
                     reader,
-                    ctrl_reply_tx: outbound_tx.clone(),
+                    ctrl_reply_tx: ctrl_out_tx,
                     shutdown_flush_tx: Some(shutdown_flush_tx),
                     ctrl_writer_join: Some(writer_task),
                     _writer_guard: AbortOnDrop(writer_abort),
@@ -1719,6 +1748,10 @@ impl<
                 }
             }
         };
+
+        registry
+            .set_control_sender(&worker_id, session_id, lanes.ctrl_reply_tx().clone())
+            .await;
 
         let blob_service = blob_store
             .clone()
@@ -4929,8 +4962,10 @@ mod tests {
             #[cfg(feature = "dashboard")]
             broadcast_tx: None,
         };
+        let (_ctrl_tx, ctrl_rx) = mpsc::channel(8);
         let writer_task = tokio::spawn(single_writer_loop(
             writer,
+            ctrl_rx,
             outbound_rx,
             blob_outbound_rx,
             None,

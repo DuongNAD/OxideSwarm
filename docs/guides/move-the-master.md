@@ -156,6 +156,20 @@ Older `0.5.1` workers that dial the signpost print the human-readable sentence (
 
 Handing the cluster back to the original machine uses the exact same two commands in reverse (`give` on the current master, `take` on the original machine, with `--replace` if old files remain). The handover epoch increments (`epoch + 1`), and workers reject any stale master announcing a lower epoch.
 
+### Start a handover from an owner device (protocol 13)
+
+When a worker on the target machine is opted in locally with `--standby-master` (or `[worker].standby_master = true`, off by default) and connected as an enrolled member with its own key, an owner device or the master's own machine can plan and confirm a move without running a second terminal on the target:
+
+```bash
+# On the target machine (explicit local opt-in, enrolled member):
+oxideswarm worker --standby-master
+
+# On the master machine or an enrolled owner device:
+oxideswarm handover give --to <WORKER_NAME_OR_ID>
+```
+
+The master returns a 2-minute plan (waiting/running/zero-retry tasks, file size, members, and a warning when the target runs without `--isolation`) and asks for explicit `[y/N]` confirmation. After confirmation, the master and standby worker run the exact same steps 2–7 over a one-time 32-byte handover secret passed on standard input. After a reboot of the target machine, a `--standby-master` worker automatically starts `oxideswarm master` if its `handover.json` is `active` and `store.lock` is free.
+
 ## Recovery commands
 
 - **Cancel before commit:** if a handover is interrupted before commit, run `oxideswarm handover cancel --state-dir <STATE_DIR>` on either side to remove `handover.request` or `.incoming-<epoch>` staging directories. Once `handover.json` is committed (`role: moved`), `cancel` refuses and points to `retire`.

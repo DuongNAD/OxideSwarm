@@ -331,12 +331,167 @@ where
         config_file,
         secret_opts,
         on_rollback_restart,
+        |_| {},
+    )
+    .await
+}
+
+/// Runs `handover give` steps 2–7 using a pre-shared 32-byte handover secret delivered by the
+/// running master after an owner device confirmed `ConfirmHandover` (design 0131 D6).
+///
+/// Reuses `validate_taker_compat_and_disk` and `run_give_data_and_commit` directly (no second
+/// handover implementation) and pins `expected_taker_pubkey` so no other node can hijack the
+/// encrypted data socket.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_give_with_preshared_secret<OnPort, OnProgress, OnRollback>(
+    opts: GiveOptions,
+    handover_secret: ClusterSecret,
+    expected_taker_pubkey: PublicKey,
+    config_file: Option<&ConfigFile>,
+    secret_opts: &SecretOpts,
+    mut on_data_port: OnPort,
+    mut on_progress: OnProgress,
+    on_rollback_restart: OnRollback,
+) -> GridResult<GiveOutcome>
+where
+    OnPort: FnMut(u16),
+    OnProgress: FnMut(&str),
+    OnRollback: FnMut(),
+{
+    validate_giver_state_dir(&opts.state_dir)?;
+    let mut paths = resolve_master_paths(
+        opts.state_dir.clone(),
+        opts.blob_dir.clone(),
+        opts.p2p_key_file.clone(),
+        config_file,
+        secret_opts,
+    );
+    if let Some(ref p) = opts.node_key_path {
+        paths.node_key_path = Some(p.clone());
+    }
+    if let Some(ref p) = opts.secret_file_path {
+        paths.secret_file_path = Some(p.clone());
+    }
+    let current_state = HandoverState::load(&paths.state_dir)
+        .map_err(|e| GridError::Config(format!("invalid handover.json: {e}")))?;
+    if current_state.role != HandoverRole::Active {
+        return Err(GridError::Config(format!(
+            "cannot give state directory in role {:?}",
+            current_state.role
+        )));
+    }
+    let next_epoch = current_state.epoch.saturating_add(1);
+    let default_retries = config_file
+        .and_then(|c| c.master.as_ref())
+        .and_then(|m| m.default_retry_max)
+        .unwrap_or(3);
+    let peek_image = peek_state_dir_snapshot(&paths.state_dir)?;
+    let summary = summarize_for_prompt(&paths, &peek_image, default_retries);
+    let (precopy_blobs, _) = collect_referenced_blobs_and_cold_results(
+        &paths.state_dir,
+        Some(&paths.blob_dir),
+        &peek_image,
+    );
+
+    let bind_ip = match opts.bind_ip_override {
+        Some(ip) => ip,
+        None => opts
+            .old_master_listen
+            .map(|sa| sa.ip())
+            .filter(|ip| ip.is_loopback())
+            .unwrap_or_else(|| handover_bind_ip().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))),
+    };
+    let data_listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
+        .await
+        .map_err(GridError::Io)?;
+    let data_port = data_listener.local_addr().map_err(GridError::Io)?.port();
+    on_data_port(data_port);
+    on_progress("waiting-for-target");
+
+    if opts
+        .fault
+        .is_some_and(|f| f.matches(1, FaultSide::Giver) || f.matches(1, FaultSide::Connection))
+    {
+        return Err(GridError::ConnectionClosed);
+    }
+
+    let mut data_tx =
+        accept_encrypted_data_channel(&data_listener, &handover_secret, opts.data_step_timeout)
+            .await?;
+    drop(data_listener);
+
+    if opts
+        .fault
+        .is_some_and(|f| f.matches(2, FaultSide::Giver) || f.matches(2, FaultSide::Connection))
+    {
+        return Err(GridError::ConnectionClosed);
+    }
+
+    let hello = match recv_data_msg(&mut data_tx, opts.data_step_timeout).await? {
+        DataMessage::RemoteTakerHello(h) => *h,
+        DataMessage::Abort { reason } => return Err(GridError::Config(reason)),
+        _ => {
+            return Err(GridError::HandshakeFailed(
+                "expected RemoteTakerHello from standby target".into(),
+            ));
+        }
+    };
+
+    let got_pubkey = hello
+        .node_public_key_hex
+        .as_deref()
+        .and_then(|h| PublicKey::from_hex(h).ok());
+    if got_pubkey != Some(expected_taker_pubkey) {
+        let reason =
+            "taker node key does not match the planned standby worker's member key".to_string();
+        let _ = send_data_msg(
+            &mut data_tx,
+            &DataMessage::Abort {
+                reason: reason.clone(),
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        return Err(GridError::AuthFailed(reason));
+    }
+
+    if let Err(reason) =
+        validate_taker_compat_and_disk(&hello, &summary, &paths, config_file, secret_opts)
+    {
+        let _ = send_data_msg(
+            &mut data_tx,
+            &DataMessage::Abort {
+                reason: reason.clone(),
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        return Err(GridError::Config(reason));
+    }
+
+    let taker_is_windows = hello
+        .os
+        .as_deref()
+        .is_some_and(|os| os.eq_ignore_ascii_case("windows"));
+
+    run_give_data_and_commit(
+        data_tx,
+        &opts,
+        &paths,
+        &precopy_blobs,
+        next_epoch,
+        Some(expected_taker_pubkey),
+        taker_is_windows,
+        config_file,
+        secret_opts,
+        on_rollback_restart,
+        on_progress,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_give_data_and_commit<OnRollback>(
+async fn run_give_data_and_commit<OnRollback, OnProgress>(
     mut data_tx: rusty_grid_core::protocol::MessageTransport<tokio::net::TcpStream>,
     opts: &GiveOptions,
     paths: &ResolvedMasterPaths,
@@ -347,10 +502,13 @@ async fn run_give_data_and_commit<OnRollback>(
     config_file: Option<&ConfigFile>,
     secret_opts: &SecretOpts,
     mut on_rollback_restart: OnRollback,
+    mut on_progress: OnProgress,
 ) -> GridResult<GiveOutcome>
 where
     OnRollback: FnMut(),
+    OnProgress: FnMut(&str),
 {
+    on_progress("pre-copy");
     // Step 3: stream referenced blobs while the old master keeps working.
     if opts
         .fault
@@ -374,6 +532,7 @@ where
 
     // Step 4: stop old master cleanly (D4), take store.lock, read its live settings + bound
     // listen address, serve "moving" on the exact old address, compact, and send delta.
+    on_progress("stopping-old-master");
     let (store, recovered, master_was_running) =
         stop_master_and_open_store(&paths.state_dir, opts.stop_timeout).await?;
     let stopped_at = Instant::now();
@@ -444,6 +603,7 @@ where
     };
 
     // Step 6: COMMIT (D5 exact 3 barriers while `store.lock` is still held!).
+    on_progress("committing");
     if opts.fault.is_some_and(|f| f.matches(6, FaultSide::Giver)) {
         if let Some(l) = temp_listener {
             l.stop().await;

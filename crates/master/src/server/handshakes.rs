@@ -56,6 +56,8 @@ pub(crate) struct MasterAuthContext {
     pub enroll_confirm_timeout: Duration,
     /// Current handover epoch announced in `RegisterAck` (`master-epoch=<n>`, design 0127 D5).
     pub master_epoch: u64,
+    /// Coordinator for owner-initiated remote handovers (design 0131 D6 / protocol 13).
+    pub remote_handover: Arc<crate::remote_handover::RemoteHandoverCoordinator>,
 }
 
 impl Default for MasterAuthContext {
@@ -71,6 +73,7 @@ impl Default for MasterAuthContext {
             p2p_ticket: None,
             enroll_confirm_timeout: Duration::from_secs(ENROLL_CONFIRM_TIMEOUT_SECS),
             master_epoch: 0,
+            remote_handover: Arc::default(),
         }
     }
 }
@@ -171,7 +174,9 @@ pub(super) fn check_v3_client_message_role(
         | ClientMessage::RejectEnrollment { .. }
         | ClientMessage::RevokeMember { .. }
         | ClientMessage::RenameMember { .. }
-        | ClientMessage::ReleaseWorkerId { .. } => {
+        | ClientMessage::ReleaseWorkerId { .. }
+        | ClientMessage::PlanHandover { .. }
+        | ClientMessage::ConfirmHandover { .. } => {
             if member.has_admin_role() {
                 Ok(())
             } else {

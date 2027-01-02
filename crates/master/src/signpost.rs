@@ -353,6 +353,9 @@ impl SignpostServer {
             p2p_ticket: None,
             enroll_confirm_timeout: Duration::from_secs(1),
             master_epoch: 0,
+            remote_handover: Arc::new(crate::remote_handover::RemoteHandoverCoordinator::new(
+                None, None, None, 0,
+            )),
         };
 
         info!(

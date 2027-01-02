@@ -192,6 +192,27 @@ pub(super) enum HumanClientResponse {
         #[serde(default = "default_protocol_version")]
         protocol_version: u32,
     },
+    HandoverPlan {
+        plan_id: String,
+        target_worker_id: Uuid,
+        target_name: String,
+        target_key_short: String,
+        tasks_waiting: usize,
+        tasks_running: usize,
+        tasks_zero_retry_running: usize,
+        files_bytes: u64,
+        members_count: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
+        expires_in_secs: u64,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
+    HandoverProgress {
+        step: String,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -342,6 +363,24 @@ pub(super) enum BinaryClientResponse {
         task_id: TaskId,
         dropped_bytes: u64,
         terminal_status: Option<TaskStatus>,
+        protocol_version: u32,
+    },
+    HandoverPlan {
+        plan_id: String,
+        target_worker_id: Uuid,
+        target_name: String,
+        target_key_short: String,
+        tasks_waiting: usize,
+        tasks_running: usize,
+        tasks_zero_retry_running: usize,
+        files_bytes: u64,
+        members_count: usize,
+        warnings: Vec<String>,
+        expires_in_secs: u64,
+        protocol_version: u32,
+    },
+    HandoverProgress {
+        step: String,
         protocol_version: u32,
     },
 }
@@ -709,6 +748,12 @@ impl HumanClientResponse {
                 disconnected_sessions,
                 protocol_version,
             },
+            other => Self::from_client_response_tail(other, protocol_version),
+        }
+    }
+
+    fn from_client_response_tail(msg: ClientResponse, protocol_version: u32) -> Self {
+        match msg {
             ClientResponse::MemberRenamed { member_id, name } => {
                 HumanClientResponse::MemberRenamed {
                     member_id,
@@ -748,6 +793,39 @@ impl HumanClientResponse {
                 terminal_status,
                 protocol_version,
             },
+            ClientResponse::HandoverPlan {
+                plan_id,
+                target_worker_id,
+                target_name,
+                target_key_short,
+                tasks_waiting,
+                tasks_running,
+                tasks_zero_retry_running,
+                files_bytes,
+                members_count,
+                warnings,
+                expires_in_secs,
+            } => HumanClientResponse::HandoverPlan {
+                plan_id,
+                target_worker_id,
+                target_name,
+                target_key_short,
+                tasks_waiting,
+                tasks_running,
+                tasks_zero_retry_running,
+                files_bytes,
+                members_count,
+                warnings,
+                expires_in_secs,
+                protocol_version,
+            },
+            ClientResponse::HandoverProgress { step } => HumanClientResponse::HandoverProgress {
+                step,
+                protocol_version,
+            },
+            _ => {
+                unreachable!("all earlier ClientResponse variants handled in from_client_response")
+            }
         }
     }
 
@@ -833,6 +911,12 @@ impl HumanClientResponse {
                 protocol_version, ..
             }
             | Self::TaskOutputEnd {
+                protocol_version, ..
+            }
+            | Self::HandoverPlan {
+                protocol_version, ..
+            }
+            | Self::HandoverProgress {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -1016,6 +1100,12 @@ impl BinaryClientResponse {
                 disconnected_sessions,
                 protocol_version,
             },
+            other => Self::from_client_response_tail(other, protocol_version),
+        }
+    }
+
+    fn from_client_response_tail(msg: ClientResponse, protocol_version: u32) -> Self {
+        match msg {
             ClientResponse::MemberRenamed { member_id, name } => {
                 BinaryClientResponse::MemberRenamed {
                     member_id,
@@ -1055,6 +1145,39 @@ impl BinaryClientResponse {
                 terminal_status,
                 protocol_version,
             },
+            ClientResponse::HandoverPlan {
+                plan_id,
+                target_worker_id,
+                target_name,
+                target_key_short,
+                tasks_waiting,
+                tasks_running,
+                tasks_zero_retry_running,
+                files_bytes,
+                members_count,
+                warnings,
+                expires_in_secs,
+            } => BinaryClientResponse::HandoverPlan {
+                plan_id,
+                target_worker_id,
+                target_name,
+                target_key_short,
+                tasks_waiting,
+                tasks_running,
+                tasks_zero_retry_running,
+                files_bytes,
+                members_count,
+                warnings,
+                expires_in_secs,
+                protocol_version,
+            },
+            ClientResponse::HandoverProgress { step } => BinaryClientResponse::HandoverProgress {
+                step,
+                protocol_version,
+            },
+            _ => {
+                unreachable!("all earlier ClientResponse variants handled in from_client_response")
+            }
         }
     }
 
@@ -1140,6 +1263,12 @@ impl BinaryClientResponse {
                 protocol_version, ..
             }
             | Self::TaskOutputEnd {
+                protocol_version, ..
+            }
+            | Self::HandoverPlan {
+                protocol_version, ..
+            }
+            | Self::HandoverProgress {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -1323,6 +1452,35 @@ impl From<HumanClientResponse> for ClientResponse {
                 dropped_bytes,
                 terminal_status,
             },
+            HumanClientResponse::HandoverPlan {
+                plan_id,
+                target_worker_id,
+                target_name,
+                target_key_short,
+                tasks_waiting,
+                tasks_running,
+                tasks_zero_retry_running,
+                files_bytes,
+                members_count,
+                warnings,
+                expires_in_secs,
+                ..
+            } => ClientResponse::HandoverPlan {
+                plan_id,
+                target_worker_id,
+                target_name,
+                target_key_short,
+                tasks_waiting,
+                tasks_running,
+                tasks_zero_retry_running,
+                files_bytes,
+                members_count,
+                warnings,
+                expires_in_secs,
+            },
+            HumanClientResponse::HandoverProgress { step, .. } => {
+                ClientResponse::HandoverProgress { step }
+            }
         }
     }
 }
@@ -1500,6 +1658,35 @@ impl From<BinaryClientResponse> for ClientResponse {
                 dropped_bytes,
                 terminal_status,
             },
+            BinaryClientResponse::HandoverPlan {
+                plan_id,
+                target_worker_id,
+                target_name,
+                target_key_short,
+                tasks_waiting,
+                tasks_running,
+                tasks_zero_retry_running,
+                files_bytes,
+                members_count,
+                warnings,
+                expires_in_secs,
+                ..
+            } => ClientResponse::HandoverPlan {
+                plan_id,
+                target_worker_id,
+                target_name,
+                target_key_short,
+                tasks_waiting,
+                tasks_running,
+                tasks_zero_retry_running,
+                files_bytes,
+                members_count,
+                warnings,
+                expires_in_secs,
+            },
+            BinaryClientResponse::HandoverProgress { step, .. } => {
+                ClientResponse::HandoverProgress { step }
+            }
         }
     }
 }
@@ -1559,10 +1746,10 @@ pub(super) fn serialize_client_response_for_peer(
     peer_version: u32,
     codec: super::WireCodec,
 ) -> Result<bytes::Bytes, super::ProtocolError> {
-    if peer_version >= super::PROTOCOL_VERSION_LIVE_OUTPUT_SINCE {
-        return serialize_client_response_with_version(msg, peer_version, codec);
-    }
     let adapted = msg.for_peer(peer_version);
+    if peer_version >= super::PROTOCOL_VERSION_LIVE_OUTPUT_SINCE {
+        return serialize_client_response_with_version(&adapted, peer_version, codec);
+    }
     if matches!(adapted, ClientResponse::Error { .. }) {
         return serialize_client_response_with_version(
             &adapted,

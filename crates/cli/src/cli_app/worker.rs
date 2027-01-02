@@ -836,6 +836,7 @@ pub(super) async fn run_worker(
     config = config.with_handover_callback(crate::handover_follow::worker_handover_callback(
         handover_source,
     ));
+    config = configure_standby_master(config, &args, worker_cfg.as_ref(), config_file.as_ref());
     if let Some((node_key, master_pub)) = v3_auth {
         config = config.with_v3_auth(node_key, master_pub);
     }
@@ -923,6 +924,78 @@ pub(super) async fn run_worker(
             ExitCode::FAILURE
         }
     }
+}
+
+/// Configures `--standby-master` opt-in (design 0131 D6):
+/// - Checks reboot recovery (`handover.json = active` and free `store.lock` -> spawns detached
+///   `oxideswarm master`) before starting the worker loop.
+/// - Attaches the detached `oxideswarm handover take` callback for `MasterMessage::PrepareTakeover`.
+fn configure_standby_master(
+    mut config: WorkerConfig,
+    args: &WorkerArgs,
+    worker_cfg: Option<&crate::config::WorkerFileConfig>,
+    config_file: Option<&ConfigFile>,
+) -> WorkerConfig {
+    let enabled = resolve_bool(
+        if args.standby_master {
+            Some(true)
+        } else {
+            None
+        },
+        &["RUSTY_GRID_STANDBY_MASTER", "OXIDESWARM_STANDBY_MASTER"],
+        worker_cfg.and_then(|w| w.standby_master),
+        false,
+    );
+    if !enabled {
+        return config;
+    }
+    let state_dir_flag = args.standby_state_dir.clone().or_else(|| {
+        worker_cfg
+            .and_then(|w| w.standby_master_state_dir.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    let listen_override = resolve_opt_string(
+        args.standby_listen.clone(),
+        &["RUSTY_GRID_STANDBY_LISTEN", "OXIDESWARM_STANDBY_LISTEN"],
+        worker_cfg
+            .and_then(|w| w.standby_master_listen.clone())
+            .or_else(|| {
+                config_file
+                    .and_then(|c| c.master.as_ref())
+                    .and_then(|m| m.listen.clone())
+            }),
+    );
+    if let Some(state_dir) =
+        crate::handover::remote::resolve_standby_master_state_dir(state_dir_flag, config_file)
+    {
+        if let Err(e) = crate::handover::remote::maybe_start_active_standby_master(
+            &state_dir,
+            listen_override.as_deref(),
+        ) {
+            tracing::warn!(
+                error = %e,
+                state_dir = %state_dir.display(),
+                "Standby-master reboot recovery check failed"
+            );
+        }
+        let p2p_key_file = config_file
+            .and_then(|c| c.master.as_ref())
+            .and_then(|m| m.p2p_key_file.as_deref())
+            .map(PathBuf::from);
+        config = config
+            .with_standby_master(true)
+            .with_standby_takeover_callback(
+                crate::handover::remote::build_standby_takeover_callback(
+                    state_dir,
+                    listen_override,
+                    p2p_key_file,
+                ),
+            );
+    } else {
+        config = config.with_standby_master(true);
+    }
+    config
 }
 
 /// Environment variable that selects the worker's isolation level (`--isolation`).

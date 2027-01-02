@@ -2081,3 +2081,77 @@ fn ma3_protocol_codec_v12_and_trailing_byte_error_paths() {
         Err(ProtocolError::Bincode(_))
     ));
 }
+
+#[test]
+fn test_p13f_remote_handover_variants_roundtrip_and_v12_downgrade() {
+    assert_eq!(ProtocolCapabilities::STANDBY_MASTER.bits(), 1 << 17);
+    assert!(
+        !ProtocolCapabilities::all_supported().contains(ProtocolCapabilities::STANDBY_MASTER),
+        "STANDBY_MASTER is opt-in and must never be in all_supported()"
+    );
+    assert_eq!(PROTOCOL_VERSION_REMOTE_HANDOVER_SINCE, 13);
+
+    let wid = Uuid::new_v4();
+    let prepare = MasterMessage::PrepareTakeover {
+        handover_secret: crate::noise_auth::RedactedBytes32([0x42; 32]),
+        data_port: 18_555,
+        next_epoch: 3,
+        old_master_probe_addr: Some("127.0.0.1:18088".into()),
+        giver_data_addr: Some("127.0.0.1:18555".into()),
+    };
+    assert_eq!(prepare.variant_name(), "PrepareTakeover");
+
+    let plan_req = ClientMessage::PlanHandover { worker_id: wid };
+    let confirm_req = ClientMessage::ConfirmHandover {
+        plan_id: "plan-abc123".into(),
+    };
+    let plan_resp = ClientResponse::HandoverPlan {
+        plan_id: "plan-abc123".into(),
+        target_worker_id: wid,
+        target_name: "standby-1".into(),
+        target_key_short: "deadbeef0123".into(),
+        tasks_waiting: 2,
+        tasks_running: 1,
+        tasks_zero_retry_running: 1,
+        files_bytes: 4096,
+        members_count: 3,
+        warnings: vec!["no isolation".into()],
+        expires_in_secs: 120,
+    };
+    let prog_resp = ClientResponse::HandoverProgress {
+        step: "pre-copy".into(),
+    };
+
+    for codec in [WireCodec::Bincode, WireCodec::Json] {
+        let f = serialize_message(&prepare, codec).unwrap();
+        let (dec, got) = deserialize_message::<MasterMessage>(&f).unwrap();
+        assert_eq!(got, codec);
+        assert_eq!(dec, prepare);
+
+        for cm in [&plan_req, &confirm_req] {
+            let f = serialize_message(cm, codec).unwrap();
+            let (dec, got) = deserialize_message::<ClientMessage>(&f).unwrap();
+            assert_eq!(got, codec);
+            assert_eq!(&dec, cm);
+        }
+
+        for cr in [&plan_resp, &prog_resp] {
+            let f = serialize_message(cr, codec).unwrap();
+            let (dec, got) = deserialize_message::<ClientResponse>(&f).unwrap();
+            assert_eq!(got, codec);
+            assert_eq!(&dec, cr);
+        }
+    }
+
+    // Protocol 12 (v0.5.1) peers must never receive HandoverPlan or HandoverProgress.
+    assert!(matches!(
+        plan_resp.for_peer(12),
+        ClientResponse::Error { ref message } if message.contains("protocol 13")
+    ));
+    assert!(matches!(
+        prog_resp.for_peer(12),
+        ClientResponse::Error { ref message } if message.contains("protocol 13")
+    ));
+    assert_eq!(plan_resp.for_peer(13), plan_resp);
+    assert_eq!(prog_resp.for_peer(13), prog_resp);
+}

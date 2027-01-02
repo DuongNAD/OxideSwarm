@@ -1139,7 +1139,7 @@ pub(crate) async fn handle_oversized_master_message(
 
 /// Sends `resp` to a client, converting `ProtocolError::FrameTooLarge` into a
 /// `ClientResponse::Error` frame instead of dropping the connection with no explanation.
-pub(super) async fn send_client_response<S: AsyncRead + AsyncWrite + Unpin + Send>(
+pub(crate) async fn send_client_response<S: AsyncRead + AsyncWrite + Unpin + Send>(
     transport: &mut MessageTransport<S>,
     resp: &ClientResponse,
 ) -> Result<(), rusty_grid_core::protocol::ProtocolError> {

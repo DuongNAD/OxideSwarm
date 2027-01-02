@@ -111,6 +111,42 @@ pub struct TaskExecutionHandle {
     pub join: Option<JoinHandle<()>>,
 }
 
+/// Verified remote handover directive received from the master over an authenticated OXS-AUTH v3
+/// member session (design 0131 D6, protocol 13).
+#[derive(Clone)]
+pub struct TakeoverDirective {
+    /// Single-use 32-byte handover secret passed to `oxideswarm handover take` on standard input.
+    pub handover_secret: rusty_grid_core::noise_auth::RedactedBytes32,
+    /// `HOST:PORT` of the old master's encrypted handover data channel.
+    pub giver_data_addr: String,
+    /// Next handover epoch (`current_epoch + 1`).
+    pub next_epoch: u64,
+    /// Optional old-master grid `HOST:PORT` for step-7 fallback polling.
+    pub old_master_probe_addr: Option<String>,
+}
+
+impl std::fmt::Debug for TakeoverDirective {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TakeoverDirective")
+            .field("handover_secret", &"[REDACTED]")
+            .field("giver_data_addr", &self.giver_data_addr)
+            .field("next_epoch", &self.next_epoch)
+            .field("old_master_probe_addr", &self.old_master_probe_addr)
+            .finish()
+    }
+}
+
+/// Callback invoked by an opt-in `--standby-master` worker when it receives an authenticated
+/// `MasterMessage::PrepareTakeover` over a v3 member session (design 0131 D6).
+#[derive(Clone)]
+pub struct StandbyTakeoverCallback(pub Arc<dyn Fn(TakeoverDirective) + Send + Sync>);
+
+impl std::fmt::Debug for StandbyTakeoverCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StandbyTakeoverCallback(..)")
+    }
+}
+
 /// Thread-safe registry of active tasks executing on the worker.
 pub type ActiveTaskTable = Arc<RwLock<HashMap<TaskId, TaskExecutionHandle>>>;
 
@@ -445,6 +481,15 @@ pub struct WorkerConfig {
     /// Optional callback invoked once after the first accepted registration on a new master
     /// following an authenticated handover redirect (design 0127 D6; also used by Android AN2).
     pub handover_callback: Option<MasterHandoverCallback>,
+    /// Opt-in flag allowing this worker (when authenticated as a v3 member with its own key) to
+    /// advertise [`ProtocolCapabilities::STANDBY_MASTER`] and accept `MasterMessage::PrepareTakeover`
+    /// (CLI `--standby-master`, `[worker].standby_master = true`, design 0131 D6). Off by default;
+    /// can never be toggled remotely.
+    pub standby_master: bool,
+    /// Optional callback invoked when a `--standby-master` v3 member worker receives
+    /// `MasterMessage::PrepareTakeover` (in the CLI, spawns `oxideswarm handover take` detached
+    /// from the task process tree and pipes the secret on stdin).
+    pub standby_takeover_callback: Option<StandbyTakeoverCallback>,
 }
 
 impl std::fmt::Debug for WorkerConfig {
@@ -533,7 +578,21 @@ impl WorkerConfig {
             keep_awake_controller: None,
             initial_master_epoch: 0,
             handover_callback: None,
+            standby_master: false,
+            standby_takeover_callback: None,
         }
+    }
+
+    /// Enables or disables `--standby-master` opt-in on this worker (design 0131 D6).
+    pub fn with_standby_master(mut self, enable: bool) -> Self {
+        self.standby_master = enable;
+        self
+    }
+
+    /// Sets the handler invoked on `MasterMessage::PrepareTakeover` (design 0131 D6).
+    pub fn with_standby_takeover_callback(mut self, callback: StandbyTakeoverCallback) -> Self {
+        self.standby_takeover_callback = Some(callback);
+        self
     }
 
     /// Sets the minimum handover epoch already seen for this cluster (`design 0127` D5).
@@ -1174,6 +1233,9 @@ pub struct WorkerClient {
     p2p_failures: AtomicU32,
     /// Master handover epoch & authenticated redirect state machine (design 0127 D5-D6).
     handover: std::sync::Mutex<handover::WorkerHandoverState>,
+    /// `true` iff the current active session authenticated via OXS-AUTH v3 (member key), never
+    /// cluster-secret-only or open (gates `STANDBY_MASTER` / `PrepareTakeover`, design 0131 D6).
+    pub(super) session_is_v3_member: AtomicBool,
 }
 
 /// Task runner tasks are spawned and hold a clone of `active_task_table`, so they would outlive a
@@ -1611,6 +1673,7 @@ impl WorkerClient {
             #[cfg(feature = "p2p")]
             p2p_failures: AtomicU32::new(0),
             handover,
+            session_is_v3_member: AtomicBool::new(false),
         }
     }
 
@@ -2120,6 +2183,18 @@ impl WorkerClient {
         }
         if self.config.workspaces {
             caps.insert(ProtocolCapabilities::WORKSPACES);
+        }
+        caps
+    }
+
+    /// Session-scoped capabilities advertised in `Register`: adds
+    /// [`ProtocolCapabilities::STANDBY_MASTER`] ONLY when `--standby-master` is enabled AND the
+    /// transport authenticated via OXS-AUTH v3 with a member key (never over secret-only or open
+    /// sessions; design 0131 D6).
+    pub fn advertised_features_for_session(&self, is_v3_member: bool) -> ProtocolCapabilities {
+        let mut caps = self.advertised_features();
+        if self.config.standby_master && is_v3_member {
+            caps.insert(ProtocolCapabilities::STANDBY_MASTER);
         }
         caps
     }

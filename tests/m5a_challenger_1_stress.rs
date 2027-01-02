@@ -135,6 +135,7 @@ fn make_test_worker_entry(
         reported_active_tasks: active_tasks,
         remote_addr: "127.0.0.1:8080".parse().unwrap(),
         sender: tx,
+        control_sender: None,
         abort_handle: None,
         cpu_usage_pct: 0.0,
         ram_available_mb: 8192,

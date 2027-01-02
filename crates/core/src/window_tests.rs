@@ -27,14 +27,41 @@ const PREVIOUS: u32 = 12;
 /// Entries of the current layout that differ from the previous release's, with the reason. A
 /// new entry that changes without being listed fails the test, and so does a listed one that no
 /// longer differs (design 0083 D7.3).
-const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[(
-    "ClientResponse::Hello",
-    "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (12 in protocol 13 vs 11 in protocol 12); wire layout is unchanged",
-)];
+const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[
+    (
+        "ClientMessage::ConfirmHandover",
+        "added in protocol 13 (P13-F, design 0131 D6) at end of enum",
+    ),
+    (
+        "ClientMessage::PlanHandover",
+        "added in protocol 13 (P13-F, design 0131 D6) at end of enum",
+    ),
+    (
+        "ClientResponse::HandoverPlan",
+        "added in protocol 13 (P13-F, design 0131 D6) at end of enum; never sent to v12 peers",
+    ),
+    (
+        "ClientResponse::HandoverProgress",
+        "added in protocol 13 (P13-F, design 0131 D6) at end of enum; never sent to v12 peers",
+    ),
+    (
+        "ClientResponse::Hello",
+        "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (12 in protocol 13 vs 11 in protocol 12); wire layout is unchanged",
+    ),
+    (
+        "MasterMessage::PrepareTakeover",
+        "added in protocol 13 (P13-F, design 0131 D6) at end of enum; gated on STANDBY_MASTER bit on v3 member sessions, never sent to v12 workers",
+    ),
+];
 
 /// Message variants introduced in protocol 13 that did not exist in the frozen v12 layout.
-/// Protocol 13 base (P13-A, design 0131 D1) introduces no new messages yet.
-const ADDED_IN_CURRENT: &[&str] = &[];
+const ADDED_IN_CURRENT: &[&str] = &[
+    "ClientMessage::PlanHandover",
+    "ClientMessage::ConfirmHandover",
+    "ClientResponse::HandoverPlan",
+    "ClientResponse::HandoverProgress",
+    "MasterMessage::PrepareTakeover",
+];
 
 fn previous_text() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PREVIOUS_WIRE_LAYOUT_FILE);
@@ -139,6 +166,13 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
 
     for (variant, msg) in master_messages() {
         let key = format!("MasterMessage::{variant}");
+        if ADDED_IN_CURRENT.contains(&key.as_str()) {
+            assert!(
+                !previous.contains_key(&key),
+                "{key} is listed in ADDED_IN_CURRENT but exists in the previous file"
+            );
+            continue;
+        }
         let recorded = previous
             .get(&key)
             .unwrap_or_else(|| panic!("{key} is not in the previous file"));

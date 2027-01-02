@@ -9,11 +9,12 @@ use std::time::Duration;
 use clap::Parser;
 use rusty_grid_core::blob::{BlobFile, BlobId, TaskInput};
 use rusty_grid_core::cluster_auth::ClusterSecret;
+use rusty_grid_core::error::GridResult;
 use rusty_grid_core::handover::{
-    is_blocking_snapshot_header, moved_snapshot_filename, now_unix_secs, HandoverState,
-    HANDOVER_REQUEST_FILE,
+    is_blocking_snapshot_header, moved_snapshot_filename, now_unix_secs, HandoverRole,
+    HandoverState, HANDOVER_REQUEST_FILE,
 };
-use rusty_grid_core::noise_auth::{MemberEntry, MemberRole, NodeKeypair};
+use rusty_grid_core::noise_auth::{MemberEntry, MemberRole, NodeKeypair, PublicKey};
 use rusty_grid_core::task::{Task, TaskId, TaskRequirements, TaskResult, TaskSpec};
 use rusty_grid_master::action_cache::ACTION_CACHE_FILE;
 use rusty_grid_master::cold_results::ColdResultSummary;
@@ -30,6 +31,8 @@ use uuid::Uuid;
 
 use crate::cli_app::Cli;
 use crate::config::{ConfigFile, MasterFileConfig};
+use crate::handover::give::GiveOutcome;
+use crate::handover::take::TakeOutcome;
 use crate::secret_cmd::SecretOpts;
 use crate::wordlist::PairCode;
 
@@ -2269,4 +2272,220 @@ async fn bug184_step5_unreachable_message_names_port_and_firewall_on_both_sides(
     }
     assert!(!fx.taker_state.exists());
     assert_full_cluster_intact(&fx.giver_state, &fx, "bug184-step5-unreachable");
+}
+
+#[tokio::test]
+async fn p13f_remote_handover_fault_table_steps_1_to_7_and_wrong_pubkey_refusal() {
+    use super::give::run_give_with_preshared_secret;
+    use super::take::run_take_with_preshared_secret;
+
+    async fn run_remote_pair(
+        fx: &ClusterFixture,
+        expected_taker_pk: PublicKey,
+        fault: Option<FaultInjection>,
+        old_master_listen: Option<SocketAddr>,
+        post_commit_grace: Duration,
+    ) -> (GridResult<GiveOutcome>, GridResult<TakeOutcome>) {
+        let secret = ClusterSecret::generate().unwrap();
+        let (p_tx, p_rx) = tokio::sync::oneshot::channel::<u16>();
+        let mut p_tx = Some(p_tx);
+        let give_secret = secret.clone();
+        let taker_secret = secret;
+        let old_probe = old_master_listen.map(|sa| sa.to_string());
+
+        let secret_opts = SecretOpts::default();
+        let g = run_give_with_preshared_secret(
+            GiveOptions {
+                state_dir: fx.giver_state.clone(),
+                blob_dir: None,
+                p2p_key_file: Some(fx.giver_p2p_key.clone()),
+                node_key_path: Some(fx.giver_node_key.clone()),
+                secret_file_path: Some(fx.giver_secret_file.clone()),
+                config_path: None,
+                old_master_listen,
+                default_old_master_listen: None,
+                stop_timeout: Duration::from_secs(5),
+                control_accept_timeout: Duration::from_secs(10),
+                data_step_timeout: Duration::from_secs(10),
+                code_override: None,
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                post_commit_grace,
+                fault,
+            },
+            give_secret,
+            expected_taker_pk,
+            None,
+            &secret_opts,
+            |port| {
+                if let Some(tx) = p_tx.take() {
+                    let _ = tx.send(port);
+                }
+            },
+            |_| {},
+            || {},
+        );
+
+        let t = async {
+            let port = p_rx.await.unwrap();
+            let giver_addr = format!("127.0.0.1:{port}");
+            run_take_with_preshared_secret(
+                &giver_addr,
+                &taker_secret,
+                1,
+                old_probe.as_deref(),
+                TakeOptions {
+                    state_dir: fx.taker_state.clone(),
+                    p2p_key_path: Some(fx.taker_p2p_key.clone()),
+                    secret_file_path: Some(fx.taker_secret_file.clone()),
+                    node_key_path: Some(fx.taker_node_key.clone()),
+                    config_path: Some(fx.taker_config.clone()),
+                    host: None,
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    advertise_addr: None,
+                    replace: false,
+                    bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    udp_port_override: Some(0),
+                    free_disk_override: None,
+                    commit_poll_timeout: Duration::from_millis(600),
+                    commit_poll_interval: Duration::from_millis(50),
+                    fault,
+                },
+            )
+            .await
+        };
+        tokio::join!(g, t)
+    }
+
+    // 1. Happy path via pre-shared secret (design 0131 D6 reusing design 0127 steps 2-7).
+    {
+        let fx = make_fixture();
+        let expected_pk = *NodeKeypair::load_file(&fx.taker_node_key)
+            .unwrap()
+            .public_key();
+        let (rg, rt) = run_remote_pair(&fx, expected_pk, None, None, Duration::ZERO).await;
+        assert!(rg.unwrap().committed);
+        let take_ok = rt.unwrap();
+        assert_eq!(take_ok.epoch, 1);
+        assert_eq!(
+            HandoverState::load(&fx.giver_state).unwrap().role,
+            HandoverRole::Moved
+        );
+        assert_eq!(
+            HandoverState::load(&fx.taker_state).unwrap().role,
+            HandoverRole::Active
+        );
+        assert_full_cluster_intact(&fx.taker_state, &fx, "p13f-happy");
+    }
+
+    // 2. Wrong taker public key rejected before step 3; old master untouched.
+    {
+        let fx = make_fixture();
+        let wrong_pk = *NodeKeypair::generate().unwrap().public_key();
+        let (rg, rt) = run_remote_pair(&fx, wrong_pk, None, None, Duration::ZERO).await;
+        assert!(rg.unwrap_err().to_string().contains("does not match"));
+        assert!(rt.is_err());
+        assert!(!fx.taker_state.exists());
+        assert_full_cluster_intact(&fx.giver_state, &fx, "p13f-wrong-pk");
+    }
+
+    // 3. Pre-commit fault table (steps 1..=6 before commit): old master stays Active & intact,
+    //    taker cleans up staging dir (except step 5/6 connection loss which preserves incoming
+    //    for `--finish`, exact same rule as design 0127).
+    let pre_commit_cases = [
+        (1, FaultSide::Giver),
+        (1, FaultSide::Taker),
+        (2, FaultSide::Giver),
+        (2, FaultSide::Taker),
+        (3, FaultSide::Giver),
+        (3, FaultSide::Taker),
+        (3, FaultSide::Connection),
+        (4, FaultSide::Giver),
+        (4, FaultSide::Taker),
+        (4, FaultSide::Connection),
+        (5, FaultSide::Giver),
+        (5, FaultSide::Taker),
+        (6, FaultSide::Giver),
+    ];
+    for (step, side) in pre_commit_cases {
+        let fx = make_fixture();
+        let expected_pk = *NodeKeypair::load_file(&fx.taker_node_key)
+            .unwrap()
+            .public_key();
+        let (rg, rt) = run_remote_pair(
+            &fx,
+            expected_pk,
+            Some(FaultInjection { step, side }),
+            None,
+            Duration::ZERO,
+        )
+        .await;
+        assert!(
+            rg.is_err() || rt.is_err(),
+            "remote fault step={step} side={side:?} should fail"
+        );
+        assert!(
+            !fx.taker_state.exists(),
+            "pre-commit remote fault step={step} side={side:?} must not promote taker"
+        );
+        assert_eq!(
+            HandoverState::load(&fx.giver_state).unwrap().role,
+            HandoverRole::Active,
+            "pre-commit remote fault step={step} side={side:?} must leave giver active"
+        );
+        assert_full_cluster_intact(&fx.giver_state, &fx, &format!("p13f-fault-{step}-{side:?}"));
+    }
+
+    // 4. Post-commit step-7 connection drop: taker recovers automatically by polling the old port!
+    {
+        let fx = make_fixture();
+        let expected_pk = *NodeKeypair::load_file(&fx.taker_node_key)
+            .unwrap()
+            .public_key();
+        let probe_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let old_addr = probe_sock.local_addr().unwrap();
+        drop(probe_sock);
+        let (rg, rt) = run_remote_pair(
+            &fx,
+            expected_pk,
+            Some(FaultInjection {
+                step: 7,
+                side: FaultSide::Connection,
+            }),
+            Some(old_addr),
+            Duration::from_millis(800),
+        )
+        .await;
+        assert!(rg.unwrap().committed);
+        let recovered = rt.expect("taker must recover via old-port poll on step-7 drop");
+        assert!(recovered.recovered_via_old_port_poll);
+        assert_full_cluster_intact(&fx.taker_state, &fx, "p13f-step7-poll-recovery");
+    }
+}
+
+#[test]
+fn p13f_standby_reboot_recovery_guards_role_and_store_lock() {
+    use super::remote::maybe_start_active_standby_master;
+    use rusty_grid_master::store::TaskStore;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("standby-state");
+    create_private_dir(&state_dir).unwrap();
+
+    // 1. No handover.json -> does not start a master.
+    assert!(!maybe_start_active_standby_master(&state_dir, None).unwrap());
+
+    // 2. Moved handover.json -> does not start a master.
+    let moved = HandoverState::moved(1, vec!["127.0.0.1:18088".into()], 1_700_000_000).unwrap();
+    moved.save(&state_dir).unwrap();
+    assert!(!maybe_start_active_standby_master(&state_dir, None).unwrap());
+
+    // 3. Active handover.json while store.lock is HELD by a live TaskStore -> does not spawn duplicate!
+    let active = HandoverState::active(1, 1_700_000_000);
+    active.save(&state_dir).unwrap();
+    let _held_store = TaskStore::open(&state_dir).unwrap();
+    assert!(
+        !maybe_start_active_standby_master(&state_dir, None).unwrap(),
+        "must not start a second master while store.lock is held"
+    );
 }

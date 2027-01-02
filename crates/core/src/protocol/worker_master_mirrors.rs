@@ -910,6 +910,15 @@ enum HumanMasterMessage {
         request_id: u64,
         reply: crate::blob_transfer::BlobReply,
     },
+    PrepareTakeover {
+        handover_secret: crate::noise_auth::RedactedBytes32,
+        data_port: u16,
+        next_epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_master_probe_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        giver_data_addr: Option<String>,
+    },
 }
 
 /// The bincode mirror of [`MasterMessage`] (`MasterMessage` layout is shared across v10 and v11).
@@ -956,6 +965,13 @@ pub(super) enum BinaryMasterMessage {
     BlobReply {
         request_id: u64,
         reply: crate::blob_transfer::BlobReply,
+    },
+    PrepareTakeover {
+        handover_secret: crate::noise_auth::RedactedBytes32,
+        data_port: u16,
+        next_epoch: u64,
+        old_master_probe_addr: Option<String>,
+        giver_data_addr: Option<String>,
     },
 }
 
@@ -1084,6 +1100,19 @@ impl From<MasterMessage> for HumanMasterMessage {
             MasterMessage::BlobReply { request_id, reply } => {
                 HumanMasterMessage::BlobReply { request_id, reply }
             }
+            MasterMessage::PrepareTakeover {
+                handover_secret,
+                data_port,
+                next_epoch,
+                old_master_probe_addr,
+                giver_data_addr,
+            } => HumanMasterMessage::PrepareTakeover {
+                handover_secret,
+                data_port,
+                next_epoch,
+                old_master_probe_addr,
+                giver_data_addr,
+            },
         }
     }
 }
@@ -1144,6 +1173,19 @@ impl From<HumanMasterMessage> for MasterMessage {
             HumanMasterMessage::BlobReply { request_id, reply } => {
                 MasterMessage::BlobReply { request_id, reply }
             }
+            HumanMasterMessage::PrepareTakeover {
+                handover_secret,
+                data_port,
+                next_epoch,
+                old_master_probe_addr,
+                giver_data_addr,
+            } => MasterMessage::PrepareTakeover {
+                handover_secret,
+                data_port,
+                next_epoch,
+                old_master_probe_addr,
+                giver_data_addr,
+            },
         }
     }
 }
@@ -1204,6 +1246,19 @@ impl From<MasterMessage> for BinaryMasterMessage {
             MasterMessage::BlobReply { request_id, reply } => {
                 BinaryMasterMessage::BlobReply { request_id, reply }
             }
+            MasterMessage::PrepareTakeover {
+                handover_secret,
+                data_port,
+                next_epoch,
+                old_master_probe_addr,
+                giver_data_addr,
+            } => BinaryMasterMessage::PrepareTakeover {
+                handover_secret,
+                data_port,
+                next_epoch,
+                old_master_probe_addr,
+                giver_data_addr,
+            },
         }
     }
 }
@@ -1264,6 +1319,19 @@ impl From<BinaryMasterMessage> for MasterMessage {
             BinaryMasterMessage::BlobReply { request_id, reply } => {
                 MasterMessage::BlobReply { request_id, reply }
             }
+            BinaryMasterMessage::PrepareTakeover {
+                handover_secret,
+                data_port,
+                next_epoch,
+                old_master_probe_addr,
+                giver_data_addr,
+            } => MasterMessage::PrepareTakeover {
+                handover_secret,
+                data_port,
+                next_epoch,
+                old_master_probe_addr,
+                giver_data_addr,
+            },
         }
     }
 }

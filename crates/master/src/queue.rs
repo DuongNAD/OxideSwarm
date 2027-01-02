@@ -1753,6 +1753,35 @@ impl TaskQueue {
         })
     }
 
+    /// Returns `(waiting, running, zero_retry_running)` task counts for `ClientResponse::HandoverPlan`
+    /// under one short read lock without touching cold results (design 0131 D6 #2).
+    pub async fn handover_task_counts(&self, default_retry_max: u32) -> (usize, usize, usize) {
+        let inner = self.inner.read().await;
+        let mut waiting = 0usize;
+        let mut running = 0usize;
+        let mut zero_retry_running = 0usize;
+        for entry in inner.tasks.values() {
+            match entry.state {
+                TaskState::Submitted | TaskState::Queued | TaskState::Retrying => {
+                    waiting += 1;
+                }
+                TaskState::Scheduled | TaskState::Running => {
+                    running += 1;
+                    let retries = entry
+                        .task
+                        .requirements
+                        .max_retries
+                        .unwrap_or(default_retry_max);
+                    if retries == 0 {
+                        zero_retry_running += 1;
+                    }
+                }
+                TaskState::Completed | TaskState::Failed | TaskState::Cancelled => {}
+            }
+        }
+        (waiting, running, zero_retry_running)
+    }
+
     /// Variant of `assigned_loads` that computes each active or held task's VRAM reservation via
     /// `vram_for_task`, so preset-VRAM `Generative3D` tasks reserve their configured VRAM across
     /// scheduling passes and straggler checks without mutating `TaskRequirements`.
