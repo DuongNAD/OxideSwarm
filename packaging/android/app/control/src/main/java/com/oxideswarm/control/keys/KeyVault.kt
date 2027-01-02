@@ -1,23 +1,89 @@
 package com.oxideswarm.control.keys
 
 import com.oxideswarm.control.api.UnlockedKeyMaterial
+import com.oxideswarm.control.session.ControlClock
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.GeneralSecurityException
+import java.security.ProviderException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 
 /**
  * Failure modes surfaced by [KeyVault] (design 0130a §2).
  *
- * A corrupt or unreadable `owner_key.bin` is NEVER silently replaced.
+ * - [AlreadyExists]: an existing `owner_key.bin` is present and caller did not explicitly request
+ *   overwrite (`allowOverwriteExisting = true`).
+ * - [Corrupt]: `owner_key.bin` failed framing/length checks or AES-GCM authentication tag
+ *   verification (`AEADBadTagException`). Never silently overwritten.
+ * - [AuthRequired]: the keystore cipher could not be used (e.g., biometric/PIN confirmation did
+ *   not complete or timed out). The file is NOT corrupt; ask the user to try again.
+ * - [KeyInvalidated]: the Android Keystore key was permanently invalidated or cannot be recovered.
+ * - [StorageError]: disk I/O or keystore provisioning failure.
  */
 sealed class VaultException(message: String, cause: Throwable? = null) : Exception(message, cause) {
     class NotFound(message: String) : VaultException(message)
+    class AlreadyExists(message: String) : VaultException(message)
     class Corrupt(message: String, cause: Throwable? = null) : VaultException(message, cause)
+    class AuthRequired(message: String, cause: Throwable? = null) : VaultException(message, cause)
     class KeyInvalidated(message: String, cause: Throwable? = null) : VaultException(message, cause)
     class StorageError(message: String, cause: Throwable? = null) : VaultException(message, cause)
+}
+
+/**
+ * Single-use, time-bounded proof that the owner just re-authenticated with biometrics/PIN and
+ * successfully decrypted `owner_key.bin` (design 0130a §3).
+ *
+ * Its constructor is private: the only way to obtain an instance is by decrypting `owner_key.bin`
+ * through [KeyVault.confirmOwner]. Each confirmation can be consumed at most once and expires
+ * after [VALIDITY_MS] (60 s on the monotonic elapsed-realtime clock).
+ */
+class OwnerConfirmation private constructor(
+    val confirmedAtElapsedMs: Long,
+    val pinnedMasterKeyHex: String,
+) {
+    private val consumed = AtomicBoolean(false)
+
+    fun isUsed(): Boolean = consumed.get()
+
+    fun isExpired(nowElapsedMs: Long): Boolean {
+        val age = nowElapsedMs - confirmedAtElapsedMs
+        return age < 0L || age > VALIDITY_MS
+    }
+
+    /**
+     * Atomically consumes this confirmation if unused and within [VALIDITY_MS].
+     * Returns `false` if already spent or expired.
+     */
+    internal fun tryConsume(nowElapsedMs: Long): Boolean {
+        if (isExpired(nowElapsedMs)) {
+            return false
+        }
+        return consumed.compareAndSet(false, true)
+    }
+
+    companion object {
+        const val VALIDITY_MS: Long = 60_000L
+
+        internal fun createByDecrypting(
+            vault: KeyVault,
+            cipher: Cipher,
+            clock: ControlClock,
+        ): OwnerConfirmation {
+            val unlocked = vault.loadWithCipher(cipher)
+            return try {
+                OwnerConfirmation(
+                    confirmedAtElapsedMs = clock.elapsedRealtimeMs(),
+                    pinnedMasterKeyHex = unlocked.pinnedMasterKeyHex,
+                )
+            } finally {
+                unlocked.wipe()
+            }
+        }
+    }
 }
 
 /**
@@ -35,7 +101,7 @@ interface VaultCipherProvider {
     /**
      * Returns an initialized `Cipher.DECRYPT_MODE` AES-256-GCM cipher bound to [iv].
      * On Android, pass this cipher inside `BiometricPrompt.CryptoObject` before calling
-     * [KeyVault.loadWithCipher].
+     * [KeyVault.loadWithCipher] or [KeyVault.confirmOwner].
      */
     fun createDecryptCipher(iv: ByteArray): Cipher
 
@@ -55,6 +121,7 @@ class KeyVault(
     private val cipherProvider: VaultCipherProvider,
 ) {
     constructor(baseDir: File) : this(baseDir, AndroidKeystoreVaultCipherProvider())
+
     private val keyFile: File
         get() = File(baseDir, OWNER_KEY_FILE)
 
@@ -62,13 +129,13 @@ class KeyVault(
 
     /**
      * Prepares an `ENCRYPT_MODE` cipher for `BiometricPrompt.CryptoObject` before pairing.
-     * Refuses to proceed silently if an unreadable/corrupt `owner_key.bin` already sits on disk.
+     *
+     * Refuses to proceed whenever `owner_key.bin` already exists on disk (throwing
+     * [VaultException.Corrupt] if malformed or [VaultException.AlreadyExists] if intact), unless
+     * the caller explicitly sets [allowOverwriteExisting] to `true`.
      */
     fun prepareEncryptCipher(allowOverwriteExisting: Boolean = false): Cipher {
-        if (!allowOverwriteExisting && keyFile.exists()) {
-            // Verify existing file has at least valid framing; if corrupt, refuse silent overwrite.
-            readFramedBlob()
-        }
+        guardOverwrite(allowOverwriteExisting)
         return cipherProvider.createEncryptCipher()
     }
 
@@ -84,15 +151,20 @@ class KeyVault(
     /**
      * Encrypts [privateKey] (32 B) and [pinnedMasterKeyHex] (64 hex chars = 32 B) with the
      * user-authenticated [cipher] and persists `owner_key.bin` via write -> fsync -> rename.
+     *
+     * Refuses to overwrite an existing `owner_key.bin` (whether whole or broken) unless
+     * [allowOverwriteExisting] is explicitly `true`.
      */
     fun saveWithCipher(
         cipher: Cipher,
         privateKey: ByteArray,
         pinnedMasterKeyHex: String,
+        allowOverwriteExisting: Boolean = false,
     ) {
         if (privateKey.size != KEY_LEN) {
             throw IllegalArgumentException("privateKey must be $KEY_LEN bytes, got ${privateKey.size}")
         }
+        guardOverwrite(allowOverwriteExisting)
         val masterBytes = decodeHex32(pinnedMasterKeyHex)
         val iv = cipher.iv
         if (iv == null || iv.size != IV_LEN) {
@@ -105,7 +177,9 @@ class KeyVault(
             val ciphertext = try {
                 cipher.doFinal(plaintext)
             } catch (e: GeneralSecurityException) {
-                throw VaultException.StorageError("Failed to encrypt owner key material", e)
+                throw mapCipherSecurityFailure("encrypt", e)
+            } catch (e: ProviderException) {
+                throw mapCipherProviderFailure("encrypt", e)
             }
             val framed = ByteArray(1 + IV_LEN + ciphertext.size)
             framed[0] = FORMAT_VERSION
@@ -121,13 +195,22 @@ class KeyVault(
     /**
      * Decrypts `owner_key.bin` with the user-authenticated [cipher] and returns both the owner's
      * 32-byte private key and the pinned 32-byte master public key hex.
+     *
+     * Only an AES-GCM tag mismatch ([AEADBadTagException]) or wrong decrypted length throws
+     * [VaultException.Corrupt]; unauthenticated cipher usage or other security/provider errors
+     * throw [VaultException.AuthRequired] (or [VaultException.KeyInvalidated]) so the user is
+     * asked to try again instead of deleting a good key.
      */
     fun loadWithCipher(cipher: Cipher): UnlockedKeyMaterial {
         val blob = readFramedBlob()
         val plaintext = try {
             cipher.doFinal(blob.ciphertext)
+        } catch (e: AEADBadTagException) {
+            throw VaultException.Corrupt("owner_key.bin failed GCM tag verification", e)
         } catch (e: GeneralSecurityException) {
-            throw VaultException.Corrupt("Failed to decrypt or authenticate owner_key.bin", e)
+            throw mapCipherSecurityFailure("decrypt", e)
+        } catch (e: ProviderException) {
+            throw mapCipherProviderFailure("decrypt", e)
         }
         try {
             if (plaintext.size != PLAINTEXT_LEN) {
@@ -149,6 +232,14 @@ class KeyVault(
     }
 
     /**
+     * Performs a fresh decryption of `owner_key.bin` with the user-authenticated [cipher], wipes
+     * the decrypted private key immediately, and issues a single-use [OwnerConfirmation] valid for
+     * 60 s on [clock] (design 0130a §3).
+     */
+    fun confirmOwner(cipher: Cipher, clock: ControlClock): OwnerConfirmation =
+        OwnerConfirmation.createByDecrypting(this, cipher, clock)
+
+    /**
      * Removes `owner_key.bin` and deletes the Android Keystore key alias `control.owner.v1`.
      */
     fun deleteAll() {
@@ -156,6 +247,43 @@ class KeyVault(
             keyFile.delete()
         }
         cipherProvider.deleteKey()
+    }
+
+    private fun guardOverwrite(allowOverwriteExisting: Boolean) {
+        if (!allowOverwriteExisting && keyFile.exists()) {
+            // Check framing first so a broken file reports Corrupt while a whole file reports AlreadyExists.
+            readFramedBlob()
+            throw VaultException.AlreadyExists(
+                "owner_key.bin already exists; explicit confirmation is required to replace it",
+            )
+        }
+    }
+
+    private fun mapCipherSecurityFailure(op: String, e: GeneralSecurityException): VaultException {
+        if (e::class.java.simpleName == "KeyPermanentlyInvalidatedException") {
+            return VaultException.KeyInvalidated(
+                "Keystore key was permanently invalidated while attempting to $op owner_key.bin",
+                e,
+            )
+        }
+        return VaultException.AuthRequired(
+            "Biometric or PIN confirmation did not complete while attempting to $op owner_key.bin; try again",
+            e,
+        )
+    }
+
+    private fun mapCipherProviderFailure(op: String, e: ProviderException): VaultException {
+        val causeName = e.cause?.javaClass?.simpleName
+        if (causeName == "KeyPermanentlyInvalidatedException") {
+            return VaultException.KeyInvalidated(
+                "Keystore key was permanently invalidated while attempting to $op owner_key.bin",
+                e,
+            )
+        }
+        return VaultException.AuthRequired(
+            "Keystore authentication did not complete while attempting to $op owner_key.bin; try again",
+            e,
+        )
     }
 
     private class FramedBlob(

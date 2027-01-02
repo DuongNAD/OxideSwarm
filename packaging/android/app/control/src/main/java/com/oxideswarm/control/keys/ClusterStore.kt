@@ -123,36 +123,7 @@ class ClusterStore(
      */
     fun applyHandover(update: HandoverUpdate): ClusterProfile? {
         val current = load() ?: return null
-        val candidates = buildList {
-            if (update.newMasterAddr.isNotBlank()) {
-                add(update.newMasterAddr.trim())
-            }
-            for (addr in update.allAddrs) {
-                val clean = addr.trim()
-                if (clean.isNotEmpty() && clean !in this) {
-                    add(clean)
-                }
-            }
-        }
-        var nextLan = current.lanAddr
-        var nextTicket = current.p2pTicket
-        var pickedLan = false
-        var pickedTicket = false
-        for (addr in candidates) {
-            if (looksLikeP2pTicket(addr)) {
-                if (!pickedTicket) {
-                    nextTicket = addr
-                    pickedTicket = true
-                }
-            } else if (!pickedLan) {
-                nextLan = addr
-                pickedLan = true
-            }
-        }
-        val updated = current.copy(
-            lanAddr = nextLan,
-            p2pTicket = nextTicket,
-        )
+        val updated = computeHandover(current, update)
         if (updated != current) {
             save(updated)
         }
@@ -185,6 +156,43 @@ class ClusterStore(
         const val CLUSTER_FILE: String = "cluster.json"
         const val FILE_VERSION: Int = 1
         const val MAX_CLUSTER_FILE_BYTES: Long = 64 * 1024L
+
+        /**
+         * Pure computation of the updated [ClusterProfile] for a [HandoverUpdate] without
+         * touching disk, so callers can keep the new address in memory even if saving fails.
+         */
+        fun computeHandover(current: ClusterProfile, update: HandoverUpdate): ClusterProfile {
+            val candidates = buildList {
+                if (update.newMasterAddr.isNotBlank()) {
+                    add(update.newMasterAddr.trim())
+                }
+                for (addr in update.allAddrs) {
+                    val clean = addr.trim()
+                    if (clean.isNotEmpty() && clean !in this) {
+                        add(clean)
+                    }
+                }
+            }
+            var nextLan = current.lanAddr
+            var nextTicket = current.p2pTicket
+            var pickedLan = false
+            var pickedTicket = false
+            for (addr in candidates) {
+                if (looksLikeP2pTicket(addr)) {
+                    if (!pickedTicket) {
+                        nextTicket = addr
+                        pickedTicket = true
+                    }
+                } else if (!pickedLan) {
+                    nextLan = addr
+                    pickedLan = true
+                }
+            }
+            return current.copy(
+                lanAddr = nextLan,
+                p2pTicket = nextTicket,
+            )
+        }
 
         internal fun looksLikeP2pTicket(addr: String): Boolean {
             val trimmed = addr.trim()

@@ -1,5 +1,7 @@
 package com.oxideswarm.control.session
 
+import com.oxideswarm.control.api.ApprovedMember
+import com.oxideswarm.control.api.CancelTaskOutcome
 import com.oxideswarm.control.api.ClusterProfile
 import com.oxideswarm.control.api.ConnectionVia
 import com.oxideswarm.control.api.ControlCallMeta
@@ -9,9 +11,13 @@ import com.oxideswarm.control.api.EnrollState
 import com.oxideswarm.control.api.FakeControlApi
 import com.oxideswarm.control.api.HandoverUpdate
 import com.oxideswarm.control.api.ParsedInvite
+import com.oxideswarm.control.api.PendingEnrollment
 import com.oxideswarm.control.api.UnlockedKeyMaterial
 import com.oxideswarm.control.api.WorkerSummary
 import com.oxideswarm.control.keys.ClusterStore
+import com.oxideswarm.control.keys.KeyVault
+import com.oxideswarm.control.keys.VaultCipherProvider
+import com.oxideswarm.control.keys.VaultException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,11 +35,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Deterministic JVM unit tests for [ControlSession] covering every session, timeout, handover,
- * backoff, concurrency, network-change, and pairing invariant from design 0130a §3–§6.
+ * unwritable-disk resilience, owner confirmation, backoff, concurrency, network-change, and
+ * pairing invariant from design 0130a §3–§6.
  */
 class ControlSessionTest {
     @get:Rule
@@ -52,6 +65,36 @@ class ControlSessionTest {
         }
     }
 
+    private class TestVaultCipherProvider : VaultCipherProvider {
+        private val rng = SecureRandom()
+        private var key: SecretKey? = null
+
+        private fun getOrCreateKey(): SecretKey {
+            val existing = key
+            if (existing != null) return existing
+            val gen = KeyGenerator.getInstance("AES").apply { init(256, rng) }
+            return gen.generateKey().also { key = it }
+        }
+
+        override fun createEncryptCipher(): Cipher {
+            val iv = ByteArray(KeyVault.IV_LEN).also(rng::nextBytes)
+            return Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.ENCRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+            }
+        }
+
+        override fun createDecryptCipher(iv: ByteArray): Cipher {
+            val k = key ?: throw VaultException.KeyInvalidated("missing key")
+            return Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(128, iv))
+            }
+        }
+
+        override fun deleteKey() {
+            key = null
+        }
+    }
+
     private fun seedCluster(store: ClusterStore): ClusterProfile {
         val profile = ClusterProfile(
             name = "Lab Cluster",
@@ -64,11 +107,30 @@ class ControlSessionTest {
         return profile
     }
 
-    private fun sampleKeyMaterial(): UnlockedKeyMaterial =
+    private fun sampleKeyMaterial(masterHex: String = "22".repeat(32)): UnlockedKeyMaterial =
         UnlockedKeyMaterial(
             privateKey = ByteArray(32) { (it + 1).toByte() },
-            pinnedMasterKeyHex = "22".repeat(32),
+            pinnedMasterKeyHex = masterHex,
         )
+
+    private fun samplePending(
+        pendingId: String = "p1",
+        roles: List<String> = listOf("worker"),
+    ): PendingEnrollment = PendingEnrollment(
+        pendingId = pendingId,
+        memberId = "fedcba9876543210",
+        publicKeyHex = "aa".repeat(32),
+        fingerprint = "aaaa-bbbb-cccc-dddd",
+        name = "laptop",
+        os = "linux",
+        arch = "x86_64",
+        roles = roles,
+        inviteId = "inv-1",
+        masterFingerprint = "2222-2222-2222-2222",
+        remoteAddr = "192.0.2.40:55555",
+        requestedAt = 1_767_225_600L,
+        expiresAt = 1_767_229_200L,
+    )
 
     @Test
     fun backgroundTimeout_4m59sStaysOpen_5m01sLocksAndWipes() = runBlocking {
@@ -247,6 +309,52 @@ class ControlSessionTest {
     }
 
     @Test
+    fun mutationLockedWhileInFlightWarnsItMayHaveBeenCarriedOut() = runBlocking {
+        val store = ClusterStore(tempFolder.newFolder("mutation-locked-inflight"))
+        seedCluster(store)
+        val api = FakeControlApi()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        api.cancelTaskHandler = { taskId ->
+            entered.complete(Unit)
+            release.await()
+            ControlResult.Ok(CancelTaskOutcome(taskId, true), api.defaultMeta)
+        }
+        val clock = FakeControlClock()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val session = ControlSession(
+                api = api,
+                clusterStore = store,
+                clock = clock,
+                scope = scope,
+                autoStartPolling = false,
+            )
+            session.initialize()
+            assertTrue(session.unlock(sampleKeyMaterial()) is ControlResult.Ok)
+
+            var result: ControlResult<CancelTaskOutcome>? = null
+            val job = scope.launch {
+                result = session.cancelTask("task-99")
+            }
+            withTimeout(2_000L) { entered.await() }
+
+            // Lock AFTER the request was already dispatched to the master.
+            session.lockNow(LockReason.SCREEN_OFF)
+            release.complete(Unit)
+            withTimeout(2_000L) { job.join() }
+
+            val err = result as ControlResult.Err
+            assertEquals(ControlErrorKind.NOT_UNLOCKED, err.kind)
+            assertTrue(err.message.contains("may have been carried out"))
+            assertTrue(err.message.contains("look at the list"))
+        } finally {
+            release.complete(Unit)
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun handoverInOkAndErrBothPersistClusterJsonAndUpdateTarget() = runBlocking {
         val store = ClusterStore(tempFolder.newFolder("handover"))
         seedCluster(store)
@@ -307,6 +415,179 @@ class ControlSessionTest {
             val openAfterErr = session.state.value as SessionState.Open
             assertEquals("192.0.2.30:8088", openAfterErr.profile.lanAddr)
             assertEquals(ControlErrorKind.REFUSED, openAfterErr.lastError?.kind)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun handoverWithUnwritableFolderKeepsSessionOpenWithNewAddressAndShowsError() = runBlocking {
+        val dir = tempFolder.newFolder("handover-readonly")
+        val store = ClusterStore(dir)
+        seedCluster(store)
+        val api = FakeControlApi()
+        val readyToPoll = CompletableDeferred<Unit>()
+        val firstPollDone = CompletableDeferred<Unit>()
+        val secondPollDone = CompletableDeferred<Unit>()
+        val allowSecondPoll = CompletableDeferred<Unit>()
+        val holdAfterSecondPoll = CompletableDeferred<Unit>()
+        var pollNum = 0
+        api.clusterStatusHandler = {
+            pollNum += 1
+            if (pollNum == 1) {
+                readyToPoll.await()
+                ControlResult.Ok(
+                    data = api.sampleStatus,
+                    meta = ControlCallMeta(
+                        via = ConnectionVia.LAN,
+                        connectedAddr = "192.0.2.77:8088",
+                        handover = HandoverUpdate(
+                            oldMasterAddr = "192.0.2.10:8088",
+                            newMasterAddr = "192.0.2.77:8088",
+                            epoch = 5L,
+                            allAddrs = listOf("192.0.2.77:8088"),
+                        ),
+                    ),
+                )
+            } else {
+                secondPollDone.complete(Unit)
+                ControlResult.Ok(api.sampleStatus, api.defaultMeta)
+            }
+        }
+        val clock = FakeControlClock()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var madeReadOnly = false
+        try {
+            val session = ControlSession(
+                api = api,
+                clusterStore = store,
+                clock = clock,
+                scope = scope,
+                delayFn = {
+                    if (!firstPollDone.isCompleted) {
+                        firstPollDone.complete(Unit)
+                        allowSecondPoll.await()
+                    } else {
+                        holdAfterSecondPoll.await()
+                    }
+                },
+                autoStartPolling = true,
+            )
+            session.initialize()
+            assertTrue(session.unlock(sampleKeyMaterial()) is ControlResult.Ok)
+
+            // Make the storage directory unwritable before the handover write happens, or if the
+            // process has root privileges that ignore chmod, replace cluster.json with a non-empty
+            // directory so atomic rename always fails cleanly.
+            madeReadOnly = dir.setWritable(false)
+            if (!madeReadOnly || dir.canWrite()) {
+                val clusterFile = File(dir, ClusterStore.CLUSTER_FILE)
+                clusterFile.delete()
+                clusterFile.mkdir()
+                File(clusterFile, "blocker").writeText("busy")
+            }
+            readyToPoll.complete(Unit)
+
+            withTimeout(2_000L) { firstPollDone.await() }
+
+            // Session MUST stay Open with the new address in memory and surface the save error.
+            val open = session.state.value as? SessionState.Open
+            assertNotNull("Session must stay Open on handover disk write failure", open)
+            assertEquals("192.0.2.77:8088", open!!.profile.lanAddr)
+            assertEquals("192.0.2.77:8088", api.lastTargetLanAddr)
+            assertNotNull("Storage error must be surfaced to UI", open.lastError)
+            assertEquals(ControlErrorKind.INTERNAL, open.lastError!!.kind)
+            assertTrue(open.lastError!!.userHeadline.contains("could not be saved"))
+
+            // Polling loop MUST still be alive and execute the next poll cleanly.
+            allowSecondPoll.complete(Unit)
+            withTimeout(2_000L) { secondPollDone.await() }
+            assertTrue(session.state.value is SessionState.Open)
+        } finally {
+            readyToPoll.complete(Unit)
+            allowSecondPoll.complete(Unit)
+            holdAfterSecondPoll.complete(Unit)
+            if (madeReadOnly) {
+                dir.setWritable(true)
+            }
+            val clusterFile = File(dir, ClusterStore.CLUSTER_FILE)
+            if (clusterFile.isDirectory) {
+                clusterFile.deleteRecursively()
+            }
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun irreversibleActionsRequireFreshSingleUseOwnerConfirmation() = runBlocking {
+        val dir = tempFolder.newFolder("owner-confirm")
+        val store = ClusterStore(dir)
+        seedCluster(store)
+        val vault = KeyVault(dir, TestVaultCipherProvider())
+        val masterHex = "22".repeat(32)
+        vault.saveWithCipher(vault.prepareEncryptCipher(), ByteArray(32) { 1 }, masterHex)
+
+        val otherDir = tempFolder.newFolder("other-cluster")
+        val otherVault = KeyVault(otherDir, TestVaultCipherProvider())
+        otherVault.saveWithCipher(otherVault.prepareEncryptCipher(), ByteArray(32) { 8 }, "99".repeat(32))
+
+        val api = FakeControlApi()
+        val clock = FakeControlClock(elapsedMs = 50_000L)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val session = ControlSession(
+                api = api,
+                clusterStore = store,
+                clock = clock,
+                scope = scope,
+                autoStartPolling = false,
+            )
+            session.initialize()
+            assertTrue(session.unlock(sampleKeyMaterial(masterHex)) is ControlResult.Ok)
+
+            val adminPending = samplePending(pendingId = "p-admin", roles = listOf("admin", "client"))
+            assertTrue(adminPending.grantsAdmin)
+
+            // 1. approveEnrollment MUST refuse admin enrollments without OwnerConfirmation.
+            val unconfirmedAdmin = session.approveEnrollment(adminPending, "123456")
+            assertTrue(unconfirmedAdmin is ControlResult.Err)
+            assertEquals(ControlErrorKind.INVALID_INPUT, (unconfirmedAdmin as ControlResult.Err).kind)
+            assertFalse(api.calls.contains("approveEnrollment:p-admin"))
+
+            // 2. approveAdminEnrollment with a real KeyVault OwnerConfirmation succeeds.
+            val conf1 = vault.confirmOwner(vault.prepareDecryptCipher(), clock)
+            val approved = session.approveAdminEnrollment(adminPending, "123 456", conf1)
+            assertTrue(approved is ControlResult.Ok)
+            assertTrue(api.calls.contains("approveEnrollment:p-admin"))
+            assertTrue(conf1.isUsed())
+
+            // 3. Reusing the same OwnerConfirmation for revokeMember is refused (single-use).
+            val reusedRevoke = session.revokeMember("victim-1", conf1)
+            assertTrue(reusedRevoke is ControlResult.Err)
+            assertEquals(ControlErrorKind.INVALID_INPUT, (reusedRevoke as ControlResult.Err).kind)
+            assertFalse(api.calls.contains("revokeMember:victim-1"))
+
+            // 4. Expired OwnerConfirmation (> 60s) is refused.
+            val confExpired = vault.confirmOwner(vault.prepareDecryptCipher(), clock)
+            clock.advance(60_001L)
+            val expiredRevoke = session.revokeMember("victim-1", confExpired)
+            assertTrue(expiredRevoke is ControlResult.Err)
+            assertEquals(ControlErrorKind.INVALID_INPUT, (expiredRevoke as ControlResult.Err).kind)
+            assertFalse(api.calls.contains("revokeMember:victim-1"))
+
+            // 5. Confirmation from a different cluster's owner_key.bin is refused.
+            val wrongClusterConf = otherVault.confirmOwner(otherVault.prepareDecryptCipher(), clock)
+            val wrongClusterRevoke = session.revokeMember("victim-1", wrongClusterConf)
+            assertTrue(wrongClusterRevoke is ControlResult.Err)
+            assertEquals(ControlErrorKind.INVALID_INPUT, (wrongClusterRevoke as ControlResult.Err).kind)
+            assertFalse(api.calls.contains("revokeMember:victim-1"))
+
+            // 6. Fresh valid OwnerConfirmation succeeds for revokeMember.
+            val confFresh = vault.confirmOwner(vault.prepareDecryptCipher(), clock)
+            val revoked = session.revokeMember("victim-1", confFresh)
+            assertTrue(revoked is ControlResult.Ok)
+            assertTrue(api.calls.contains("revokeMember:victim-1"))
+            assertTrue(confFresh.isUsed())
         } finally {
             scope.cancel()
         }
@@ -404,8 +685,10 @@ class ControlSessionTest {
             session.initialize()
             assertTrue(session.unlock(sampleKeyMaterial()) is ControlResult.Ok)
 
+            val workerPending = samplePending(pendingId = "p1", roles = listOf("worker"))
+
             // Reject invalid 6-digit code locally before touching the API.
-            val badCode = session.approveEnrollment("p1", "12345")
+            val badCode = session.approveEnrollment(workerPending, "12345")
             assertTrue(badCode is ControlResult.Err)
             assertEquals(ControlErrorKind.INVALID_INPUT, (badCode as ControlResult.Err).kind)
 
@@ -413,7 +696,7 @@ class ControlSessionTest {
             api.approveHandler = { pendingId, code, _ ->
                 approvedCode = code
                 ControlResult.Ok(
-                    com.oxideswarm.control.api.ApprovedMember(pendingId, "m2", "laptop", listOf("worker")),
+                    ApprovedMember(pendingId, "m2", "laptop", listOf("worker")),
                     api.defaultMeta,
                 )
             }
@@ -424,7 +707,7 @@ class ControlSessionTest {
             // Launch a second poll AND a mutation while poll1 is active.
             val poll2 = scope.launch { session.pollOnce() }
             val mutation = scope.launch {
-                val res = session.approveEnrollment("p1", "123 456")
+                val res = session.approveEnrollment(workerPending, "123 456")
                 assertTrue(res is ControlResult.Ok)
             }
 
@@ -682,7 +965,12 @@ class ControlSessionTest {
 
         val offline = ControlSession.formatError(ControlErrorKind.CONNECTION_FAILED, "timeout", 1_767_225_600_000L)
         assertEquals("No connection", offline.userHeadline)
-        assertTrue(offline.userDetail!!.contains("1767225600000"))
+        assertEquals(1_767_225_600_000L, offline.lastConnectedWallMs!!)
+        assertEquals("timeout", offline.userDetail)
+        assertFalse(
+            "Raw epoch milliseconds must not be baked into user-facing text",
+            offline.userDetail!!.contains("1767225600000"),
+        )
 
         val refused = ControlSession.formatError(ControlErrorKind.REFUSED, "only admin members", null)
         assertEquals("only admin members", refused.userHeadline)

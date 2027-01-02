@@ -3,6 +3,7 @@ package com.oxideswarm.control.keys
 import com.oxideswarm.control.api.ClusterProfile
 import com.oxideswarm.control.api.ControlFormatting
 import com.oxideswarm.control.api.HandoverUpdate
+import com.oxideswarm.control.session.ControlClock
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -15,18 +16,33 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.security.AlgorithmParameters
+import java.security.Key
+import java.security.ProviderException
 import java.security.SecureRandom
+import java.security.spec.AlgorithmParameterSpec
 import javax.crypto.Cipher
+import javax.crypto.CipherSpi
+import javax.crypto.IllegalBlockSizeException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * JVM unit tests for [KeyVault], [ClusterStore], and [ControlFormatting] (design 0130a §2 & §6).
+ * JVM unit tests for [KeyVault], [OwnerConfirmation], [ClusterStore], and [ControlFormatting]
+ * (design 0130a §2, §3 & §6).
  */
 class KeyVaultAndClusterStoreTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    private class TestClock(
+        var elapsedMs: Long = 10_000L,
+        var wallMs: Long = 1_767_225_600_000L,
+    ) : ControlClock {
+        override fun elapsedRealtimeMs(): Long = elapsedMs
+        override fun wallClockMs(): Long = wallMs
+    }
 
     /**
      * Pure-JVM AES-256-GCM provider exercising the exact same cipher/IV/GCM framing as
@@ -68,6 +84,37 @@ class KeyVaultAndClusterStoreTest {
         }
     }
 
+    /**
+     * Stub [Cipher] whose `doFinal` throws a caller-supplied exception (simulating Android
+     * Keystore rejecting an unauthenticated cipher use with `UserNotAuthenticatedException` /
+     * `IllegalBlockSizeException` / `ProviderException`).
+     */
+    private class FailingDoFinalCipher(
+        private val onDoFinal: () -> Nothing,
+    ) : Cipher(
+        object : CipherSpi() {
+            override fun engineSetMode(mode: String?) = Unit
+            override fun engineSetPadding(padding: String?) = Unit
+            override fun engineGetBlockSize(): Int = 16
+            override fun engineGetOutputSize(inputLen: Int): Int = inputLen
+            override fun engineGetIV(): ByteArray = ByteArray(KeyVault.IV_LEN)
+            override fun engineGetParameters(): AlgorithmParameters? = null
+            override fun engineInit(opmode: Int, key: Key?, random: SecureRandom?) = Unit
+            override fun engineInit(opmode: Int, key: Key?, params: AlgorithmParameterSpec?, random: SecureRandom?) = Unit
+            override fun engineInit(opmode: Int, key: Key?, params: AlgorithmParameters?, random: SecureRandom?) = Unit
+            override fun engineUpdate(input: ByteArray?, inputOffset: Int, inputLen: Int): ByteArray = ByteArray(0)
+            override fun engineUpdate(input: ByteArray?, inputOffset: Int, inputLen: Int, output: ByteArray?, outputOffset: Int): Int = 0
+            override fun engineDoFinal(input: ByteArray?, inputOffset: Int, inputLen: Int): ByteArray = onDoFinal()
+            override fun engineDoFinal(input: ByteArray?, inputOffset: Int, inputLen: Int, output: ByteArray?, outputOffset: Int): Int = onDoFinal()
+        },
+        Cipher.getInstance("AES/GCM/NoPadding").provider,
+        "AES/GCM/NoPadding",
+    ) {
+        init {
+            init(DECRYPT_MODE, KeyGenerator.getInstance("AES").apply { init(256) }.generateKey())
+        }
+    }
+
     @Test
     fun keyVaultRoundTripAndWipe() {
         val dir = tempFolder.newFolder("vault")
@@ -98,6 +145,145 @@ class KeyVaultAndClusterStoreTest {
         vault.deleteAll()
         assertFalse(vault.hasKeyFile())
         assertEquals(1, provider.deleteCount)
+    }
+
+    @Test
+    fun keyVaultRefusesToOverwriteWholeKeyFileUnlessExplicitlyAllowed() {
+        val dir = tempFolder.newFolder("vault-whole-overwrite")
+        val provider = InMemoryAesGcmCipherProvider()
+        val vault = KeyVault(dir, provider)
+        val keyFile = File(dir, KeyVault.OWNER_KEY_FILE)
+
+        val origPriv = ByteArray(32) { (it + 7).toByte() }
+        val origMaster = "11".repeat(32)
+        vault.saveWithCipher(vault.prepareEncryptCipher(), origPriv, origMaster)
+        val originalBytes = keyFile.readBytes()
+
+        // 1. Default prepareEncryptCipher() MUST refuse when an intact file already exists.
+        try {
+            vault.prepareEncryptCipher()
+            fail("Expected VaultException.AlreadyExists for whole owner_key.bin")
+        } catch (_: VaultException.AlreadyExists) {
+            // expected
+        }
+        assertArrayEquals(originalBytes, keyFile.readBytes())
+
+        // 2. Default saveWithCipher() MUST ALSO refuse even if caller already holds a cipher.
+        val rogueCipher = provider.createEncryptCipher()
+        try {
+            vault.saveWithCipher(rogueCipher, ByteArray(32) { 9 }, "99".repeat(32))
+            fail("Expected VaultException.AlreadyExists in saveWithCipher for whole owner_key.bin")
+        } catch (_: VaultException.AlreadyExists) {
+            // expected
+        }
+        assertArrayEquals(originalBytes, keyFile.readBytes())
+
+        // Original key material is still completely intact.
+        val stillOrig = vault.loadWithCipher(vault.prepareDecryptCipher())
+        assertArrayEquals(origPriv, stillOrig.privateKey)
+        assertEquals(origMaster, stillOrig.pinnedMasterKeyHex)
+        stillOrig.wipe()
+
+        // 3. Explicit allowOverwriteExisting = true succeeds and replaces the key.
+        val replacementPriv = ByteArray(32) { (it + 42).toByte() }
+        val replacementMaster = "cc".repeat(32)
+        val overwriteCipher = vault.prepareEncryptCipher(allowOverwriteExisting = true)
+        vault.saveWithCipher(
+            cipher = overwriteCipher,
+            privateKey = replacementPriv,
+            pinnedMasterKeyHex = replacementMaster,
+            allowOverwriteExisting = true,
+        )
+        val replaced = vault.loadWithCipher(vault.prepareDecryptCipher())
+        assertArrayEquals(replacementPriv, replaced.privateKey)
+        assertEquals(replacementMaster, replaced.pinnedMasterKeyHex)
+        replaced.wipe()
+    }
+
+    @Test
+    fun keyVaultDistinguishesCorruptFromUnauthenticatedCipherUse() {
+        val dir = tempFolder.newFolder("vault-auth-vs-corrupt")
+        val provider = InMemoryAesGcmCipherProvider()
+        val vault = KeyVault(dir, provider)
+        val keyFile = File(dir, KeyVault.OWNER_KEY_FILE)
+
+        val priv = ByteArray(32) { 5 }
+        val master = "33".repeat(32)
+        vault.saveWithCipher(vault.prepareEncryptCipher(), priv, master)
+
+        // 1. Unauthenticated cipher (IllegalBlockSizeException) -> AuthRequired, NOT Corrupt!
+        val unauthCipher = FailingDoFinalCipher {
+            throw IllegalBlockSizeException("user not authenticated")
+        }
+        try {
+            vault.loadWithCipher(unauthCipher)
+            fail("Expected VaultException.AuthRequired")
+        } catch (e: VaultException) {
+            assertTrue("Expected AuthRequired, got ${e::class.java.simpleName}", e is VaultException.AuthRequired)
+            assertFalse("Unauthenticated cipher must NOT look Corrupt", e is VaultException.Corrupt)
+        }
+
+        // 2. Keystore ProviderException during decrypt -> AuthRequired, NOT Corrupt!
+        val providerErrCipher = FailingDoFinalCipher {
+            throw ProviderException("keystore auth failed")
+        }
+        try {
+            vault.loadWithCipher(providerErrCipher)
+            fail("Expected VaultException.AuthRequired")
+        } catch (e: VaultException) {
+            assertTrue("Expected AuthRequired, got ${e::class.java.simpleName}", e is VaultException.AuthRequired)
+        }
+
+        // 3. Valid GCM encryption of wrong plaintext length (65 bytes instead of 64) -> Corrupt!
+        val encWrongLen = provider.createEncryptCipher()
+        val wrongCiphertext = encWrongLen.doFinal(ByteArray(65) { 2 })
+        val wrongFramed = ByteArray(1 + KeyVault.IV_LEN + wrongCiphertext.size)
+        wrongFramed[0] = KeyVault.FORMAT_VERSION
+        System.arraycopy(encWrongLen.iv, 0, wrongFramed, 1, KeyVault.IV_LEN)
+        System.arraycopy(wrongCiphertext, 0, wrongFramed, 1 + KeyVault.IV_LEN, wrongCiphertext.size)
+        keyFile.writeBytes(wrongFramed)
+        try {
+            vault.loadWithCipher(vault.prepareDecryptCipher())
+            fail("Expected VaultException.Corrupt on wrong plaintext length")
+        } catch (_: VaultException.Corrupt) {
+            // expected
+        }
+    }
+
+    @Test
+    fun ownerConfirmationRequiresRealDecryptionIsSingleUseAndExpiresAfter60Seconds() {
+        val dir = tempFolder.newFolder("vault-confirm")
+        val provider = InMemoryAesGcmCipherProvider()
+        val vault = KeyVault(dir, provider)
+        val clock = TestClock(elapsedMs = 100_000L)
+
+        val masterHex = "44".repeat(32)
+        vault.saveWithCipher(vault.prepareEncryptCipher(), ByteArray(32) { 4 }, masterHex)
+
+        // Fresh confirmation from real decryption works once within 60s.
+        val conf1 = vault.confirmOwner(vault.prepareDecryptCipher(), clock)
+        assertEquals(masterHex, conf1.pinnedMasterKeyHex)
+        assertFalse(conf1.isUsed())
+        assertFalse(conf1.isExpired(100_000L))
+        assertFalse(conf1.isExpired(160_000L))
+        assertTrue(conf1.isExpired(160_001L))
+        assertTrue(conf1.tryConsume(159_999L))
+        assertTrue(conf1.isUsed())
+        assertFalse("OwnerConfirmation must be single-use", conf1.tryConsume(159_999L))
+
+        // Confirmation expired after 60s cannot be consumed.
+        val conf2 = vault.confirmOwner(vault.prepareDecryptCipher(), clock)
+        assertFalse(conf2.tryConsume(160_001L))
+        assertFalse(conf2.isUsed())
+
+        // Failed decryption cannot produce an OwnerConfirmation.
+        val unauthCipher = FailingDoFinalCipher { throw ProviderException("no fingerprint") }
+        try {
+            vault.confirmOwner(unauthCipher, clock)
+            fail("Expected AuthRequired when confirmation decryption fails")
+        } catch (_: VaultException.AuthRequired) {
+            // expected
+        }
     }
 
     @Test

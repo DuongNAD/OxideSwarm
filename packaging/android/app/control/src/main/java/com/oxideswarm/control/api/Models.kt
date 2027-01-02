@@ -91,7 +91,10 @@ data class PendingEnrollment(
     val remoteAddr: String,
     val requestedAt: Long,
     val expiresAt: Long,
-)
+) {
+    val grantsAdmin: Boolean
+        get() = roles.any { it.equals("admin", ignoreCase = true) }
+}
 
 data class ApprovedMember(
     val pendingId: String,

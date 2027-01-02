@@ -6,6 +6,8 @@ import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -18,7 +20,8 @@ import javax.crypto.spec.GCMParameterSpec
  * - `minSdk` 30: uses `setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG or AUTH_DEVICE_CREDENTIAL)`
  *   so every encryption/decryption requires biometric or device PIN via `CryptoObject`.
  * - Does NOT call `setUnlockedDeviceRequired` (known faults on Android 12–14).
- * - Prefers StrongBox when available and falls back cleanly to TEE Keystore.
+ * - Prefers StrongBox when available and falls back cleanly to TEE Keystore on both
+ *   `StrongBoxUnavailableException` and plain `ProviderException`.
  */
 class AndroidKeystoreVaultCipherProvider(
     private val alias: String = KeyVault.KEY_ALIAS,
@@ -26,9 +29,20 @@ class AndroidKeystoreVaultCipherProvider(
     private fun loadKeyStore(): KeyStore =
         KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
+    private fun lookupExistingKey(ks: KeyStore): SecretKey? = try {
+        ks.getKey(alias, null) as? SecretKey
+    } catch (e: UnrecoverableKeyException) {
+        throw VaultException.KeyInvalidated(
+            "Keystore key '$alias' can no longer be recovered (screen lock or biometrics changed)",
+            e,
+        )
+    } catch (e: GeneralSecurityException) {
+        throw VaultException.StorageError("Failed to read Android Keystore key '$alias'", e)
+    }
+
     private fun getOrCreateKey(): SecretKey {
         val ks = loadKeyStore()
-        val existing = ks.getKey(alias, null) as? SecretKey
+        val existing = lookupExistingKey(ks)
         if (existing != null) {
             return existing
         }
@@ -62,6 +76,15 @@ class AndroidKeystoreVaultCipherProvider(
             } else {
                 throw VaultException.StorageError("StrongBox unavailable and TEE fallback failed", e)
             }
+        } catch (e: ProviderException) {
+            if (strongBox) {
+                generateKey(strongBox = false)
+            } else {
+                throw VaultException.StorageError(
+                    "Android Keystore provider failed while generating key '$alias'",
+                    e,
+                )
+            }
         } catch (e: GeneralSecurityException) {
             throw VaultException.StorageError("Failed to generate Android Keystore key '$alias'", e)
         }
@@ -85,7 +108,7 @@ class AndroidKeystoreVaultCipherProvider(
 
     override fun createDecryptCipher(iv: ByteArray): Cipher {
         val ks = loadKeyStore()
-        val key = ks.getKey(alias, null) as? SecretKey
+        val key = lookupExistingKey(ks)
             ?: throw VaultException.KeyInvalidated("Keystore key '$alias' is missing")
         val cipher = Cipher.getInstance(AES_GCM_NO_PADDING)
         try {

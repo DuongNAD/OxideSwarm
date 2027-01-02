@@ -16,12 +16,14 @@ import com.oxideswarm.control.api.EnrollState
 import com.oxideswarm.control.api.HandoverUpdate
 import com.oxideswarm.control.api.InviteRevoked
 import com.oxideswarm.control.api.ParsedInvite
+import com.oxideswarm.control.api.PendingEnrollment
 import com.oxideswarm.control.api.RejectedEnrollment
 import com.oxideswarm.control.api.RenameOutcome
 import com.oxideswarm.control.api.RevokeOutcome
 import com.oxideswarm.control.api.UnlockedKeyMaterial
 import com.oxideswarm.control.api.WorkerIdReleased
 import com.oxideswarm.control.keys.ClusterStore
+import com.oxideswarm.control.keys.OwnerConfirmation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +32,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -37,27 +40,16 @@ import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Clock abstraction injected into [ControlSession] so JVM tests move monotonic and wall clocks
- * deterministically (design 0130a §3–§4 & §6).
+ * Clock abstraction injected into [ControlSession] and [com.oxideswarm.control.keys.KeyVault] so
+ * Android callers pass [AndroidControlClock] (`SystemClock.elapsedRealtime()`, which keeps
+ * counting in deep sleep) and JVM tests inject a deterministic fake clock (design 0130a §3–§6).
  */
 interface ControlClock {
-    /** Monotonic elapsed time since boot in milliseconds (matches `SystemClock.elapsedRealtime()`). */
+    /** Monotonic elapsed time since boot in milliseconds (must count across deep sleep). */
     fun elapsedRealtimeMs(): Long
 
     /** Wall-clock Unix time in milliseconds (matches `System.currentTimeMillis()`). */
     fun wallClockMs(): Long
-}
-
-/**
- * Default wall + monotonic clock for production; Android callers may wrap
- * `android.os.SystemClock.elapsedRealtime()` when constructing [ControlSession].
- */
-class SystemControlClock(
-    private val elapsedProvider: () -> Long = { System.nanoTime() / 1_000_000L },
-    private val wallProvider: () -> Long = { System.currentTimeMillis() },
-) : ControlClock {
-    override fun elapsedRealtimeMs(): Long = elapsedProvider()
-    override fun wallClockMs(): Long = wallProvider()
 }
 
 enum class LockReason {
@@ -76,12 +68,18 @@ data class ConnectionInfo(
 
 /**
  * User-facing error summary mapped from [ControlErrorKind] per design 0130a §5.
+ *
+ * When [kind] is [ControlErrorKind.CONNECTION_FAILED] or [ControlErrorKind.TIMEOUT],
+ * [lastConnectedWallMs] carries the epoch millisecond timestamp of the last successful poll so
+ * Android screens can format it in the user's locale or as relative time (never raw epoch ms
+ * baked into text).
  */
 data class ControlErrorInfo(
     val kind: ControlErrorKind,
     val rawMessage: String,
     val userHeadline: String,
     val userDetail: String? = null,
+    val lastConnectedWallMs: Long? = null,
 )
 
 data class GoneWorkerNotice(
@@ -118,6 +116,11 @@ sealed class SessionState {
  * Single coordinator between Control UI screens, [ClusterStore], and [ControlApi]
  * (design 0130a §3, §4, §5).
  *
+ * Threading: pass a main-thread [scope] (such as a `ViewModel`'s `viewModelScope` or
+ * `ProcessLifecycleOwner` main scope) on Android. All [_state] transitions use compare-and-set
+ * (`MutableStateFlow.update`) gated on [epoch], so a concurrent [lockNow] / [onScreenOff] can
+ * never be overwritten by a finishing background poll or mutation.
+ *
  * Guarantees:
  * - One in-flight control request at a time (`requestMutex`); mutating actions wait for any
  *   running poll and then immediately refresh lists.
@@ -127,7 +130,12 @@ sealed class SessionState {
  *   immediately calls non-blocking `api.clearSession()`, clears all screen data, and discards
  *   results of any superseded in-flight request.
  * - Handover updates in EITHER a successful reply (`meta.handover`) OR an error (`err.handover`)
- *   are persisted to `cluster.json` immediately.
+ *   update the in-memory target immediately and attempt to persist `cluster.json`. If disk is
+ *   full or read-only, the session stays open with the new address in memory and surfaces the
+ *   storage error instead of crashing.
+ * - Irreversible actions ([revokeMember] and [approveAdminEnrollment]) require a compile-time
+ *   [OwnerConfirmation] created by [com.oxideswarm.control.keys.KeyVault.confirmOwner] (single-use,
+ *   valid 60 s).
  * - Network change calls `api.resetConnection()` and polls immediately.
  */
 class ControlSession(
@@ -140,6 +148,9 @@ class ControlSession(
 ) {
     private val requestMutex = Mutex()
     private val epoch = AtomicLong(0L)
+
+    @Volatile
+    private var unlockedMasterKeyHex: String? = null
 
     @Volatile
     private var backgroundedAtElapsedMs: Long? = null
@@ -180,7 +191,7 @@ class ControlSession(
         } else {
             SessionState.Locked(profile, LockReason.INITIAL)
         }
-        _state.value = next
+        _state.update { next }
         return next
     }
 
@@ -193,21 +204,23 @@ class ControlSession(
     suspend fun unlock(keyMaterial: UnlockedKeyMaterial): ControlResult<DeviceIdentity> {
         val profile = clusterStore.load() ?: run {
             keyMaterial.wipe()
-            _state.value = SessionState.NoCluster
+            unlockedMasterKeyHex = null
+            _state.update { SessionState.NoCluster }
             return ControlResult.Err(ControlErrorKind.INVALID_INPUT, "no cluster is paired")
         }
+        val pinnedMasterHex = keyMaterial.pinnedMasterKeyHex
         val myEpoch = epoch.incrementAndGet()
         cancelBackgroundJobs()
         consecutiveErrorCount = 0
         previousWorkerNames = emptySet()
-        _state.value = SessionState.Opening(profile)
+        _state.update { SessionState.Opening(profile) }
 
         val result = try {
             requestMutex.withLock {
                 api.unlockSession(
                     lanAddr = profile.lanAddr,
                     p2pTicket = profile.p2pTicket,
-                    masterKeyHex = keyMaterial.pinnedMasterKeyHex,
+                    masterKeyHex = pinnedMasterHex,
                     relayUrl = profile.relayUrl,
                     privateKey = keyMaterial.privateKey,
                 )
@@ -227,13 +240,29 @@ class ControlSession(
 
         return when (result) {
             is ControlResult.Ok -> {
-                _state.value = SessionState.Open(
-                    profile = profile,
-                    identity = result.data,
-                    connection = ConnectionInfo(),
-                    data = null,
-                    lastError = null,
-                )
+                var opened = false
+                _state.update { current ->
+                    if (epoch.get() == myEpoch && current is SessionState.Opening) {
+                        opened = true
+                        SessionState.Open(
+                            profile = profile,
+                            identity = result.data,
+                            connection = ConnectionInfo(),
+                            data = null,
+                            lastError = null,
+                        )
+                    } else {
+                        current
+                    }
+                }
+                if (!opened) {
+                    api.clearSession()
+                    return ControlResult.Err(
+                        ControlErrorKind.NOT_UNLOCKED,
+                        "session was locked while unlocking",
+                    )
+                }
+                unlockedMasterKeyHex = pinnedMasterHex
                 if (isForeground && autoStartPolling) {
                     startPollingLoop(myEpoch)
                 }
@@ -241,7 +270,14 @@ class ControlSession(
             }
             is ControlResult.Err -> {
                 api.clearSession()
-                _state.value = SessionState.Locked(profile, LockReason.INITIAL)
+                unlockedMasterKeyHex = null
+                _state.update { current ->
+                    if (epoch.get() == myEpoch) {
+                        SessionState.Locked(profile, LockReason.INITIAL)
+                    } else {
+                        current
+                    }
+                }
                 result
             }
         }
@@ -253,16 +289,19 @@ class ControlSession(
      */
     fun lockNow(reason: LockReason = LockReason.MANUAL) {
         epoch.incrementAndGet()
+        unlockedMasterKeyHex = null
         backgroundedAtElapsedMs = null
         consecutiveErrorCount = 0
         previousWorkerNames = emptySet()
         cancelBackgroundJobs()
         api.clearSession()
-        val profile = currentProfile()
-        _state.value = if (profile != null) {
-            SessionState.Locked(profile, reason)
-        } else {
-            SessionState.NoCluster
+        _state.update { current ->
+            val profile = profileOf(current)
+            if (profile != null) {
+                SessionState.Locked(profile, reason)
+            } else {
+                SessionState.NoCluster
+            }
         }
     }
 
@@ -354,20 +393,21 @@ class ControlSession(
 
     /**
      * Runs one single refresh cycle (acquiring `requestMutex` so two polls never overlap).
-     * Exposed as `internal`/`public` so tests and screens can await an explicit refresh cleanly.
+     * Exposed so tests and screens can await an explicit refresh cleanly.
      */
     suspend fun pollOnce(): Boolean {
         val myEpoch = epoch.get()
-        val openBefore = _state.value as? SessionState.Open ?: return false
+        if (_state.value !is SessionState.Open) return false
         return requestMutex.withLock {
             if (epoch.get() != myEpoch) {
                 return@withLock false
             }
+            var handoverPersistErr: ControlErrorInfo? = null
             val statusRes = api.clusterStatus()
             if (epoch.get() != myEpoch) {
                 return@withLock false
             }
-            handleHandoverIfPresent(statusRes.handoverUpdate, myEpoch)
+            handleHandoverIfPresent(statusRes.handoverUpdate, myEpoch)?.let { handoverPersistErr = it }
             if (epoch.get() != myEpoch) {
                 return@withLock false
             }
@@ -378,10 +418,13 @@ class ControlSession(
                         return@withLock false
                     }
                     consecutiveErrorCount += 1
-                    val currentOpen = (_state.value as? SessionState.Open) ?: openBefore
-                    val errInfo = formatError(statusRes.kind, statusRes.message, currentOpen.connection.lastGoodWallMs)
-                    if (epoch.get() == myEpoch) {
-                        _state.value = currentOpen.copy(lastError = errInfo)
+                    updateOpenStateIfEpoch(myEpoch) { currentOpen ->
+                        val errInfo = formatError(
+                            statusRes.kind,
+                            statusRes.message,
+                            currentOpen.connection.lastGoodWallMs,
+                        )
+                        currentOpen.copy(lastError = errInfo)
                     }
                     false
                 }
@@ -389,17 +432,17 @@ class ControlSession(
                     val status = statusRes.data
                     val pendingRes = api.listPendingEnrollments()
                     if (epoch.get() != myEpoch) return@withLock false
-                    handleHandoverIfPresent(pendingRes.handoverUpdate, myEpoch)
+                    handleHandoverIfPresent(pendingRes.handoverUpdate, myEpoch)?.let { handoverPersistErr = it }
                     if (epoch.get() != myEpoch) return@withLock false
 
                     val membersRes = api.listMembers()
                     if (epoch.get() != myEpoch) return@withLock false
-                    handleHandoverIfPresent(membersRes.handoverUpdate, myEpoch)
+                    handleHandoverIfPresent(membersRes.handoverUpdate, myEpoch)?.let { handoverPersistErr = it }
                     if (epoch.get() != myEpoch) return@withLock false
 
                     val invitesRes = api.listInvites()
                     if (epoch.get() != myEpoch) return@withLock false
-                    handleHandoverIfPresent(invitesRes.handoverUpdate, myEpoch)
+                    handleHandoverIfPresent(invitesRes.handoverUpdate, myEpoch)?.let { handoverPersistErr = it }
                     if (epoch.get() != myEpoch) return@withLock false
 
                     for (sub in listOf(pendingRes, membersRes, invitesRes)) {
@@ -412,37 +455,35 @@ class ControlSession(
                     consecutiveErrorCount = 0
                     val nowWall = clock.wallClockMs()
                     val nowElapsed = clock.elapsedRealtimeMs()
-                    val currentOpen = (_state.value as? SessionState.Open) ?: openBefore
-                    val prevData = currentOpen.data
-
                     val currentNames = status.workers.map { it.name }.toSet()
                     val newlyGone = previousWorkerNames
                         .filter { it !in currentNames }
                         .map { GoneWorkerNotice(it, nowElapsed) }
                     previousWorkerNames = currentNames
-                    val retainedGone = (currentOpen.goneWorkers + newlyGone)
-                        .filter { nowElapsed - it.noticedAtElapsedMs < GONE_WORKER_DISPLAY_MS }
-                        .filter { it.workerName !in currentNames }
-                        .distinctBy { it.workerName }
-
-                    val snapshot = ControlDataSnapshot(
-                        status = status,
-                        pending = (pendingRes as? ControlResult.Ok)?.data ?: prevData?.pending.orEmpty(),
-                        members = (membersRes as? ControlResult.Ok)?.data ?: prevData?.members.orEmpty(),
-                        invites = (invitesRes as? ControlResult.Ok)?.data ?: prevData?.invites.orEmpty(),
-                        updatedAtWallMs = nowWall,
-                    )
                     val meta = latestMeta(statusRes.meta, pendingRes, membersRes, invitesRes)
-                    val nextConn = ConnectionInfo(
-                        via = meta?.via ?: currentOpen.connection.via,
-                        connectedAddr = meta?.connectedAddr ?: currentOpen.connection.connectedAddr,
-                        lastGoodWallMs = nowWall,
-                    )
-                    if (epoch.get() == myEpoch) {
-                        _state.value = currentOpen.copy(
+
+                    updateOpenStateIfEpoch(myEpoch) { currentOpen ->
+                        val prevData = currentOpen.data
+                        val retainedGone = (currentOpen.goneWorkers + newlyGone)
+                            .filter { nowElapsed - it.noticedAtElapsedMs < GONE_WORKER_DISPLAY_MS }
+                            .filter { it.workerName !in currentNames }
+                            .distinctBy { it.workerName }
+                        val snapshot = ControlDataSnapshot(
+                            status = status,
+                            pending = (pendingRes as? ControlResult.Ok)?.data ?: prevData?.pending.orEmpty(),
+                            members = (membersRes as? ControlResult.Ok)?.data ?: prevData?.members.orEmpty(),
+                            invites = (invitesRes as? ControlResult.Ok)?.data ?: prevData?.invites.orEmpty(),
+                            updatedAtWallMs = nowWall,
+                        )
+                        val nextConn = ConnectionInfo(
+                            via = meta?.via ?: currentOpen.connection.via,
+                            connectedAddr = meta?.connectedAddr ?: currentOpen.connection.connectedAddr,
+                            lastGoodWallMs = nowWall,
+                        )
+                        currentOpen.copy(
                             connection = nextConn,
                             data = snapshot,
-                            lastError = null,
+                            lastError = handoverPersistErr,
                             goneWorkers = retainedGone,
                         )
                     }
@@ -468,9 +509,41 @@ class ControlSession(
     // Mutating operations: serialize behind any running poll, then refresh lists
     // =========================================================================
 
+    /**
+     * Approves a non-admin pending enrollment (e.g. `worker` or `client`).
+     *
+     * Refuses immediately if [pending] grants the `admin` role — approving an admin requires a
+     * fresh [OwnerConfirmation] via [approveAdminEnrollment] (design 0130a §3).
+     */
     suspend fun approveEnrollment(
-        pendingId: String,
+        pending: PendingEnrollment,
         rawPairingCode: String,
+        masterFingerprint: String? = null,
+    ): ControlResult<ApprovedMember> {
+        if (pending.grantsAdmin) {
+            return ControlResult.Err(
+                ControlErrorKind.INVALID_INPUT,
+                "approving an admin member requires owner confirmation; use approveAdminEnrollment",
+            )
+        }
+        val code = ControlFormatting.parseSixDigitCode(rawPairingCode)
+            ?: return ControlResult.Err(
+                ControlErrorKind.INVALID_INPUT,
+                "pairing code must contain exactly 6 digits",
+            )
+        return runMutationAndRefresh { api.approveEnrollment(pending.pendingId, code, masterFingerprint) }
+    }
+
+    /**
+     * Approves a pending enrollment that grants the `admin` role (design 0130a §3).
+     *
+     * Requires a compile-time single-use [OwnerConfirmation] freshly obtained from
+     * [com.oxideswarm.control.keys.KeyVault.confirmOwner] within the last 60 s.
+     */
+    suspend fun approveAdminEnrollment(
+        pending: PendingEnrollment,
+        rawPairingCode: String,
+        confirmation: OwnerConfirmation,
         masterFingerprint: String? = null,
     ): ControlResult<ApprovedMember> {
         val code = ControlFormatting.parseSixDigitCode(rawPairingCode)
@@ -478,7 +551,11 @@ class ControlSession(
                 ControlErrorKind.INVALID_INPUT,
                 "pairing code must contain exactly 6 digits",
             )
-        return runMutationAndRefresh { api.approveEnrollment(pendingId, code, masterFingerprint) }
+        val confirmErr = consumeConfirmationOrErr(confirmation)
+        if (confirmErr != null) {
+            return confirmErr
+        }
+        return runMutationAndRefresh { api.approveEnrollment(pending.pendingId, code, masterFingerprint) }
     }
 
     suspend fun rejectEnrollment(pendingId: String): ControlResult<RejectedEnrollment> =
@@ -487,8 +564,22 @@ class ControlSession(
     suspend fun renameMember(target: String, newName: String): ControlResult<RenameOutcome> =
         runMutationAndRefresh { api.renameMember(target, newName) }
 
-    suspend fun revokeMember(target: String): ControlResult<RevokeOutcome> =
-        runMutationAndRefresh { api.revokeMember(target) }
+    /**
+     * Revokes a member from the cluster (design 0130a §3).
+     *
+     * Requires a compile-time single-use [OwnerConfirmation] freshly obtained from
+     * [com.oxideswarm.control.keys.KeyVault.confirmOwner] within the last 60 s.
+     */
+    suspend fun revokeMember(
+        target: String,
+        confirmation: OwnerConfirmation,
+    ): ControlResult<RevokeOutcome> {
+        val confirmErr = consumeConfirmationOrErr(confirmation)
+        if (confirmErr != null) {
+            return confirmErr
+        }
+        return runMutationAndRefresh { api.revokeMember(target) }
+    }
 
     suspend fun createInvite(
         rolesCsv: String,
@@ -613,6 +704,7 @@ class ControlSession(
      */
     fun removeCluster(deleteEncryptedKey: () -> Unit) {
         epoch.incrementAndGet()
+        unlockedMasterKeyHex = null
         backgroundedAtElapsedMs = null
         consecutiveErrorCount = 0
         previousWorkerNames = emptySet()
@@ -620,12 +712,32 @@ class ControlSession(
         api.clearSession()
         deleteEncryptedKey()
         clusterStore.delete()
-        _state.value = SessionState.NoCluster
+        _state.update { SessionState.NoCluster }
     }
 
     // =========================================================================
     // Internal helpers
     // =========================================================================
+
+    private fun <T> consumeConfirmationOrErr(confirmation: OwnerConfirmation): ControlResult.Err<T>? {
+        if (_state.value !is SessionState.Open) {
+            return ControlResult.Err(ControlErrorKind.NOT_UNLOCKED, "session is locked")
+        }
+        val expectedMaster = unlockedMasterKeyHex
+        if (expectedMaster == null || confirmation.pinnedMasterKeyHex != expectedMaster) {
+            return ControlResult.Err(
+                ControlErrorKind.INVALID_INPUT,
+                "owner confirmation does not match the active cluster; confirm again",
+            )
+        }
+        if (!confirmation.tryConsume(clock.elapsedRealtimeMs())) {
+            return ControlResult.Err(
+                ControlErrorKind.INVALID_INPUT,
+                "owner confirmation expired or was already used; confirm again",
+            )
+        }
+        return null
+    }
 
     private fun persistEnrolledCluster(
         clusterName: String,
@@ -641,7 +753,7 @@ class ControlSession(
             pairedAtEpochSec = clock.wallClockMs() / 1000L,
         )
         clusterStore.save(profile)
-        _state.value = SessionState.Locked(profile, LockReason.INITIAL)
+        _state.update { SessionState.Locked(profile, LockReason.INITIAL) }
     }
 
     private suspend fun <T> runMutationAndRefresh(
@@ -653,17 +765,23 @@ class ControlSession(
         }
         val res = requestMutex.withLock {
             if (epoch.get() != myEpoch) {
-                return@withLock ControlResult.Err(ControlErrorKind.NOT_UNLOCKED, "session was locked")
+                return@withLock ControlResult.Err(
+                    ControlErrorKind.NOT_UNLOCKED,
+                    "session was locked before the request was sent",
+                )
             }
             val outcome = op()
             if (epoch.get() != myEpoch) {
-                return@withLock ControlResult.Err(ControlErrorKind.NOT_UNLOCKED, "session was locked")
+                return@withLock ControlResult.Err(
+                    ControlErrorKind.NOT_UNLOCKED,
+                    LOCKED_AFTER_SEND_MESSAGE,
+                )
             }
             handleHandoverIfPresent(outcome.handoverUpdate, myEpoch)
             outcome
         }
         if (epoch.get() != myEpoch) {
-            return ControlResult.Err(ControlErrorKind.NOT_UNLOCKED, "session was locked")
+            return ControlResult.Err(ControlErrorKind.NOT_UNLOCKED, LOCKED_AFTER_SEND_MESSAGE)
         }
         if (res is ControlResult.Ok) {
             pollOnce()
@@ -673,15 +791,44 @@ class ControlSession(
         return res
     }
 
-    private suspend fun handleHandoverIfPresent(update: HandoverUpdate?, myEpoch: Long) {
-        if (update == null) return
-        val updated = clusterStore.applyHandover(update) ?: return
-        if (epoch.get() != myEpoch) return
-        val st = _state.value
-        if (st is SessionState.Open) {
-            _state.value = st.copy(profile = updated)
+    /**
+     * Applies a master handover update to in-memory state and native target immediately, then
+     * attempts to persist `cluster.json`. Never throws on a full or unwritable disk: keeps the
+     * session open with the new address in memory and returns a [ControlErrorInfo] to display.
+     */
+    private suspend fun handleHandoverIfPresent(
+        update: HandoverUpdate?,
+        myEpoch: Long,
+    ): ControlErrorInfo? {
+        if (update == null || epoch.get() != myEpoch) return null
+        val current = profileOf(_state.value) ?: return null
+        val updated = ClusterStore.computeHandover(current, update)
+        if (epoch.get() != myEpoch) return null
+
+        var persistError: ControlErrorInfo? = null
+        if (updated != current) {
+            try {
+                clusterStore.save(updated)
+            } catch (e: Exception) {
+                val detail = e.message ?: e::class.java.simpleName
+                persistError = ControlErrorInfo(
+                    kind = ControlErrorKind.INTERNAL,
+                    rawMessage = detail,
+                    userHeadline = "Master moved, but the new address could not be saved",
+                    userDetail = detail,
+                )
+            }
+        }
+        if (epoch.get() != myEpoch) return null
+
+        updateOpenStateIfEpoch(myEpoch) { open ->
+            open.copy(
+                profile = updated,
+                lastError = persistError ?: open.lastError,
+            )
         }
         api.updateTarget(updated.lanAddr, updated.p2pTicket, updated.relayUrl)
+        return persistError
     }
 
     private fun startPollingLoop(myEpoch: Long) {
@@ -693,6 +840,18 @@ class ControlSession(
                     pollOnce()
                 } catch (c: CancellationException) {
                     throw c
+                } catch (e: Exception) {
+                    consecutiveErrorCount += 1
+                    val detail = e.message ?: e::class.java.simpleName
+                    updateOpenStateIfEpoch(myEpoch) { open ->
+                        open.copy(
+                            lastError = formatError(
+                                ControlErrorKind.INTERNAL,
+                                detail,
+                                open.connection.lastGoodWallMs,
+                            ),
+                        )
+                    }
                 }
                 if (epoch.get() != myEpoch || !isForeground) {
                     break
@@ -724,8 +883,21 @@ class ControlSession(
         wakeSignal.complete(Unit)
     }
 
-    private fun currentProfile(): ClusterProfile? =
-        when (val st = _state.value) {
+    private fun updateOpenStateIfEpoch(
+        myEpoch: Long,
+        transform: (SessionState.Open) -> SessionState.Open,
+    ) {
+        _state.update { current ->
+            if (epoch.get() == myEpoch && current is SessionState.Open) {
+                transform(current)
+            } else {
+                current
+            }
+        }
+    }
+
+    private fun profileOf(st: SessionState): ClusterProfile? =
+        when (st) {
             is SessionState.NoCluster -> null
             is SessionState.Locked -> st.profile
             is SessionState.Opening -> st.profile
@@ -751,8 +923,14 @@ class ControlSession(
         const val GONE_WORKER_DISPLAY_MS: Long = 10_000L
         val ERROR_BACKOFF_MS: List<Long> = listOf(5_000L, 10_000L, 20_000L, 30_000L)
 
+        const val LOCKED_AFTER_SEND_MESSAGE: String =
+            "Session was locked before the reply arrived; it may have been carried out, look at the list."
+
         /**
          * Formats envelope errors per design 0130a §5 ("Texts for errors").
+         *
+         * For connection/timeout failures, [ControlErrorInfo.lastConnectedWallMs] holds the raw
+         * epoch millisecond value so UI screens can format the timestamp cleanly for the user.
          */
         fun formatError(
             kind: ControlErrorKind,
@@ -780,11 +958,8 @@ class ControlSession(
                 kind = kind,
                 rawMessage = rawMessage,
                 userHeadline = "No connection",
-                userDetail = if (lastGoodWallMs != null) {
-                    "Last connected: $lastGoodWallMs ($rawMessage)"
-                } else {
-                    rawMessage
-                },
+                userDetail = rawMessage,
+                lastConnectedWallMs = lastGoodWallMs,
             )
             ControlErrorKind.INTERNAL -> ControlErrorInfo(
                 kind = kind,
