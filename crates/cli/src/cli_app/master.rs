@@ -848,15 +848,29 @@ async fn run_master_inner(
         }
     }
 
-    // Await termination signal (SIGINT or SIGTERM on Unix), including one sent during start-up.
-    shutdown_signals.wait().await;
-    println!("\nRustyGrid Master shutting down...");
-    let _ = handle.shutdown();
+    // Await termination signal (SIGINT/SIGTERM) or a local `handover.request` (design 0127 D4),
+    // then wait for clean server/P2P/store teardown so `store.lock` is released before exit.
+    await_master_shutdown(shutdown_signals, &handle).await;
     #[cfg(feature = "otel")]
     if let Some(otel) = otel_handle {
         otel.shutdown().await;
     }
     ExitCode::SUCCESS
+}
+
+async fn await_master_shutdown(
+    shutdown_signals: super::ShutdownSignals,
+    handle: &rusty_grid_master::MasterHandle,
+) {
+    tokio::select! {
+        _ = shutdown_signals.wait() => {
+            println!("\nRustyGrid Master shutting down...");
+        }
+        _ = handle.wait_for_shutdown_request() => {
+            println!("\nRustyGrid Master stopping cleanly for handover...");
+        }
+    }
+    let _ = handle.shutdown_and_wait(Duration::from_secs(5)).await;
 }
 
 /// Applies `--web-ui-addr` to the master's configuration.

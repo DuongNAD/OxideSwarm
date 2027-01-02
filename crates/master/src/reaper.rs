@@ -3,7 +3,12 @@
 //! Sweeps the `WorkerRegistry` at configured intervals (default: 1.0s) and transitions
 //! any worker whose last heartbeat exceeds the timeout (default: 10.0s) to `WorkerStatus::Disconnected`.
 
+use rusty_grid_core::fs_safety::is_link_or_reparse;
+use rusty_grid_core::handover::HANDOVER_REQUEST_FILE;
 use rusty_grid_core::protocol::MasterMessage;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +28,10 @@ pub const DEFAULT_STRAGGLER_MIN_ELAPSED: Duration = Duration::from_secs(10);
 /// Ratio above the fastest matching worker's `SpeedBook` average required for straggler re-run.
 pub const DEFAULT_STRAGGLER_MULTIPLIER: f64 = 3.0;
 
+/// Maximum size accepted for a state-directory control request file (e.g. `handover.request` or
+/// `owner.request`) before refusing to read it.
+pub const MAX_STATE_DIR_REQUEST_BYTES: u64 = 4096;
+
 /// Configuration parameters for the Master Heartbeat Reaper monitor.
 #[derive(Debug, Clone)]
 pub struct ReaperConfig {
@@ -38,6 +47,11 @@ pub struct ReaperConfig {
     pub straggler_min_elapsed: Duration,
     /// Multiple of the fastest matching worker's average duration required to trigger a copy.
     pub straggler_multiplier: f64,
+    /// Optional master `--state-dir` polled on each reaper tick for local operator request files
+    /// (`handover.request` per design 0127 D4, and `owner.request` per design 0130 D2).
+    pub state_dir: Option<PathBuf>,
+    /// Optional master shutdown sender signalled when `handover.request` is consumed.
+    pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 impl Default for ReaperConfig {
@@ -49,6 +63,8 @@ impl Default for ReaperConfig {
             scheduler_config: SchedulerConfig::default(),
             straggler_min_elapsed: DEFAULT_STRAGGLER_MIN_ELAPSED,
             straggler_multiplier: DEFAULT_STRAGGLER_MULTIPLIER,
+            state_dir: None,
+            shutdown_tx: None,
         }
     }
 }
@@ -90,6 +106,144 @@ impl ReaperConfig {
     pub fn with_straggler_multiplier(mut self, multiplier: f64) -> Self {
         self.straggler_multiplier = multiplier;
         self
+    }
+
+    pub fn with_state_dir(mut self, state_dir: Option<PathBuf>) -> Self {
+        self.state_dir = state_dir;
+        self
+    }
+
+    pub fn with_shutdown_tx(mut self, shutdown_tx: Option<watch::Sender<bool>>) -> Self {
+        self.shutdown_tx = shutdown_tx;
+        self
+    }
+}
+
+/// Safely reads and removes a single local-operator request file `<state_dir>/<filename>`
+/// (for example `handover.request` in design 0127 D4 or `owner.request` in design 0130 D2).
+///
+/// Refuses symlinks, reparse points, non-regular files (directories, FIFOs, devices), and files
+/// larger than `max_bytes`. Returns `Ok(None)` when the request file does not exist.
+pub fn consume_state_dir_request(
+    state_dir: &Path,
+    filename: &str,
+    max_bytes: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let dir_meta = match fs::symlink_metadata(state_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if is_link_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing state directory request check on non-directory or link: {}",
+                state_dir.display()
+            ),
+        ));
+    }
+
+    let path = state_dir.join(filename);
+    let pre_meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if is_link_or_reparse(&pre_meta) || !pre_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing non-regular or linked request file: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if is_link_or_reparse(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing non-regular or linked request file: {}",
+                path.display()
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "request file {} exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    if let Err(e) = fs::remove_file(&path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
+    Ok(Some(buf))
+}
+
+/// Polls local-operator request files inside `state_dir` on a reaper tick.
+///
+/// Consumes `handover.request` (design 0127 D4) and triggers a clean master shutdown via
+/// `shutdown_tx`; returns `true` when shutdown was requested so the reaper exits immediately.
+/// CT1 (`owner.request`, design 0130 D2) plugs into this function using
+/// [`consume_state_dir_request`].
+pub(crate) async fn poll_state_dir_requests(config: &ReaperConfig) -> bool {
+    let Some(state_dir) = config.state_dir.clone() else {
+        return false;
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        consume_state_dir_request(
+            &state_dir,
+            HANDOVER_REQUEST_FILE,
+            MAX_STATE_DIR_REQUEST_BYTES,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(Some(_))) => {
+            info!(
+                request_file = HANDOVER_REQUEST_FILE,
+                "Received local handover request; initiating clean master shutdown"
+            );
+            if let Some(ref tx) = config.shutdown_tx {
+                let _ = tx.send(true);
+            }
+            true
+        }
+        Ok(Ok(None)) => false,
+        Ok(Err(e)) => {
+            warn!(
+                request_file = HANDOVER_REQUEST_FILE,
+                error = %e,
+                "Ignoring invalid state-directory request file"
+            );
+            false
+        }
+        Err(e) => {
+            warn!(error = %e, "State-directory request poll task panicked");
+            false
+        }
     }
 }
 
@@ -220,6 +374,9 @@ pub fn spawn_reaper_with_broadcast(
                         debug!("Reaper check completed: all active workers healthy");
                     }
                     run_straggler_pass(&registry, &queue, &config).await;
+                    if poll_state_dir_requests(&config).await {
+                        break;
+                    }
                 }
                 res = shutdown_rx.changed() => {
                     if res.is_ok() && *shutdown_rx.borrow_and_update() {
@@ -300,6 +457,9 @@ fn spawn_reaper_internal(
                         debug!("Reaper check completed: all active workers healthy");
                     }
                     run_straggler_pass(&registry, &queue, &config).await;
+                    if poll_state_dir_requests(&config).await {
+                        break;
+                    }
                 }
                 res = shutdown_rx.changed() => {
                     if res.is_ok() && *shutdown_rx.borrow_and_update() {

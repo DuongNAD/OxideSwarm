@@ -216,6 +216,9 @@ pub enum Commands {
 
     /// Check for, verify, apply, or roll back OxideSwarm releases (UPD-1, design 0118)
     Update(crate::update::UpdateArgs),
+
+    /// Hand the master role over to another machine with a one-time short code (design 0127)
+    Handover(crate::handover::HandoverArgs),
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -1661,6 +1664,14 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
             Box::pin(crate::rendezvous_cmd::run_rendezvous(args, secret_opts)).await
         }
         Commands::Update(args) => Box::pin(crate::update::run_update(args)).await,
+        Commands::Handover(args) => {
+            Box::pin(crate::handover::run_handover(
+                args,
+                config_file,
+                secret_opts,
+            ))
+            .await
+        }
     };
     rusty_grid_core::transport::drain_pending_p2p_client_closes().await;
     exit_code
@@ -1798,7 +1809,7 @@ pub(crate) fn resolve_relay_url(
 
 /// Resolves `--state-dir` / `RUSTY_GRID_STATE_DIR` / `master.state_dir` without mutating the
 /// process environment.
-pub(super) fn resolve_state_dir_value(
+pub(crate) fn resolve_state_dir_value(
     cli_val: Option<PathBuf>,
     env_val: Option<&str>,
     cfg_val: Option<&str>,

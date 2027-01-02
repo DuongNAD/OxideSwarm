@@ -1,0 +1,1369 @@
+//! Tests for `oxideswarm handover` (design 0127 D1–D5, D7, and the single table-driven Fault Table).
+
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use clap::Parser;
+use rusty_grid_core::blob::{BlobFile, BlobId, TaskInput};
+use rusty_grid_core::cluster_auth::ClusterSecret;
+use rusty_grid_core::handover::{
+    is_blocking_snapshot_header, moved_snapshot_filename, now_unix_secs, HandoverState,
+    HANDOVER_REQUEST_FILE,
+};
+use rusty_grid_core::noise_auth::{MemberEntry, MemberRole, NodeKeypair};
+use rusty_grid_core::task::{Task, TaskId, TaskRequirements, TaskResult, TaskSpec};
+use rusty_grid_master::action_cache::ACTION_CACHE_FILE;
+use rusty_grid_master::cold_results::ColdResultSummary;
+use rusty_grid_master::reaper::{
+    consume_state_dir_request, ReaperConfig, MAX_STATE_DIR_REQUEST_BYTES,
+};
+use rusty_grid_master::server::members::{MembersFile, LOCAL_HOST_INVITE_TAG, MEMBERS_FILE_NAME};
+use rusty_grid_master::store::{
+    blob_object_path, fold_recovered_to_snapshot, write_handover_snapshot_and_empty_journal,
+    JournalRecord, PersistedTaskEntry, SnapshotImage, TaskStore,
+};
+use rusty_grid_master::{MasterServer, SchedulerConfig, ServerConfig, TaskState};
+use uuid::Uuid;
+
+use crate::cli_app::Cli;
+use crate::config::{ConfigFile, MasterFileConfig};
+use crate::secret_cmd::SecretOpts;
+use crate::wordlist::PairCode;
+
+use super::bundle::{
+    cold_result_path, prepare_members_for_taker, write_private_durable, HANDOVER_SEEN_FILE,
+};
+use super::channel::create_private_dir;
+use super::give::{run_give_with_hooks, GiveOptions};
+use super::protocol::{FaultInjection, FaultSide, HANDOVER_BURN_MESSAGE};
+use super::take::{run_take_finish, run_take_with_hooks, TakeOptions};
+use super::{cancel_handover_state_dir, inspect_handover_status, retire_moved_master};
+
+struct ClusterFixture {
+    _root: tempfile::TempDir,
+    giver_state: PathBuf,
+    giver_node_key: PathBuf,
+    giver_secret_file: PathBuf,
+    giver_p2p_key: PathBuf,
+    taker_state: PathBuf,
+    taker_node_key: PathBuf,
+    taker_secret_file: PathBuf,
+    taker_p2p_key: PathBuf,
+    taker_config: PathBuf,
+    waiting_id: TaskId,
+    running_id: TaskId,
+    zero_retry_id: TaskId,
+    completed_id: TaskId,
+    cold_id: TaskId,
+    input_blob_id: BlobId,
+    input_blob_bytes: Vec<u8>,
+    output_blob_id: BlobId,
+    output_blob_bytes: Vec<u8>,
+    cold_blob_id: BlobId,
+    cold_blob_bytes: Vec<u8>,
+    cold_file_bytes: Vec<u8>,
+    cache_blob_id: BlobId,
+    cache_blob_bytes: Vec<u8>,
+    assigned_worker: Uuid,
+    master_noise_pub_hex: String,
+    cluster_secret_hex: String,
+    p2p_key_bytes: Vec<u8>,
+    config_file: ConfigFile,
+}
+
+fn write_blob_to_store(blob_dir: &Path, bytes: &[u8]) -> BlobId {
+    let id = BlobId::of(bytes);
+    let path = blob_object_path(blob_dir, &id);
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent).unwrap();
+    }
+    fs::write(&path, bytes).unwrap();
+    id
+}
+
+fn make_fixture() -> ClusterFixture {
+    let root = tempfile::tempdir().unwrap();
+    let giver_home = root.path().join("giver-home");
+    let taker_home = root.path().join("taker-home");
+    create_private_dir(&giver_home).unwrap();
+    create_private_dir(&taker_home).unwrap();
+
+    let giver_state = root.path().join("giver-state");
+    let taker_state = root.path().join("taker-state");
+    create_private_dir(&giver_state).unwrap();
+
+    let blob_dir = giver_state.join("blobs");
+    let input_blob_bytes = b"handover input payload bytes".to_vec();
+    let input_blob_id = write_blob_to_store(&blob_dir, &input_blob_bytes);
+    let output_blob_bytes = b"handover output artifact bytes".to_vec();
+    let output_blob_id = write_blob_to_store(&blob_dir, &output_blob_bytes);
+    let cold_blob_bytes = b"handover cold result blob bytes".to_vec();
+    let cold_blob_id = write_blob_to_store(&blob_dir, &cold_blob_bytes);
+    let cache_blob_bytes = b"handover action cache blob bytes".to_vec();
+    let cache_blob_id = write_blob_to_store(&blob_dir, &cache_blob_bytes);
+
+    let assigned_worker = Uuid::new_v4();
+
+    // 1. Waiting task with blob input.
+    let mut waiting_task = Task::new(
+        TaskSpec::command("echo", vec!["waiting".into()]),
+        TaskRequirements::generic(1, 10),
+    );
+    waiting_task.inputs.push(TaskInput::file(
+        "in.txt",
+        input_blob_id,
+        input_blob_bytes.len() as u64,
+        false,
+    ));
+    let waiting_id = waiting_task.id;
+
+    // 2. Running task (retryable) assigned to `assigned_worker`.
+    let running_task = Task::new(
+        TaskSpec::command("echo", vec!["running".into()]),
+        TaskRequirements::generic(1, 10),
+    );
+    let running_id = running_task.id;
+
+    // 3. Running task with `max_retries = 0` (must never run twice / must not pre-fail).
+    let mut zero_req = TaskRequirements::generic(1, 10);
+    zero_req.max_retries = Some(0);
+    let zero_retry_task = Task::new(
+        TaskSpec::command("echo", vec!["once-only".into()]),
+        zero_req,
+    );
+    let zero_retry_id = zero_retry_task.id;
+
+    // 4. Completed task with hot output blob.
+    let completed_task = Task::new(
+        TaskSpec::command("echo", vec!["done".into()]),
+        TaskRequirements::generic(1, 10),
+    );
+    let completed_id = completed_task.id;
+    let mut completed_res = TaskResult::success(assigned_worker, completed_id, "ok", 42, false);
+    completed_res.outputs.push(BlobFile {
+        path: "out.txt".into(),
+        id: output_blob_id,
+        size: output_blob_bytes.len() as u64,
+        executable: false,
+    });
+
+    // 5. Cold-spilled completed task with cold_results file + output blob.
+    let cold_task = Task::new(
+        TaskSpec::command("echo", vec!["cold".into()]),
+        TaskRequirements::generic(1, 10),
+    );
+    let cold_id = cold_task.id;
+    let cold_file_bytes = b"OXSWCLD1_TEST_PAYLOAD_BYTES".to_vec();
+    let cold_path = cold_result_path(&giver_state, &cold_id);
+    write_private_durable(&cold_path, &cold_file_bytes).unwrap();
+
+    let base_snapshot = SnapshotImage {
+        next_sequence: 10,
+        tasks: vec![
+            PersistedTaskEntry {
+                task: completed_task,
+                priority: 5,
+                sequence: 1,
+                state: TaskState::Completed,
+                assigned_worker_id: Some(assigned_worker),
+                submitted_at_utc: 1_700_000_001,
+                retry_count: 0,
+                failover_count: 0,
+                evacuation_count: 0,
+                rejection_count: 0,
+                avoid_workers: Vec::new(),
+                adoptable_by_worker: None,
+                fail_if_not_adopted: false,
+                retry_history: Vec::new(),
+                result: Some(completed_res),
+                error_message: None,
+                cold_result: None,
+                submitter_member_id: None,
+            },
+            PersistedTaskEntry {
+                task: cold_task,
+                priority: 5,
+                sequence: 2,
+                state: TaskState::Completed,
+                assigned_worker_id: Some(assigned_worker),
+                submitted_at_utc: 1_700_000_002,
+                retry_count: 0,
+                failover_count: 0,
+                evacuation_count: 0,
+                rejection_count: 0,
+                avoid_workers: Vec::new(),
+                adoptable_by_worker: None,
+                fail_if_not_adopted: false,
+                retry_history: Vec::new(),
+                result: None,
+                error_message: None,
+                cold_result: Some(ColdResultSummary {
+                    execution_time_ms: 17,
+                    exit_code: 0,
+                    result_bytes: 128,
+                    error: None,
+                    output_blob_ids: vec![cold_blob_id],
+                }),
+                submitter_member_id: None,
+            },
+        ],
+        terminal_order: vec![completed_id, cold_id],
+    };
+    write_handover_snapshot_and_empty_journal(&giver_state, &base_snapshot).unwrap();
+
+    // Append active waiting/running/zero-retry tasks into the journal so compaction is exercised!
+    // Run on a scoped OS thread so `append_durable_blocking` works inside `#[tokio::test]` too.
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let (store, _) = TaskStore::open(&giver_state).unwrap();
+            store
+                .append_durable_blocking(&JournalRecord::TaskSubmitted {
+                    task: Box::new(waiting_task),
+                    priority: 5,
+                    sequence: 3,
+                    submitted_at_utc: 1_700_000_003,
+                })
+                .unwrap();
+            store
+                .append_durable_blocking(&JournalRecord::TaskSubmitted {
+                    task: Box::new(running_task),
+                    priority: 5,
+                    sequence: 4,
+                    submitted_at_utc: 1_700_000_004,
+                })
+                .unwrap();
+            store
+                .append_durable_blocking(&JournalRecord::TaskRunning {
+                    task_id: running_id,
+                    worker_id: assigned_worker,
+                    timestamp_utc: 1_700_000_005,
+                })
+                .unwrap();
+            store
+                .append_durable_blocking(&JournalRecord::TaskSubmitted {
+                    task: Box::new(zero_retry_task),
+                    priority: 5,
+                    sequence: 5,
+                    submitted_at_utc: 1_700_000_006,
+                })
+                .unwrap();
+            store
+                .append_durable_blocking(&JournalRecord::TaskRunning {
+                    task_id: zero_retry_id,
+                    worker_id: assigned_worker,
+                    timestamp_utc: 1_700_000_007,
+                })
+                .unwrap();
+        })
+        .join()
+        .unwrap();
+    });
+
+    // Write `action_cache.json` referencing `cache_blob_id`.
+    let mut cached_res =
+        TaskResult::success(assigned_worker, TaskId(Uuid::new_v4()), "cached", 5, false);
+    cached_res.outputs.push(BlobFile {
+        path: "cached.bin".into(),
+        id: cache_blob_id,
+        size: cache_blob_bytes.len() as u64,
+        executable: false,
+    });
+    let cache_json = serde_json::json!({
+        "version": 1,
+        "entries": [{
+            "key_hex": "00".repeat(32),
+            "last_used_unix_secs": 1_700_000_008u64,
+            "result": cached_res,
+        }]
+    });
+    write_private_durable(
+        &giver_state.join(ACTION_CACHE_FILE),
+        &serde_json::to_vec_pretty(&cache_json).unwrap(),
+    )
+    .unwrap();
+
+    // Cluster identity files: master_noise.key, members.json, cluster.secret, master_key.bin.
+    let master_kp = NodeKeypair::generate().unwrap();
+    let master_noise_pub_hex = master_kp.public_key().to_hex();
+    master_kp
+        .save_file(&giver_state.join("master_noise.key"), true)
+        .unwrap();
+
+    let giver_node_key = giver_home.join("node.key");
+    let taker_node_key = taker_home.join("node.key");
+    let (giver_node_kp, _) = NodeKeypair::load_or_generate_file(&giver_node_key).unwrap();
+    let (taker_node_kp, _) = NodeKeypair::load_or_generate_file(&taker_node_key).unwrap();
+    let revoked_kp = NodeKeypair::generate().unwrap();
+
+    let members_file = MembersFile {
+        members: vec![
+            MemberEntry {
+                id: giver_node_kp.public_key().member_id(),
+                name: LOCAL_HOST_INVITE_TAG.to_string(),
+                public_key: *giver_node_kp.public_key(),
+                roles: vec![MemberRole::Admin],
+                enrolled_at: Some(1_700_000_000),
+                last_seen: Some(1_700_000_000),
+                via_invite: Some(LOCAL_HOST_INVITE_TAG.to_string()),
+            },
+            MemberEntry {
+                id: taker_node_kp.public_key().member_id(),
+                name: "peer-taker".to_string(),
+                public_key: *taker_node_kp.public_key(),
+                roles: vec![MemberRole::Worker, MemberRole::Client],
+                enrolled_at: Some(1_700_000_000),
+                last_seen: Some(1_700_000_000),
+                via_invite: Some("inv-1".to_string()),
+            },
+        ],
+        revoked_keys: vec![*revoked_kp.public_key()],
+        ..MembersFile::default()
+    };
+    write_private_durable(
+        &giver_state.join(MEMBERS_FILE_NAME),
+        &serde_json::to_vec_pretty(&members_file).unwrap(),
+    )
+    .unwrap();
+
+    let secret = ClusterSecret::generate().unwrap();
+    let cluster_secret_hex = secret.to_hex();
+    let giver_secret_file = giver_home.join("cluster.secret");
+    secret.save_file(&giver_secret_file, true).unwrap();
+
+    let giver_p2p_key = giver_home.join("master_key.bin");
+    let p2p_key_bytes = vec![0x42u8; 32];
+    write_private_durable(&giver_p2p_key, &p2p_key_bytes).unwrap();
+
+    let config_file = ConfigFile {
+        master: Some(MasterFileConfig {
+            listen: Some("0.0.0.0:18888".into()),
+            state_dir: Some("/old/machine/path/must/not/transfer".into()),
+            blob_dir: Some("/old/machine/blobs/must/not/transfer".into()),
+            session_resume_hold_secs: Some(45),
+            max_queue_size: Some(250),
+            p2p: Some(true),
+            auth: Some("both".into()),
+            ..MasterFileConfig::default()
+        }),
+        ..ConfigFile::default()
+    };
+
+    ClusterFixture {
+        _root: root,
+        giver_state,
+        giver_node_key,
+        giver_secret_file,
+        giver_p2p_key,
+        taker_state,
+        taker_node_key,
+        taker_secret_file: taker_home.join("cluster.secret"),
+        taker_p2p_key: taker_home.join("master_key.bin"),
+        taker_config: taker_home.join("rusty-grid.toml"),
+        waiting_id,
+        running_id,
+        zero_retry_id,
+        completed_id,
+        cold_id,
+        input_blob_id,
+        input_blob_bytes,
+        output_blob_id,
+        output_blob_bytes,
+        cold_blob_id,
+        cold_blob_bytes,
+        cold_file_bytes,
+        cache_blob_id,
+        cache_blob_bytes,
+        assigned_worker,
+        master_noise_pub_hex,
+        cluster_secret_hex,
+        p2p_key_bytes,
+        config_file,
+    }
+}
+
+/// Asserts that `active_dir` opens cleanly as a `TaskStore` and holds every single task, running
+/// state, `max_retries=0` task, result, cold result, and referenced blob of `fx`.
+fn assert_full_cluster_intact(active_dir: &Path, fx: &ClusterFixture, label: &str) {
+    let (store, recovered) = TaskStore::open(active_dir)
+        .unwrap_or_else(|e| panic!("[{label}] expected active store to open: {e}"));
+    let image = fold_recovered_to_snapshot(recovered);
+    drop(store);
+
+    let find = |id: TaskId| {
+        image
+            .tasks
+            .iter()
+            .find(|t| t.task.id == id)
+            .unwrap_or_else(|| panic!("[{label}] missing task {id}"))
+    };
+
+    assert_eq!(find(fx.waiting_id).state, TaskState::Queued, "[{label}]");
+    let running_entry = find(fx.running_id);
+    let running_ok = (running_entry.state == TaskState::Running
+        && running_entry.assigned_worker_id == Some(fx.assigned_worker))
+        || (running_entry.state == TaskState::Queued
+            && running_entry.adoptable_by_worker == Some(fx.assigned_worker));
+    assert!(
+        running_ok,
+        "[{label}] running task lost execution/adoption ownership: state={:?}, assigned={:?}, adoptable={:?}",
+        running_entry.state,
+        running_entry.assigned_worker_id,
+        running_entry.adoptable_by_worker
+    );
+    let zero_entry = find(fx.zero_retry_id);
+    let zero_ok = zero_entry.state == TaskState::Running
+        || (zero_entry.state == TaskState::Queued
+            && zero_entry.adoptable_by_worker == Some(fx.assigned_worker)
+            && zero_entry.fail_if_not_adopted);
+    assert!(
+        zero_ok,
+        "[{label}] zero-retry running task must remain adoptable, never pre-failed: state={:?}, adoptable={:?}, fail_if_not_adopted={}",
+        zero_entry.state,
+        zero_entry.adoptable_by_worker,
+        zero_entry.fail_if_not_adopted
+    );
+    assert_eq!(
+        zero_entry.task.requirements.max_retries,
+        Some(0),
+        "[{label}]"
+    );
+    assert_eq!(
+        find(fx.completed_id).state,
+        TaskState::Completed,
+        "[{label}]"
+    );
+    assert!(
+        find(fx.completed_id).result.is_some(),
+        "[{label}] completed result lost"
+    );
+    assert_eq!(find(fx.cold_id).state, TaskState::Completed, "[{label}]");
+    assert!(
+        find(fx.cold_id).cold_result.is_some(),
+        "[{label}] cold result summary lost"
+    );
+    assert_eq!(
+        fs::read(cold_result_path(active_dir, &fx.cold_id)).unwrap(),
+        fx.cold_file_bytes,
+        "[{label}] cold result file lost"
+    );
+
+    let bdir = active_dir.join("blobs");
+    for (id, expected, kind) in [
+        (fx.input_blob_id, &fx.input_blob_bytes, "input"),
+        (fx.output_blob_id, &fx.output_blob_bytes, "output"),
+        (fx.cold_blob_id, &fx.cold_blob_bytes, "cold"),
+        (fx.cache_blob_id, &fx.cache_blob_bytes, "cache"),
+    ] {
+        let got = fs::read(blob_object_path(&bdir, &id))
+            .unwrap_or_else(|e| panic!("[{label}] missing {kind} blob {id}: {e}"));
+        assert_eq!(&got, expected, "[{label}] {kind} blob bytes mismatch");
+    }
+
+    assert!(
+        active_dir.join(ACTION_CACHE_FILE).is_file(),
+        "[{label}] action_cache.json missing"
+    );
+    let mk = NodeKeypair::load_file(&active_dir.join("master_noise.key")).unwrap();
+    assert_eq!(
+        mk.public_key().to_hex(),
+        fx.master_noise_pub_hex,
+        "[{label}]"
+    );
+}
+
+async fn run_pair_for_test(
+    fx: &ClusterFixture,
+    fault: Option<FaultInjection>,
+    old_master_listen: Option<SocketAddr>,
+    post_commit_grace: Duration,
+) -> (
+    rusty_grid_core::GridResult<super::give::GiveOutcome>,
+    rusty_grid_core::GridResult<super::take::TakeOutcome>,
+) {
+    let code = PairCode::generate().unwrap();
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+    let addr_tx = Mutex::new(Some(addr_tx));
+
+    let give_opts = GiveOptions {
+        state_dir: fx.giver_state.clone(),
+        blob_dir: Some(fx.giver_state.join("blobs")),
+        p2p_key_file: Some(fx.giver_p2p_key.clone()),
+        node_key_path: Some(fx.giver_node_key.clone()),
+        secret_file_path: Some(fx.giver_secret_file.clone()),
+        old_master_listen,
+        stop_timeout: Duration::from_secs(5),
+        control_accept_timeout: Duration::from_millis(800),
+        data_step_timeout: Duration::from_secs(5),
+        code_override: Some(code),
+        bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        udp_port_override: Some(0),
+        post_commit_grace,
+        fault,
+    };
+    let secret_opts = SecretOpts {
+        value: None,
+        file: Some(fx.giver_secret_file.clone()),
+    };
+    let cfg = fx.config_file.clone();
+
+    let giver_fut = run_give_with_hooks(
+        give_opts,
+        Some(&cfg),
+        &secret_opts,
+        move |_c, ctrl_addr| {
+            if let Some(tx) = addr_tx.lock().unwrap().take() {
+                let _ = tx.send(ctrl_addr);
+            }
+        },
+        |_prompt| Ok(true),
+        || {},
+    );
+
+    let taker_fut = async {
+        let ctrl_addr = addr_rx.await.expect("giver ctrl addr");
+        let take_opts = TakeOptions {
+            state_dir: fx.taker_state.clone(),
+            p2p_key_path: Some(fx.taker_p2p_key.clone()),
+            secret_file_path: Some(fx.taker_secret_file.clone()),
+            node_key_path: Some(fx.taker_node_key.clone()),
+            config_path: Some(fx.taker_config.clone()),
+            host: Some(ctrl_addr.to_string()),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            replace: false,
+            bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            udp_port_override: Some(0),
+            free_disk_override: None,
+            commit_poll_timeout: Duration::from_millis(600),
+            commit_poll_interval: Duration::from_millis(100),
+            fault,
+        };
+        run_take_with_hooks(&code, take_opts, |_digits| {}).await
+    };
+
+    tokio::join!(giver_fut, taker_fut)
+}
+
+/// Design 0127 Test Plan — Fault Table:
+/// "Faults: the giver, the taker, or the connection ends at each of the steps 1 to 7. After each:
+/// exactly one machine can start as a master, and the queue has every task and result. This is a
+/// table in one test, not eight tests."
+#[tokio::test]
+async fn handover_fault_table_steps_1_to_7() {
+    #[derive(Clone, Copy)]
+    struct Row {
+        step: u8,
+        side: FaultSide,
+        expect_committed: bool,
+        /// When post-commit `"committed"` did not reach taker and old port is down, operator runs
+        /// `handover take --finish` (D3).
+        needs_finish: bool,
+        /// Whether to bind the old master port during steps 4-7 so step 7 fallback polling can
+        /// observe `[oxs-moved v1 epoch=1 ...]`.
+        bind_old_port: bool,
+    }
+
+    let table = [
+        // Step 1: SPAKE2 handshake
+        Row {
+            step: 1,
+            side: FaultSide::Giver,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 1,
+            side: FaultSide::Taker,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 1,
+            side: FaultSide::Connection,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        // Step 2: compatibility / disk / confirmation
+        Row {
+            step: 2,
+            side: FaultSide::Giver,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 2,
+            side: FaultSide::Taker,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 2,
+            side: FaultSide::Connection,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        // Step 3: pre-copy blobs while old master runs
+        Row {
+            step: 3,
+            side: FaultSide::Giver,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 3,
+            side: FaultSide::Taker,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 3,
+            side: FaultSide::Connection,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        // Step 4: compact + bundle transfer
+        Row {
+            step: 4,
+            side: FaultSide::Giver,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 4,
+            side: FaultSide::Taker,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 4,
+            side: FaultSide::Connection,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        // Step 5: giver verifies taker identity on new port
+        Row {
+            step: 5,
+            side: FaultSide::Giver,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 5,
+            side: FaultSide::Taker,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 5,
+            side: FaultSide::Connection,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        // Step 6: commit boundary (giver dies pre-commit => rollback; taker dies right after
+        // step-5 verify => giver commits and taker finishes via --finish; connection dies right
+        // after commit => taker confirms via old port poll!)
+        Row {
+            step: 6,
+            side: FaultSide::Giver,
+            expect_committed: false,
+            needs_finish: false,
+            bind_old_port: false,
+        },
+        Row {
+            step: 6,
+            side: FaultSide::Taker,
+            expect_committed: true,
+            needs_finish: true,
+            bind_old_port: false,
+        },
+        Row {
+            step: 6,
+            side: FaultSide::Connection,
+            expect_committed: true,
+            needs_finish: false,
+            bind_old_port: true,
+        },
+        // Step 7: post-commit ("committed" lost on giver crash -> --finish; taker crash -> --finish;
+        // connection cut while old port answers "moved" -> automatic poll recovery!)
+        Row {
+            step: 7,
+            side: FaultSide::Giver,
+            expect_committed: true,
+            needs_finish: true,
+            bind_old_port: false,
+        },
+        Row {
+            step: 7,
+            side: FaultSide::Taker,
+            expect_committed: true,
+            needs_finish: true,
+            bind_old_port: false,
+        },
+        Row {
+            step: 7,
+            side: FaultSide::Connection,
+            expect_committed: true,
+            needs_finish: false,
+            bind_old_port: true,
+        },
+    ];
+
+    for row in table {
+        let label = format!("step={} side={:?}", row.step, row.side);
+        let fx = make_fixture();
+        // Reserve an unused loopback port when testing old-port `"moved"` fallback polling.
+        let old_port = if row.bind_old_port {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = probe.local_addr().unwrap();
+            drop(probe);
+            Some(addr)
+        } else {
+            None
+        };
+        let grace = if row.bind_old_port {
+            Duration::from_millis(800)
+        } else {
+            Duration::ZERO
+        };
+
+        let (give_res, take_res) = run_pair_for_test(
+            &fx,
+            Some(FaultInjection {
+                step: row.step,
+                side: row.side,
+            }),
+            old_port,
+            grace,
+        )
+        .await;
+
+        if row.expect_committed {
+            assert!(
+                give_res.as_ref().is_ok_and(|o| o.committed),
+                "[{label}] giver should have committed: {give_res:?}"
+            );
+            // Giver MUST be permanently blocked from starting as active master!
+            assert!(
+                TaskStore::open(&fx.giver_state).is_err(),
+                "[{label}] moved giver must refuse to start as active master"
+            );
+            if row.needs_finish {
+                // Taker did not guess; it kept incoming staged and cannot open active until `--finish`.
+                assert!(
+                    take_res.is_err(),
+                    "[{label}] taker must not guess without proof"
+                );
+                assert!(
+                    !fx.taker_state.exists(),
+                    "[{label}] taker state dir must not exist before --finish"
+                );
+                let finished = run_take_finish(
+                    &fx.taker_state,
+                    false,
+                    Some(&fx.taker_p2p_key),
+                    Some(&fx.taker_secret_file),
+                    Some(&fx.taker_config),
+                    |_| Ok(true),
+                )
+                .unwrap_or_else(|e| panic!("[{label}] --finish failed: {e}"));
+                assert_eq!(finished.epoch, 1, "[{label}]");
+            } else {
+                let take_ok = take_res.unwrap_or_else(|e| {
+                    panic!("[{label}] taker should have recovered via old-port moved poll: {e}")
+                });
+                assert!(
+                    take_ok.recovered_via_old_port_poll,
+                    "[{label}] expected recovery via old-port moved poll"
+                );
+            }
+            // Exactly ONE machine (taker) can start as master, with 100% of state intact!
+            assert_full_cluster_intact(&fx.taker_state, &fx, &label);
+        } else {
+            // Pre-commit fault: giver MUST NOT have committed; taker MUST NOT have an active state dir.
+            assert!(
+                !give_res.as_ref().is_ok_and(|o| o.committed),
+                "[{label}] pre-commit fault must not commit giver"
+            );
+            assert!(
+                !fx.taker_state.exists(),
+                "[{label}] pre-commit fault must not create active taker state"
+            );
+            // Exactly ONE machine (giver) can start as master, with 100% of state intact!
+            assert_full_cluster_intact(&fx.giver_state, &fx, &label);
+        }
+    }
+}
+
+#[tokio::test]
+async fn handover_happy_path_live_master_stop_settings_and_round_trip() {
+    let fx = make_fixture();
+
+    // Start a real MasterServer holding `store.lock` on `giver_state`, proving D4 (`handover.request`
+    // stops the live master cleanly on its reaper tick and releases `store.lock`).
+    let secret = ClusterSecret::from_hex(&fx.cluster_secret_hex).unwrap();
+    let cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap())
+        .with_state_dir(&fx.giver_state)
+        .with_cluster_secret(secret)
+        .with_discovery(false)
+        .with_web_ui(false);
+    let reaper_cfg = ReaperConfig::new(Duration::from_millis(50), Duration::from_secs(10));
+    let master = MasterServer::spawn_with_config(cfg, SchedulerConfig::default(), reaper_cfg)
+        .await
+        .unwrap();
+    let old_addr = master.server_addr();
+
+    // Spawn a watcher matching `cli_app/master.rs::await_master_shutdown`.
+    let master_for_stop = master.clone();
+    let stop_watcher = tokio::spawn(async move {
+        master_for_stop.wait_for_shutdown_request().await;
+        master_for_stop
+            .shutdown_and_wait(Duration::from_secs(5))
+            .await
+    });
+
+    let (give_res, take_res) = run_pair_for_test(&fx, None, Some(old_addr), Duration::ZERO).await;
+    if give_res.is_err() || take_res.is_err() {
+        panic!("give_res={give_res:?}\ntake_res={take_res:?}");
+    }
+    let give_ok = give_res.expect("give succeeds");
+    let take_ok = take_res.expect("take succeeds");
+    let clean_stopped = stop_watcher.await.unwrap();
+    assert!(
+        clean_stopped,
+        "live master should shut down cleanly on handover.request"
+    );
+    assert!(give_ok.committed);
+    assert_eq!(give_ok.epoch, 1);
+    assert_eq!(take_ok.epoch, 1);
+    eprintln!(
+        "[HAND-2 measurement] live master stop -> commit pause = {} ms",
+        give_ok.master_pause.map_or(0, |d| d.as_millis())
+    );
+
+    // Giver is now permanently moved with backup snapshot and 0xFFFF_FFFF blocking header (D5).
+    assert!(fx.giver_state.join(moved_snapshot_filename(1)).is_file());
+    let snap_head = fs::read(fx.giver_state.join("snapshot.bin")).unwrap();
+    assert!(is_blocking_snapshot_header(&snap_head));
+    assert!(TaskStore::open(&fx.giver_state).is_err());
+
+    // Taker has full state, identity files, renamed `local-host`, and non-path `[master]` settings.
+    assert_full_cluster_intact(&fx.taker_state, &fx, "happy-epoch-1");
+    assert_eq!(fs::read(&fx.taker_p2p_key).unwrap(), fx.p2p_key_bytes);
+    assert_eq!(
+        ClusterSecret::load_file(&fx.taker_secret_file)
+            .unwrap()
+            .to_hex(),
+        fx.cluster_secret_hex
+    );
+
+    // Verify D1: non-path `[master]` settings transferred, path fields excluded.
+    let toml_text = fs::read_to_string(&fx.taker_config).unwrap();
+    assert!(
+        toml_text.contains("session_resume_hold_secs = 45"),
+        "toml={toml_text}"
+    );
+    assert!(
+        toml_text.contains("max_queue_size = 250"),
+        "toml={toml_text}"
+    );
+    assert!(
+        !toml_text.contains("/old/machine/path"),
+        "path must not transfer: {toml_text}"
+    );
+    assert!(
+        !toml_text.contains("blob_dir"),
+        "blob_dir must not transfer: {toml_text}"
+    );
+
+    // Verify D1: old `local-host` was renamed so no duplicate `local-host` exists.
+    let taker_members: MembersFile =
+        serde_json::from_slice(&fs::read(fx.taker_state.join(MEMBERS_FILE_NAME)).unwrap()).unwrap();
+    assert!(
+        !taker_members
+            .members
+            .iter()
+            .any(|m| m.name == LOCAL_HOST_INVITE_TAG),
+        "old local-host must be renamed on taker"
+    );
+
+    // Verify D7 `status` on moved machine reads `handover_seen.json`.
+    let seen_json = serde_json::json!({
+        "version": 1,
+        "workers": { "worker-abc-123": 1798900111u64 }
+    });
+    write_private_durable(
+        &fx.giver_state.join(HANDOVER_SEEN_FILE),
+        &serde_json::to_vec(&seen_json).unwrap(),
+    )
+    .unwrap();
+    let giver_status = inspect_handover_status(&fx.giver_state).unwrap();
+    assert_eq!(giver_status.role, "moved");
+    assert_eq!(giver_status.epoch, 1);
+    assert_eq!(giver_status.seen_workers.len(), 1);
+    assert_eq!(giver_status.seen_workers[0].worker_id, "worker-abc-123");
+
+    let taker_status = inspect_handover_status(&fx.taker_state).unwrap();
+    assert_eq!(taker_status.role, "active");
+    assert_eq!(taker_status.epoch, 1);
+
+    // Verify D7: move BACK (epoch 1 -> epoch 2) to a fresh third state directory.
+    let third_state = fx._root.path().join("third-state");
+    let third_home = fx._root.path().join("third-home");
+    create_private_dir(&third_home).unwrap();
+    let code2 = PairCode::generate().unwrap();
+    let (a2_tx, a2_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+    let a2_tx = Mutex::new(Some(a2_tx));
+    let secret_opts2 = SecretOpts {
+        value: None,
+        file: Some(fx.taker_secret_file.clone()),
+    };
+    let g2 = run_give_with_hooks(
+        GiveOptions {
+            state_dir: fx.taker_state.clone(),
+            blob_dir: Some(fx.taker_state.join("blobs")),
+            p2p_key_file: Some(fx.taker_p2p_key.clone()),
+            node_key_path: Some(fx.taker_node_key.clone()),
+            secret_file_path: Some(fx.taker_secret_file.clone()),
+            old_master_listen: None,
+            stop_timeout: Duration::from_secs(5),
+            control_accept_timeout: Duration::from_secs(5),
+            data_step_timeout: Duration::from_secs(5),
+            code_override: Some(code2),
+            bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            udp_port_override: Some(0),
+            post_commit_grace: Duration::ZERO,
+            fault: None,
+        },
+        None,
+        &secret_opts2,
+        move |_, addr| {
+            if let Some(tx) = a2_tx.lock().unwrap().take() {
+                let _ = tx.send(addr);
+            }
+        },
+        |_| Ok(true),
+        || {},
+    );
+    let t2 = async {
+        let addr = a2_rx.await.unwrap();
+        run_take_with_hooks(
+            &code2,
+            TakeOptions {
+                state_dir: third_state.clone(),
+                p2p_key_path: Some(third_home.join("master_key.bin")),
+                secret_file_path: Some(third_home.join("cluster.secret")),
+                node_key_path: Some(third_home.join("node.key")),
+                config_path: None,
+                host: Some(addr.to_string()),
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                replace: false,
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                free_disk_override: None,
+                commit_poll_timeout: Duration::from_secs(1),
+                commit_poll_interval: Duration::from_millis(100),
+                fault: None,
+            },
+            |_| {},
+        )
+        .await
+    };
+    let (r_g2, r_t2) = tokio::join!(g2, t2);
+    assert_eq!(r_g2.unwrap().epoch, 2);
+    assert_eq!(r_t2.unwrap().epoch, 2);
+    assert_full_cluster_intact(&third_state, &fx, "round-trip-epoch-2");
+}
+
+#[test]
+fn handover_d5_crash_between_commit_steps_2_and_3_repairs_blocking_header() {
+    let dir = tempfile::tempdir().unwrap();
+    write_handover_snapshot_and_empty_journal(dir.path(), &SnapshotImage::default()).unwrap();
+    assert!(!is_blocking_snapshot_header(
+        &fs::read(dir.path().join("snapshot.bin")).unwrap()
+    ));
+
+    // Crash right after step (2): `handover.json` says `moved`, `snapshot.bin` still old snapshot.
+    HandoverState::moved(2, vec!["192.0.2.10:8088".into()], now_unix_secs())
+        .unwrap()
+        .save(dir.path())
+        .unwrap();
+
+    let err = TaskStore::open(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("was moved"), "err={err}");
+
+    // `TaskStore::open` must have repaired `snapshot.bin` to the `0xFFFF_FFFF` blocking header.
+    let head = fs::read(dir.path().join("snapshot.bin")).unwrap();
+    assert!(is_blocking_snapshot_header(&head));
+}
+
+#[test]
+fn handover_d5_revoked_taker_node_key_and_d1_local_host_collision() {
+    let old_kp = NodeKeypair::generate().unwrap();
+    let existing_named_kp = NodeKeypair::generate().unwrap();
+    let taker_kp = NodeKeypair::generate().unwrap();
+    let revoked_kp = NodeKeypair::generate().unwrap();
+
+    let mf = MembersFile {
+        members: vec![
+            MemberEntry {
+                id: old_kp.public_key().member_id(),
+                name: LOCAL_HOST_INVITE_TAG.to_string(),
+                public_key: *old_kp.public_key(),
+                roles: vec![MemberRole::Admin],
+                enrolled_at: Some(1),
+                last_seen: Some(1),
+                via_invite: Some(LOCAL_HOST_INVITE_TAG.to_string()),
+            },
+            MemberEntry {
+                id: existing_named_kp.public_key().member_id(),
+                name: "Workstation".to_string(),
+                public_key: *existing_named_kp.public_key(),
+                roles: vec![MemberRole::Worker],
+                enrolled_at: Some(1),
+                last_seen: Some(1),
+                via_invite: None,
+            },
+        ],
+        revoked_keys: vec![*revoked_kp.public_key()],
+        ..MembersFile::default()
+    };
+    let raw = serde_json::to_vec(&mf).unwrap();
+
+    // D5: revoked taker key MUST be refused before commit.
+    let err =
+        prepare_members_for_taker(&raw, "Workstation", Some(revoked_kp.public_key())).unwrap_err();
+    assert!(err.to_string().contains("revoked_keys"), "err={err}");
+
+    // D1: colliding hostname gets `-old-master` suffix.
+    let updated_raw =
+        prepare_members_for_taker(&raw, "Workstation", Some(taker_kp.public_key())).unwrap();
+    let updated: MembersFile = serde_json::from_slice(&updated_raw).unwrap();
+    let renamed = updated
+        .members
+        .iter()
+        .find(|m| m.public_key == *old_kp.public_key())
+        .unwrap();
+    assert_eq!(renamed.name, "Workstation-old-master");
+}
+
+#[tokio::test]
+async fn handover_non_goals_replace_renames_old_dir_and_never_deletes() {
+    let fx = make_fixture();
+    // Pre-populate taker_state as an existing unrelated master.
+    create_private_dir(&fx.taker_state).unwrap();
+    write_handover_snapshot_and_empty_journal(&fx.taker_state, &SnapshotImage::default()).unwrap();
+    fs::write(fx.taker_state.join("sentinel.txt"), b"keep-me").unwrap();
+
+    // Without `--replace`, taker MUST refuse immediately.
+    let code = PairCode::generate().unwrap();
+    let err = run_take_with_hooks(
+        &code,
+        TakeOptions {
+            state_dir: fx.taker_state.clone(),
+            p2p_key_path: None,
+            secret_file_path: None,
+            node_key_path: Some(fx.taker_node_key.clone()),
+            config_path: None,
+            host: Some("127.0.0.1:9".into()),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            replace: false,
+            bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            udp_port_override: Some(0),
+            free_disk_override: None,
+            commit_poll_timeout: Duration::from_millis(200),
+            commit_poll_interval: Duration::from_millis(50),
+            fault: None,
+        },
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("--replace"), "err={err}");
+
+    // With `--replace`, transfer succeeds and old directory is renamed (never deleted).
+    let (a_tx, a_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+    let a_tx = Mutex::new(Some(a_tx));
+    let secret_opts = SecretOpts {
+        value: None,
+        file: Some(fx.giver_secret_file.clone()),
+    };
+    let g = run_give_with_hooks(
+        GiveOptions {
+            state_dir: fx.giver_state.clone(),
+            blob_dir: Some(fx.giver_state.join("blobs")),
+            p2p_key_file: Some(fx.giver_p2p_key.clone()),
+            node_key_path: Some(fx.giver_node_key.clone()),
+            secret_file_path: Some(fx.giver_secret_file.clone()),
+            old_master_listen: None,
+            stop_timeout: Duration::from_secs(5),
+            control_accept_timeout: Duration::from_secs(5),
+            data_step_timeout: Duration::from_secs(5),
+            code_override: Some(code),
+            bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            udp_port_override: Some(0),
+            post_commit_grace: Duration::ZERO,
+            fault: None,
+        },
+        Some(&fx.config_file),
+        &secret_opts,
+        move |_, addr| {
+            if let Some(tx) = a_tx.lock().unwrap().take() {
+                let _ = tx.send(addr);
+            }
+        },
+        |_| Ok(true),
+        || {},
+    );
+    let t = async {
+        let addr = a_rx.await.unwrap();
+        run_take_with_hooks(
+            &code,
+            TakeOptions {
+                state_dir: fx.taker_state.clone(),
+                p2p_key_path: Some(fx.taker_p2p_key.clone()),
+                secret_file_path: Some(fx.taker_secret_file.clone()),
+                node_key_path: Some(fx.taker_node_key.clone()),
+                config_path: Some(fx.taker_config.clone()),
+                host: Some(addr.to_string()),
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                replace: true,
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                free_disk_override: None,
+                commit_poll_timeout: Duration::from_millis(200),
+                commit_poll_interval: Duration::from_millis(50),
+                fault: None,
+            },
+            |_| {},
+        )
+        .await
+    };
+    let (rg, rt) = tokio::join!(g, t);
+    assert!(rg.unwrap().committed);
+    let backup = rt.unwrap().replaced_backup.expect("backup path");
+    assert_eq!(fs::read(backup.join("sentinel.txt")).unwrap(), b"keep-me");
+}
+
+#[test]
+fn handover_d7_cancel_retire_and_no_yes_flag_and_reaper_request_reader() {
+    // D2: `handover give` has NO `--yes` flag.
+    assert!(
+        Cli::try_parse_from(["oxideswarm", "handover", "give", "--yes"]).is_err(),
+        "handover give must not accept --yes"
+    );
+
+    let fx = make_fixture();
+    // Pre-commit cancel deletes `handover.request` and `.incoming-*`.
+    let req = fx.giver_state.join(HANDOVER_REQUEST_FILE);
+    write_private_durable(&req, b"handover\n").unwrap();
+    let incoming = fx._root.path().join("giver-state.incoming-1");
+    create_private_dir(&incoming).unwrap();
+    HandoverState::incoming(1, now_unix_secs())
+        .save(&incoming)
+        .unwrap();
+    let removed = cancel_handover_state_dir(&fx.giver_state).unwrap();
+    assert_eq!(removed.len(), 2);
+    assert!(!req.exists());
+    assert!(!incoming.exists());
+
+    // Retire refuses active directory.
+    let secret_opts = SecretOpts {
+        value: None,
+        file: Some(fx.giver_secret_file.clone()),
+    };
+    assert!(retire_moved_master(
+        &fx.giver_state,
+        Some(fx.giver_p2p_key.clone()),
+        None,
+        &secret_opts,
+        |_| Ok(true),
+    )
+    .is_err());
+
+    // Commit moved state: cancel MUST refuse, retire MUST delete cluster keys/state and KEEP node.key!
+    let (store, _) = TaskStore::open(&fx.giver_state).unwrap();
+    let moved = HandoverState::moved(1, vec!["192.0.2.10:8088".into()], now_unix_secs()).unwrap();
+    store.commit_handover_moved(1, &moved).unwrap();
+
+    assert!(cancel_handover_state_dir(&fx.giver_state).is_err());
+
+    let retired = retire_moved_master(
+        &fx.giver_state,
+        Some(fx.giver_p2p_key.clone()),
+        None,
+        &secret_opts,
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert!(!retired.is_empty());
+    assert!(!fx.giver_state.join("master_noise.key").exists());
+    assert!(!fx.giver_state.join(MEMBERS_FILE_NAME).exists());
+    assert!(!fx.giver_state.join("snapshot.bin").exists());
+    assert!(!fx.giver_state.join(moved_snapshot_filename(1)).exists());
+    assert!(!fx.giver_p2p_key.exists());
+    assert!(!fx.giver_secret_file.exists());
+    // Crucially, `node.key` MUST survive retire (D7)!
+    assert!(fx.giver_node_key.is_file());
+
+    // Shared reaper state-dir request reader (HAND-2 `handover.request` + CT1 `owner.request`).
+    let req_dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        consume_state_dir_request(req_dir.path(), "owner.request", MAX_STATE_DIR_REQUEST_BYTES)
+            .unwrap(),
+        None
+    );
+    fs::write(req_dir.path().join("owner.request"), b"member-1\n").unwrap();
+    assert_eq!(
+        consume_state_dir_request(req_dir.path(), "owner.request", MAX_STATE_DIR_REQUEST_BYTES)
+            .unwrap(),
+        Some(b"member-1\n".to_vec())
+    );
+    assert_eq!(
+        consume_state_dir_request(req_dir.path(), "owner.request", MAX_STATE_DIR_REQUEST_BYTES)
+            .unwrap(),
+        None
+    );
+    // Oversized request file is refused.
+    fs::write(
+        req_dir.path().join("owner.request"),
+        vec![b'x'; (MAX_STATE_DIR_REQUEST_BYTES + 1) as usize],
+    )
+    .unwrap();
+    assert!(consume_state_dir_request(
+        req_dir.path(),
+        "owner.request",
+        MAX_STATE_DIR_REQUEST_BYTES
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn handover_d2_wrong_code_burns_on_first_guess() {
+    let fx = make_fixture();
+    let real_code = PairCode::generate().unwrap();
+    let mut wrong_code = PairCode::generate().unwrap();
+    while wrong_code == real_code {
+        wrong_code = PairCode::generate().unwrap();
+    }
+    let wrong_same_nameplate = PairCode {
+        nameplate: real_code.nameplate,
+        word1: wrong_code.word1,
+        word2: if wrong_code.word2 == real_code.word2 && wrong_code.word1 == real_code.word1 {
+            "abandon"
+        } else {
+            wrong_code.word2
+        },
+    };
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+    let addr_tx = Mutex::new(Some(addr_tx));
+    let secret_opts = SecretOpts {
+        value: None,
+        file: Some(fx.giver_secret_file.clone()),
+    };
+    let giver_fut = run_give_with_hooks(
+        GiveOptions {
+            state_dir: fx.giver_state.clone(),
+            blob_dir: Some(fx.giver_state.join("blobs")),
+            p2p_key_file: Some(fx.giver_p2p_key.clone()),
+            node_key_path: Some(fx.giver_node_key.clone()),
+            secret_file_path: Some(fx.giver_secret_file.clone()),
+            old_master_listen: None,
+            stop_timeout: Duration::from_secs(5),
+            control_accept_timeout: Duration::from_secs(5),
+            data_step_timeout: Duration::from_secs(5),
+            code_override: Some(real_code),
+            bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            udp_port_override: Some(0),
+            post_commit_grace: Duration::ZERO,
+            fault: None,
+        },
+        None,
+        &secret_opts,
+        move |_, addr| {
+            if let Some(tx) = addr_tx.lock().unwrap().take() {
+                let _ = tx.send(addr);
+            }
+        },
+        |_| Ok(true),
+        || {},
+    );
+    let taker_fut = async {
+        let addr = addr_rx.await.unwrap();
+        run_take_with_hooks(
+            &wrong_same_nameplate,
+            TakeOptions {
+                state_dir: fx.taker_state.clone(),
+                p2p_key_path: None,
+                secret_file_path: None,
+                node_key_path: Some(fx.taker_node_key.clone()),
+                config_path: None,
+                host: Some(addr.to_string()),
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                replace: false,
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                free_disk_override: None,
+                commit_poll_timeout: Duration::from_millis(200),
+                commit_poll_interval: Duration::from_millis(50),
+                fault: None,
+            },
+            |_| {},
+        )
+        .await
+    };
+    let (rg, rt) = tokio::join!(giver_fut, taker_fut);
+    let err = rg.unwrap_err();
+    assert!(
+        err.to_string().contains(HANDOVER_BURN_MESSAGE),
+        "expected burn message, got: {err}"
+    );
+    assert!(rt.is_err());
+    // Nothing changed on giver or taker.
+    assert_full_cluster_intact(&fx.giver_state, &fx, "burned-code");
+    assert!(!fx.taker_state.exists());
+}
+
+/// CT0 finding: another `admin` (or a client with the cluster secret) can revoke the master
+/// machine's own `local-host` key from `members.json`. `handover give` and `take` must still
+/// succeed without requiring the old machine's `node.key` to be an enrolled member.
+#[tokio::test]
+async fn handover_succeeds_when_old_master_local_host_key_is_revoked() {
+    let fx = make_fixture();
+    let giver_node_kp = NodeKeypair::load_file(&fx.giver_node_key).unwrap();
+    let mem_path = fx.giver_state.join(MEMBERS_FILE_NAME);
+    let mut mf: MembersFile = serde_json::from_slice(&fs::read(&mem_path).unwrap()).unwrap();
+    // Remove `local-host` from enrolled members and put its key in `revoked_keys`!
+    mf.members
+        .retain(|m| m.public_key != *giver_node_kp.public_key());
+    mf.revoked_keys.push(*giver_node_kp.public_key());
+    // Also test a brand-new taker not yet in `members.json` (members-only cluster, no secret).
+    mf.members.clear();
+    write_private_durable(&mem_path, &serde_json::to_vec_pretty(&mf).unwrap()).unwrap();
+    // Remove cluster.secret on giver so step 5 MUST succeed purely via OXS-AUTH v3!
+    fs::remove_file(&fx.giver_secret_file).unwrap();
+
+    let (give_res, take_res) = run_pair_for_test(&fx, None, None, Duration::ZERO).await;
+    assert!(
+        give_res.unwrap().committed,
+        "give must succeed even when giver local-host is revoked"
+    );
+    assert_eq!(take_res.unwrap().epoch, 1);
+    assert_full_cluster_intact(&fx.taker_state, &fx, "revoked-local-host");
+}
