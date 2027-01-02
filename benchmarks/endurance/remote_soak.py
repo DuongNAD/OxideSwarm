@@ -1838,6 +1838,7 @@ def create_remote_soak_cluster(
                             "evacuation_count": max(
                                 int(prev.get("evacuation_count", 0)), int(item.get("evacuation_count", 0) or 0)
                             ),
+                            "assigned_worker_id": item.get("assigned_worker_id") or prev.get("assigned_worker_id"),
                         }
                     if len(payload) < limit:
                         break

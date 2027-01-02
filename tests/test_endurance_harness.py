@@ -4140,5 +4140,290 @@ class Bug158LogHandleAndTicketTests(unittest.TestCase):
                 endurance.resolve_master_arg("@" + ticket)
 
 
+class Test139ProbeDetailAndKeptLogsTests(unittest.TestCase):
+    def test_probe_fault_pads_remain_unchanged(self) -> None:
+        self.assertEqual(endurance.SOAK_PROBE_FAULT_PAD_S, 30.0)
+        self.assertEqual(endurance.SOAK_PROBE_PRE_FAULT_PAD_S, 5.0)
+        self.assertEqual(endurance.SOAK_MIN_PROBE_FAULT_PAD_S, 5.0)
+        self.assertEqual(endurance.SOAK_MIN_PROBE_PRE_FAULT_PAD_S, 1.0)
+
+    def test_enrich_probe_samples_populates_task_id_worker_and_tries(self) -> None:
+        raw_probes = [
+            {"t_s": 1.0, "latency_ms": 120.0, "ok": True, "rc": 0, "task_id": "t-ok", "worker": "w0", "tries": 1},
+            {"t_s": 7.0, "latency_ms": 4200.0, "ok": True, "rc": 0, "task_id": "t-retried", "worker": "w1", "tries": 1},
+            {"t_s": 13.0, "latency_ms": 3100.0, "ok": True, "rc": 0, "task_id": "t-evac", "worker": None, "tries": None},
+            {"t_s": 19.0, "latency_ms": 2500.0, "ok": True, "rc": 0, "task_id": "t-audit-only", "worker": "w2", "tries": 1},
+            {"t_s": 25.0, "latency_ms": 50.0, "ok": False, "rc": 1, "task_id": None, "worker": None, "tries": 0},
+        ]
+        master_stats = {
+            "t-ok": {"retry_count": 0, "failover_count": 0, "evacuation_count": 0, "assigned_worker_id": "uuid-w0"},
+            "t-retried": {"retry_count": 2, "failover_count": 1, "evacuation_count": 0, "assigned_worker_id": "uuid-w1"},
+            "t-evac": {"retry_count": 0, "failover_count": 0, "evacuation_count": 1, "assigned_worker_id": "uuid-w2"},
+        }
+        master_audit = {
+            "requeued_task_ids": ["t-audit-only"],
+            "evacuated_task_ids": [],
+        }
+        enriched = endurance.enrich_probe_samples(
+            raw_probes,
+            master_task_stats=master_stats,
+            master_audit=master_audit,
+        )
+        self.assertEqual(len(enriched), 5)
+        self.assertEqual(enriched[0]["task_id"], "t-ok")
+        self.assertEqual(enriched[0]["worker"], "w0")
+        self.assertEqual(enriched[0]["tries"], 1)
+
+        self.assertEqual(enriched[1]["task_id"], "t-retried")
+        self.assertEqual(enriched[1]["worker"], "w1")
+        self.assertEqual(enriched[1]["tries"], 3)
+
+        self.assertEqual(enriched[2]["task_id"], "t-evac")
+        self.assertEqual(enriched[2]["worker"], "uuid-w2")
+        self.assertEqual(enriched[2]["tries"], 2)
+
+        self.assertEqual(enriched[3]["task_id"], "t-audit-only")
+        self.assertEqual(enriched[3]["worker"], "w2")
+        self.assertEqual(enriched[3]["tries"], 2)
+
+        self.assertIsNone(enriched[4]["task_id"])
+        self.assertIsNone(enriched[4]["worker"])
+        self.assertEqual(enriched[4]["tries"], 0)
+
+    def test_write_masked_master_logs_masks_addresses_paths_and_secrets(self) -> None:
+        secret_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        dash_tok = "dash_tok_secret_value_9876543210"
+        with tempfile.TemporaryDirectory() as td:
+            src0 = os.path.join(td, "master-0.log")
+            src1 = os.path.join(td, "master-1.log")
+            result_json = os.path.join(td, "results", "2027-01-02_soak-test.json")
+            ticket = '{"id":"0123456789abcdef0123456789abcdef","addrs":["192.168.1.50:8088"]}'
+            with open(src0, "w", encoding="utf-8") as f:
+                f.write(
+                    "\x1b[32mINFO\x1b[0m master listening on 127.0.0.1:18088 peer=192.168.1.42:55123\n"
+                    f"ipv6=[fe80::1234]:8088 secret={secret_hex} Authorization: Bearer {dash_tok}\n"
+                    f"ticket={ticket} invite=oxs1-invite:abcdefghijk1234567890.0123456789abcdef\n"
+                    f"path={td}\\secret.txt unix=/Users/alice/private/key.pem task_id=11111111-2222-3333-4444-555555555555\n"
+                )
+            with open(src1, "w", encoding="utf-8") as f:
+                f.write("INFO restarted master-1 peer=10.20.30.40:9000\n")
+
+            written = endurance.write_masked_master_logs(
+                result_json,
+                [("master-0", src0), ("master-1", src1), ("master-2", os.path.join(td, "missing.log"))],
+                forbidden=[td, secret_hex, dash_tok],
+            )
+            self.assertEqual(len(written), 2)
+            self.assertTrue(written[0].endswith("2027-01-02_soak-test.master-0.log"))
+            self.assertTrue(written[1].endswith("2027-01-02_soak-test.master-1.log"))
+            self.assertEqual(os.path.dirname(written[0]), os.path.dirname(result_json))
+
+            with open(written[0], encoding="utf-8") as f:
+                body0 = f.read()
+            with open(written[1], encoding="utf-8") as f:
+                body1 = f.read()
+            for leaked in (
+                secret_hex,
+                dash_tok,
+                "192.168.1.42",
+                "192.168.1.50",
+                "fe80::1234",
+                "10.20.30.40",
+                "/Users/alice",
+                "oxs1-invite:",
+                "\x1b[",
+            ):
+                self.assertNotIn(leaked, body0)
+                self.assertNotIn(leaked, body1)
+            self.assertIn("127.0.0.1:18088", body0)
+            self.assertIn("11111111-2222-3333-4444-555555555555", body0)
+            self.assertIn("<ip>:<port>", body0)
+            self.assertIn("<ip>:<port>", body1)
+            self.assertIn("<p2p-ticket>", body0)
+            self.assertIn("Bearer <redacted>", body0)
+            # Passing the masked logs through assert_record_private must succeed with zero hits.
+            endurance.assert_record_private(body0, forbidden=[td, secret_hex, dash_tok])
+            endurance.assert_record_private(body1, forbidden=[td, secret_hex, dash_tok])
+
+    def test_run_soak_keeps_master_logs_only_on_failure_and_records_probe_detail(self) -> None:
+        secret_tok = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef"
+
+        def _run_case(should_pass: bool):
+            with tempfile.TemporaryDirectory() as td:
+                result_target = os.path.join(td, "out", "soak-case.json")
+                work_root = os.path.join(td, "work")
+                os.makedirs(work_root, exist_ok=True)
+                probe_counter = {"n": 0}
+
+                class FakeSoakCluster:
+                    def __init__(self, _bin, workdir, **_kw):
+                        self.workdir = workdir
+                        os.makedirs(workdir, exist_ok=True)
+                        self._master_restarting = threading.Event()
+                        self._master_gen = 1
+                        self._api_snapshots_taken = 1
+                        self._api_snapshot_errors = []
+                        self._master_task_stats = {
+                            "tid-probe-1": {
+                                "retry_count": 1,
+                                "failover_count": 1,
+                                "evacuation_count": 0,
+                                "assigned_worker_id": "w-uuid-1",
+                            }
+                        }
+                        self.compactions = [{"before_bytes": 4096, "after_bytes": 1024}]
+                        self.forbidden_secrets = [secret_tok]
+                        self.dashboard_addr = "127.0.0.1:18080"
+                        with open(os.path.join(workdir, "master-0.log"), "w", encoding="utf-8") as mf:
+                            mf.write(f"INFO master started peer=192.168.77.88:9999 secret={secret_tok}\n")
+
+                    def start(self):
+                        return self
+
+                    def mark_soak_started(self, _t0):
+                        pass
+
+                    def active_pids(self):
+                        return {"master": os.getpid()}
+
+                    def dir_map(self):
+                        return {}
+
+                    def enter_submit(self, timeout=60.0):
+                        pass
+
+                    def exit_submit(self):
+                        pass
+
+                    def run_client(self, cli_args, timeout=120.0):
+                        if cli_args and cli_args[0] == "status":
+                            return subprocess.CompletedProcess(
+                                cli_args, 0, '{"pending_tasks": 0, "running_tasks": 0}', ""
+                            )
+                        probe_counter["n"] += 1
+                        tid = "tid-probe-%d" % probe_counter["n"]
+                        payload = json.dumps(
+                            {
+                                "task_id": tid,
+                                "worker_name": "jl2-win-2",
+                                "worker_id": "w-uuid-1",
+                                "stdout": "PROBE_OK\n",
+                            }
+                        )
+                        return subprocess.CompletedProcess(cli_args, 0, payload, "")
+
+                    def fetch_task_detail(self, tid):
+                        if tid == "tid-probe-1":
+                            return {"task_id": tid, "retry_count": 1, "assigned_worker_id": "w-uuid-1"}
+                        return {"task_id": tid, "retry_count": 0, "assigned_worker_id": "w-uuid-1"}
+
+                    def collect_remote_idle_and_samples(self):
+                        return {}
+
+                    def idle_disk_snapshot(self):
+                        return {
+                            "idle_blob_store_bytes": 0,
+                            "idle_worker_cache_bytes": {},
+                            "idle_sandbox_entries": {},
+                            "tmp_leftovers": {},
+                        }
+
+                    def snapshot_master_task_retries(self):
+                        return 1
+
+                    def stop(self):
+                        pass
+
+                    def remote_worker_metadata(self):
+                        return []
+
+                    def audit_master_logs(self, expected_task_ids=None):
+                        return {
+                            "unique_result_tasks": len(expected_task_ids or ()),
+                            "multi_result_tasks": {},
+                            "queue_record_errors": 0,
+                            "missing_from_master_results": [],
+                            "untracked_master_results": [],
+                            "requeued_task_ids": [],
+                            "evacuated_task_ids": [],
+                        }
+
+                    def master_log_paths(self):
+                        return [("master-0", os.path.join(self.workdir, "master-0.log"))]
+
+                    def leftover_pids(self):
+                        return []
+
+                    def leftover_process_trees(self):
+                        return []
+
+                args = types.SimpleNamespace(
+                    bin=sys.executable,
+                    worker_python=sys.executable,
+                    seed=1,
+                    workspaces=False,
+                    session_resume_hold_secs=None,
+                    rate_mbps=None,
+                    delay_ms=0.0,
+                    keep_workdir=False,
+                )
+                parsed_params = {
+                    "duration_s": 0.2,
+                    "sample_interval_s": 0.1,
+                    "probe_interval_s": 0.5,
+                    "fault_scale": 1.0,
+                    "load_scale": 0.1,
+                    "workers": 2,
+                    "slots": 2,
+                    "max_queue_size": 64,
+                    "blob_store_mb": 256,
+                    "blob_cache_mb": 128,
+                    "master_only": False,
+                }
+                fake_eval = {
+                    "all_passed": should_pass,
+                    "checks": {"4_probe_p99": {"passed": should_pass}},
+                }
+                with (
+                    mock.patch.object(endurance, "SoakCluster", FakeSoakCluster),
+                    mock.patch.object(endurance, "plan_soak_minute", return_value=[]),
+                    mock.patch.object(endurance, "plan_soak_faults", return_value=[]),
+                    mock.patch.object(endurance, "evaluate_soak_pass_checks", return_value=fake_eval),
+                    mock.patch.object(endurance.time, "sleep", return_value=None),
+                ):
+                    res = endurance.run_soak(
+                        args,
+                        work_root,
+                        parsed_params,
+                        failure_log_base_path=result_target,
+                    )
+
+                out_dir = os.path.dirname(result_target)
+                kept_path = os.path.join(out_dir, "soak-case.master-0.log")
+                if should_pass:
+                    self.assertNotIn("kept_master_logs", res)
+                    self.assertFalse(os.path.exists(kept_path))
+                else:
+                    self.assertEqual(res.get("kept_master_logs"), ["soak-case.master-0.log"])
+                    self.assertTrue(os.path.isfile(kept_path))
+                    with open(kept_path, encoding="utf-8") as f:
+                        log_text = f.read()
+                    self.assertNotIn("192.168.77.88", log_text)
+                    self.assertNotIn(secret_tok, log_text)
+                    self.assertIn("<ip>:<port>", log_text)
+                    self.assertIn("<redacted>", log_text)
+                    endurance.assert_record_private(log_text, forbidden=[work_root, secret_tok])
+
+                samples = res["probe_summary"]["samples"]
+                self.assertGreaterEqual(len(samples), 1)
+                first = samples[0]
+                self.assertEqual(first["task_id"], "tid-probe-1")
+                self.assertEqual(first["worker"], "jl2-win-2")
+                self.assertEqual(first["tries"], 2)
+
+        _run_case(should_pass=True)
+        _run_case(should_pass=False)
+
+
 if __name__ == "__main__":
     unittest.main()
