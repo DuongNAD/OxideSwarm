@@ -1,33 +1,34 @@
 //! Android JNI bridge for OxideSwarm Control (`liboxidecontrol.so`, design 0130 CT2).
 //!
 //! Exports `Java_com_oxideswarm_control_bridge_OxideControlBridge_*` entry points using `jni 0.22`
-//! (`EnvUnowned`). All calls return structured UTF-8 JSON envelopes so Kotlin receives typed
-//! results, handover address updates, and structured error kinds without crossing FFI with
-//! exceptions or panics.
+//! (`EnvUnowned`). All calls wrap execution in [`std::panic::catch_unwind`] so no Rust panic ever
+//! crosses `extern "system"`, returning structured UTF-8 JSON envelopes with typed `error_kind`
+//! (distinguishing master `refused` from `invalid_input`) and preserving any authenticated
+//! master `handover` update in both success and error envelopes.
 //!
 //! Security (design 0130 D3):
 //! - Private key material is accepted as `jbyteArray`, copied into `Zeroizing<[u8; 32]>`, and
 //!   never logged.
-//! - `nativeClearSession` drops the in-memory `ControlClient` immediately (called when the app is
-//!   locked or 5 minutes after backgrounding).
+//! - `nativeClearSession` closes the persistent connection and drops the in-memory `ControlClient`
+//!   immediately (called when the app is locked or 5 minutes after backgrounding).
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
 
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_TRUE};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{Env, EnvUnowned};
 use serde::Serialize;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use rusty_grid_control::{
+    derive_device_identity, generate_device_keypair, parse_invite_token, ControlCallMeta,
+    ControlClient, ControlError, ControlErrorKind, ControlOutcome, ControlResult, ControlTarget,
+    EnrollSession, EnrollState, HandoverUpdate,
+};
 use rusty_grid_core::error::GridError;
 use rusty_grid_core::noise_auth::{MemberRole, NodeKeypair, PublicKey, KEY_LEN};
-
-use crate::client::{
-    derive_device_identity, generate_device_keypair, parse_invite_token, ControlClient,
-    EnrollSession,
-};
-use crate::types::{ControlCallMeta, ControlOutcome, ControlTarget, EnrollState};
 
 static CONTROL_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static CONTROL_SESSION: Mutex<Option<ControlClient>> = Mutex::new(None);
@@ -51,18 +52,7 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 
 /// Maps a [`GridError`] to a stable machine-readable `error_kind` string for mobile UI handling.
 pub fn classify_error(err: &GridError) -> &'static str {
-    match err {
-        GridError::AuthFailed(_) => "auth_failed",
-        GridError::AuthRequired(_) => "auth_required",
-        GridError::HandshakeFailed(_) => "handshake_failed",
-        GridError::ConnectionFailed(_) | GridError::ConnectionClosed | GridError::Io(_) => {
-            "connection_failed"
-        }
-        GridError::Timeout { .. } => "timeout",
-        GridError::IncompatibleVersion(_) => "incompatible_version",
-        GridError::Config(_) => "invalid_input",
-        _ => "internal",
-    }
+    ControlErrorKind::from_grid_error(err).as_str()
 }
 
 #[derive(Serialize)]
@@ -78,6 +68,8 @@ struct ErrEnvelope<'a> {
     ok: bool,
     error_kind: &'a str,
     message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handover: Option<&'a HandoverUpdate>,
 }
 
 fn encode_ok<T: Serialize>(data: &T, meta: Option<&ControlCallMeta>) -> String {
@@ -86,25 +78,38 @@ fn encode_ok<T: Serialize>(data: &T, meta: Option<&ControlCallMeta>) -> String {
         data,
         meta,
     })
-    .unwrap_or_else(|e| encode_err("internal", &format!("serialization failed: {e}")))
+    .unwrap_or_else(|e| encode_err("internal", &format!("serialization failed: {e}"), None))
 }
 
-fn encode_outcome<T: Serialize>(res: Result<ControlOutcome<T>, GridError>) -> String {
+fn encode_outcome<T: Serialize>(res: ControlResult<ControlOutcome<T>>) -> String {
     match res {
         Ok(outcome) => encode_ok(&outcome.data, Some(&outcome.meta)),
-        Err(err) => encode_err(classify_error(&err), &err.to_string()),
+        Err(err) => encode_err(err.kind.as_str(), &err.message, err.handover.as_ref()),
     }
 }
 
-fn encode_err(error_kind: &str, message: &str) -> String {
+fn encode_err(error_kind: &str, message: &str, handover: Option<&HandoverUpdate>) -> String {
     serde_json::to_string(&ErrEnvelope {
         ok: false,
         error_kind,
         message,
+        handover,
     })
     .unwrap_or_else(|_| {
         r#"{"ok":false,"error_kind":"internal","message":"failed to encode error"}"#.to_string()
     })
+}
+
+/// Runs `f` inside [`catch_unwind`] so no panic crosses the JNI boundary.
+pub fn catch_json_panic(f: impl FnOnce() -> String) -> String {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(json) => json,
+        Err(_) => encode_err(
+            "internal",
+            "unexpected internal panic in control bridge",
+            None,
+        ),
+    }
 }
 
 fn current_client() -> Result<ControlClient, String> {
@@ -158,31 +163,52 @@ pub fn unlock_session_json(
     relay_url: Option<String>,
     private_bytes: Zeroizing<[u8; KEY_LEN]>,
 ) -> String {
-    let master_key = match PublicKey::from_hex(master_key_hex.trim()) {
-        Ok(pk) => pk,
-        Err(e) => return encode_err("invalid_input", &e.to_string()),
-    };
-    let node_key = match NodeKeypair::from_private_bytes(*private_bytes) {
-        Ok(kp) => kp,
-        Err(e) => return encode_err("invalid_input", &e.to_string()),
-    };
-    let target = ControlTarget {
-        lan_addr: lan_addr.and_then(opt_non_empty),
-        p2p_ticket: p2p_ticket.and_then(opt_non_empty),
-        master_key,
-        relay_url: relay_url.and_then(opt_non_empty),
-    };
-    let client = match ControlClient::new(target, node_key) {
-        Ok(c) => c,
-        Err(e) => return encode_err(classify_error(&e), &e.to_string()),
-    };
-    let identity = client.identity();
-    *CONTROL_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
-    encode_ok(&identity, None)
+    catch_json_panic(|| {
+        let master_key = match PublicKey::from_hex(master_key_hex.trim()) {
+            Ok(pk) => pk,
+            Err(e) => return encode_err("invalid_input", &e.to_string(), None),
+        };
+        let node_key = match NodeKeypair::from_private_bytes(*private_bytes) {
+            Ok(kp) => kp,
+            Err(e) => return encode_err("invalid_input", &e.to_string(), None),
+        };
+        let target = ControlTarget {
+            lan_addr: lan_addr.and_then(opt_non_empty),
+            p2p_ticket: p2p_ticket.and_then(opt_non_empty),
+            master_key,
+            relay_url: relay_url.and_then(opt_non_empty),
+        };
+        let client = match ControlClient::new(target, node_key) {
+            Ok(c) => c,
+            Err(e) => return encode_err(classify_error(&e), &e.to_string(), None),
+        };
+        let identity = client.identity();
+        let prev = CONTROL_SESSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(client);
+        if let Some(old) = prev {
+            if let Ok(rt) = runtime() {
+                rt.block_on(old.close_connection());
+            }
+        }
+        encode_ok(&identity, None)
+    })
 }
 
+/// Closes any cached connection and wipes the in-memory `ControlClient` immediately (D3).
 pub fn clear_session() {
-    *CONTROL_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let prev = CONTROL_SESSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(client) = prev {
+            if let Ok(rt) = runtime() {
+                rt.block_on(client.close_connection());
+            }
+        }
+    }));
 }
 
 pub fn update_target_json(
@@ -190,45 +216,54 @@ pub fn update_target_json(
     p2p_ticket: Option<String>,
     relay_url: Option<String>,
 ) -> String {
-    let client = match current_client() {
-        Ok(c) => c,
-        Err(msg) => return encode_err("not_unlocked", &msg),
-    };
-    match client.update_target_addresses(lan_addr, p2p_ticket, relay_url) {
-        Ok(()) => encode_ok(&serde_json::json!({ "updated": true }), None),
-        Err(e) => encode_err(classify_error(&e), &e.to_string()),
-    }
+    catch_json_panic(|| {
+        let client = match current_client() {
+            Ok(c) => c,
+            Err(msg) => return encode_err("not_unlocked", &msg, None),
+        };
+        match client.update_target_addresses(lan_addr, p2p_ticket, relay_url) {
+            Ok(()) => {
+                if let Ok(rt) = runtime() {
+                    rt.block_on(client.close_connection());
+                }
+                encode_ok(&serde_json::json!({ "updated": true }), None)
+            }
+            Err(e) => encode_err(classify_error(&e), &e.to_string(), None),
+        }
+    })
 }
 
 pub fn derive_identity_json(private_bytes: Zeroizing<[u8; KEY_LEN]>) -> String {
-    match derive_device_identity(&private_bytes) {
+    catch_json_panic(|| match derive_device_identity(&private_bytes) {
         Ok(id) => encode_ok(&id, None),
-        Err(e) => encode_err(classify_error(&e), &e.to_string()),
-    }
+        Err(e) => encode_err(classify_error(&e), &e.to_string(), None),
+    })
 }
 
 pub fn parse_invite_json(raw_token: &str) -> String {
-    match parse_invite_token(raw_token) {
+    catch_json_panic(|| match parse_invite_token(raw_token) {
         Ok(preview) => encode_ok(&preview, None),
-        Err(e) => encode_err(classify_error(&e), &e.to_string()),
-    }
+        Err(e) => encode_err(classify_error(&e), &e.to_string(), None),
+    })
 }
 
 fn run_with_client<T, F, Fut>(op: F) -> String
 where
     T: Serialize,
     F: FnOnce(ControlClient) -> Fut,
-    Fut: std::future::Future<Output = Result<ControlOutcome<T>, GridError>>,
+    Fut: std::future::Future<Output = ControlResult<ControlOutcome<T>>>,
 {
-    let client = match current_client() {
-        Ok(c) => c,
-        Err(msg) => return encode_err("not_unlocked", &msg),
-    };
-    let rt = match runtime() {
-        Ok(rt) => rt,
-        Err(msg) => return encode_err("internal", &msg),
-    };
-    encode_outcome(rt.block_on(op(client)))
+    catch_json_panic(|| {
+        let client = match current_client() {
+            Ok(c) => c,
+            Err(msg) => return encode_err("not_unlocked", &msg, None),
+        };
+        let rt = match runtime() {
+            Ok(rt) => rt,
+            Err(msg) => return encode_err("internal", &msg, None),
+        };
+        encode_outcome(rt.block_on(op(client)))
+    })
 }
 
 pub fn cluster_status_json() -> String {
@@ -240,11 +275,15 @@ pub fn list_workers_json() -> String {
 }
 
 pub fn cancel_task_json(task_id: &str) -> String {
-    let parsed = match Uuid::parse_str(task_id.trim()) {
-        Ok(id) => id,
-        Err(e) => return encode_err("invalid_input", &format!("invalid task_id UUID: {e}")),
-    };
-    run_with_client(|c| async move { c.cancel_task(parsed).await })
+    catch_json_panic(|| {
+        let parsed = match Uuid::parse_str(task_id.trim()) {
+            Ok(id) => id,
+            Err(e) => {
+                return encode_err("invalid_input", &format!("invalid task_id UUID: {e}"), None)
+            }
+        };
+        run_with_client(|c| async move { c.cancel_task(parsed).await })
+    })
 }
 
 pub fn create_invite_json(
@@ -253,13 +292,15 @@ pub fn create_invite_json(
     expires_in_secs: u64,
     require_approval: bool,
 ) -> String {
-    let roles = match parse_roles_csv(roles_csv) {
-        Ok(r) => r,
-        Err(msg) => return encode_err("invalid_input", &msg),
-    };
-    run_with_client(|c| async move {
-        c.create_invite(roles, max_uses, expires_in_secs, require_approval)
-            .await
+    catch_json_panic(|| {
+        let roles = match parse_roles_csv(roles_csv) {
+            Ok(r) => r,
+            Err(msg) => return encode_err("invalid_input", &msg, None),
+        };
+        run_with_client(|c| async move {
+            c.create_invite(roles, max_uses, expires_in_secs, require_approval)
+                .await
+        })
     })
 }
 
@@ -320,15 +361,23 @@ pub fn rename_member_json(target: &str, new_name: &str) -> String {
 }
 
 pub fn release_worker_id_json(worker_id: &str) -> String {
-    let parsed = match Uuid::parse_str(worker_id.trim()) {
-        Ok(id) => id,
-        Err(e) => return encode_err("invalid_input", &format!("invalid worker_id UUID: {e}")),
-    };
-    run_with_client(|c| async move {
-        let out = c.release_worker_id(parsed).await?;
-        Ok(ControlOutcome {
-            data: serde_json::json!({ "worker_id": out.data.to_string() }),
-            meta: out.meta,
+    catch_json_panic(|| {
+        let parsed = match Uuid::parse_str(worker_id.trim()) {
+            Ok(id) => id,
+            Err(e) => {
+                return encode_err(
+                    "invalid_input",
+                    &format!("invalid worker_id UUID: {e}"),
+                    None,
+                )
+            }
+        };
+        run_with_client(|c| async move {
+            let out = c.release_worker_id(parsed).await?;
+            Ok(ControlOutcome {
+                data: serde_json::json!({ "worker_id": out.data.to_string() }),
+                meta: out.meta,
+            })
         })
     })
 }
@@ -341,54 +390,65 @@ pub fn start_enroll_json(
     arch: String,
     relay_url: Option<String>,
 ) -> String {
-    if let Err(e) = parse_invite_token(&raw_invite) {
-        return encode_err(classify_error(&e), &e.to_string());
-    }
-    let node_key = match NodeKeypair::from_private_bytes(*private_bytes) {
-        Ok(kp) => kp,
-        Err(e) => return encode_err("invalid_input", &e.to_string()),
-    };
-    let rt = match runtime() {
-        Ok(rt) => rt,
-        Err(msg) => return encode_err("internal", &msg),
-    };
-    let mut guard = ENROLL_SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = guard.take() {
-        prev.cancel();
-    }
-    let session = EnrollSession::start(
-        rt.handle(),
-        raw_invite,
-        node_key,
-        device_name,
-        os,
-        arch,
-        relay_url.and_then(opt_non_empty),
-        classify_error,
-    );
-    let snap = session.snapshot();
-    *guard = Some(session);
-    encode_ok(&snap, None)
+    catch_json_panic(|| {
+        if let Err(e) = parse_invite_token(&raw_invite) {
+            return encode_err(classify_error(&e), &e.to_string(), None);
+        }
+        let node_key = match NodeKeypair::from_private_bytes(*private_bytes) {
+            Ok(kp) => kp,
+            Err(e) => return encode_err("invalid_input", &e.to_string(), None),
+        };
+        let rt = match runtime() {
+            Ok(rt) => rt,
+            Err(msg) => return encode_err("internal", &msg, None),
+        };
+        let mut guard = ENROLL_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.take() {
+            prev.cancel();
+        }
+        let session = EnrollSession::start(
+            rt.handle(),
+            raw_invite,
+            node_key,
+            device_name,
+            os,
+            arch,
+            relay_url.and_then(opt_non_empty),
+            classify_error,
+        );
+        let snap = session.snapshot();
+        *guard = Some(session);
+        encode_ok(&snap, None)
+    })
 }
 
 pub fn poll_enroll_json() -> String {
-    let snap = ENROLL_SESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(EnrollState::Idle, EnrollSession::snapshot);
-    encode_ok(&snap, None)
+    catch_json_panic(|| {
+        let snap = ENROLL_SESSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(EnrollState::Idle, EnrollSession::snapshot);
+        encode_ok(&snap, None)
+    })
 }
 
 pub fn cancel_enroll_json() -> String {
-    if let Some(session) = ENROLL_SESSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        session.cancel();
-    }
-    encode_ok(&EnrollState::Cancelled, None)
+    catch_json_panic(|| {
+        if let Some(session) = ENROLL_SESSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            session.cancel();
+        }
+        encode_ok(&EnrollState::Cancelled, None)
+    })
+}
+
+/// Helper used by tests to serialize a [`ControlError`] with the exact JNI error envelope.
+pub fn encode_control_error_for_testing(err: &ControlError) -> String {
+    encode_err(err.kind.as_str(), &err.message, err.handover.as_ref())
 }
 
 // ==============================================================================
@@ -445,6 +505,25 @@ fn to_jstring(env: &mut EnvUnowned<'_>, text: &str) -> jstring {
     with_jni_env(env, |e| e.new_string(text).map(JString::into_raw)).unwrap_or(std::ptr::null_mut())
 }
 
+fn jni_json_entry<'local>(
+    env: &mut EnvUnowned<'local>,
+    f: impl FnOnce(&mut EnvUnowned<'local>) -> Result<String, String>,
+) -> jstring {
+    let out = match catch_unwind(AssertUnwindSafe(|| f(env))) {
+        Ok(Ok(json)) => json,
+        Ok(Err(msg)) => encode_err("invalid_input", &msg, None),
+        Err(_) => encode_err(
+            "internal",
+            "unexpected internal panic in control bridge",
+            None,
+        ),
+    };
+    match catch_unwind(AssertUnwindSafe(|| to_jstring(env, &out))) {
+        Ok(ptr) => ptr,
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 // ==============================================================================
 // JNI exports: com.oxideswarm.control.bridge.OxideControlBridge
 // ==============================================================================
@@ -458,14 +537,19 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jbyteArray {
-    let Ok(generated) = generate_device_keypair() else {
-        return std::ptr::null_mut();
-    };
-    with_jni_env(&mut env, |e| {
-        e.byte_array_from_slice(&*generated.private_bytes)
-            .map(JByteArray::into_raw)
-    })
-    .unwrap_or(std::ptr::null_mut())
+    match catch_unwind(AssertUnwindSafe(|| {
+        let Ok(generated) = generate_device_keypair() else {
+            return std::ptr::null_mut();
+        };
+        with_jni_env(&mut env, |e| {
+            e.byte_array_from_slice(&*generated.private_bytes)
+                .map(JByteArray::into_raw)
+        })
+        .unwrap_or(std::ptr::null_mut())
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -478,11 +562,10 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     _class: JClass<'local>,
     private_key_bytes: JByteArray<'local>,
 ) -> jstring {
-    let out = match jbytes_to_key32(&mut env, &private_key_bytes) {
-        Ok(key) => derive_identity_json(key),
-        Err(msg) => encode_err("invalid_input", &msg),
-    };
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |e| {
+        let key = jbytes_to_key32(e, &private_key_bytes)?;
+        Ok(derive_identity_json(key))
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -499,16 +582,14 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     relay_url: JString<'local>,
     private_key_bytes: JByteArray<'local>,
 ) -> jstring {
-    let out = (|| -> Result<String, String> {
-        let lan = jstring_to_opt(&mut env, &lan_addr)?;
-        let ticket = jstring_to_opt(&mut env, &p2p_ticket)?;
-        let mk = jstring_to_req(&mut env, &master_key_hex, "master_key_hex")?;
-        let relay = jstring_to_opt(&mut env, &relay_url)?;
-        let key = jbytes_to_key32(&mut env, &private_key_bytes)?;
+    jni_json_entry(&mut env, |e| {
+        let lan = jstring_to_opt(e, &lan_addr)?;
+        let ticket = jstring_to_opt(e, &p2p_ticket)?;
+        let mk = jstring_to_req(e, &master_key_hex, "master_key_hex")?;
+        let relay = jstring_to_opt(e, &relay_url)?;
+        let key = jbytes_to_key32(e, &private_key_bytes)?;
         Ok(unlock_session_json(lan, ticket, &mk, relay, key))
-    })()
-    .unwrap_or_else(|msg| encode_err("invalid_input", &msg));
-    to_jstring(&mut env, &out)
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -520,8 +601,10 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    clear_session();
-    JNI_TRUE
+    match catch_unwind(AssertUnwindSafe(clear_session)) {
+        Ok(()) => JNI_TRUE,
+        Err(_) => JNI_FALSE,
+    }
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -536,14 +619,12 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     p2p_ticket: JString<'local>,
     relay_url: JString<'local>,
 ) -> jstring {
-    let out = (|| -> Result<String, String> {
-        let lan = jstring_to_opt(&mut env, &lan_addr)?;
-        let ticket = jstring_to_opt(&mut env, &p2p_ticket)?;
-        let relay = jstring_to_opt(&mut env, &relay_url)?;
+    jni_json_entry(&mut env, |e| {
+        let lan = jstring_to_opt(e, &lan_addr)?;
+        let ticket = jstring_to_opt(e, &p2p_ticket)?;
+        let relay = jstring_to_opt(e, &relay_url)?;
         Ok(update_target_json(lan, ticket, relay))
-    })()
-    .unwrap_or_else(|msg| encode_err("invalid_input", &msg));
-    to_jstring(&mut env, &out)
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -555,8 +636,7 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let out = cluster_status_json();
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |_| Ok(cluster_status_json()))
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -568,8 +648,7 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let out = list_workers_json();
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |_| Ok(list_workers_json()))
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -582,11 +661,10 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     _class: JClass<'local>,
     task_id: JString<'local>,
 ) -> jstring {
-    let out = match jstring_to_req(&mut env, &task_id, "task_id") {
-        Ok(id) => cancel_task_json(&id),
-        Err(msg) => encode_err("invalid_input", &msg),
-    };
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |e| {
+        let id = jstring_to_req(e, &task_id, "task_id")?;
+        Ok(cancel_task_json(&id))
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -602,8 +680,8 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     expires_in_secs: jlong,
     require_approval: jboolean,
 ) -> jstring {
-    let out = (|| -> Result<String, String> {
-        let roles = jstring_to_req(&mut env, &roles_csv, "roles_csv")?;
+    jni_json_entry(&mut env, |e| {
+        let roles = jstring_to_req(e, &roles_csv, "roles_csv")?;
         if max_uses <= 0 {
             return Err("max_uses must be >= 1".into());
         }
@@ -616,9 +694,7 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
             expires_in_secs as u64,
             require_approval,
         ))
-    })()
-    .unwrap_or_else(|msg| encode_err("invalid_input", &msg));
-    to_jstring(&mut env, &out)
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -630,8 +706,7 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let out = list_invites_json();
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |_| Ok(list_invites_json()))
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -644,11 +719,10 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     _class: JClass<'local>,
     invite_id: JString<'local>,
 ) -> jstring {
-    let out = match jstring_to_req(&mut env, &invite_id, "invite_id") {
-        Ok(id) => revoke_invite_json(&id),
-        Err(msg) => encode_err("invalid_input", &msg),
-    };
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |e| {
+        let id = jstring_to_req(e, &invite_id, "invite_id")?;
+        Ok(revoke_invite_json(&id))
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -660,8 +734,7 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let out = list_pending_enrollments_json();
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |_| Ok(list_pending_enrollments_json()))
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -676,14 +749,12 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     pairing_code: JString<'local>,
     master_fingerprint: JString<'local>,
 ) -> jstring {
-    let out = (|| -> Result<String, String> {
-        let pid = jstring_to_req(&mut env, &pending_id, "pending_id")?;
-        let code = jstring_to_req(&mut env, &pairing_code, "pairing_code")?;
-        let fp = jstring_to_opt(&mut env, &master_fingerprint)?;
+    jni_json_entry(&mut env, |e| {
+        let pid = jstring_to_req(e, &pending_id, "pending_id")?;
+        let code = jstring_to_req(e, &pairing_code, "pairing_code")?;
+        let fp = jstring_to_opt(e, &master_fingerprint)?;
         Ok(approve_enrollment_json(&pid, &code, fp.as_deref()))
-    })()
-    .unwrap_or_else(|msg| encode_err("invalid_input", &msg));
-    to_jstring(&mut env, &out)
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -696,11 +767,10 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     _class: JClass<'local>,
     pending_id: JString<'local>,
 ) -> jstring {
-    let out = match jstring_to_req(&mut env, &pending_id, "pending_id") {
-        Ok(pid) => reject_enrollment_json(&pid),
-        Err(msg) => encode_err("invalid_input", &msg),
-    };
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |e| {
+        let pid = jstring_to_req(e, &pending_id, "pending_id")?;
+        Ok(reject_enrollment_json(&pid))
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -712,8 +782,7 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let out = list_members_json();
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |_| Ok(list_members_json()))
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -726,11 +795,10 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     _class: JClass<'local>,
     target: JString<'local>,
 ) -> jstring {
-    let out = match jstring_to_req(&mut env, &target, "target") {
-        Ok(t) => revoke_member_json(&t),
-        Err(msg) => encode_err("invalid_input", &msg),
-    };
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |e| {
+        let t = jstring_to_req(e, &target, "target")?;
+        Ok(revoke_member_json(&t))
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -744,13 +812,11 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     target: JString<'local>,
     new_name: JString<'local>,
 ) -> jstring {
-    let out = (|| -> Result<String, String> {
-        let t = jstring_to_req(&mut env, &target, "target")?;
-        let n = jstring_to_req(&mut env, &new_name, "new_name")?;
+    jni_json_entry(&mut env, |e| {
+        let t = jstring_to_req(e, &target, "target")?;
+        let n = jstring_to_req(e, &new_name, "new_name")?;
         Ok(rename_member_json(&t, &n))
-    })()
-    .unwrap_or_else(|msg| encode_err("invalid_input", &msg));
-    to_jstring(&mut env, &out)
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -763,11 +829,10 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     _class: JClass<'local>,
     worker_id: JString<'local>,
 ) -> jstring {
-    let out = match jstring_to_req(&mut env, &worker_id, "worker_id") {
-        Ok(id) => release_worker_id_json(&id),
-        Err(msg) => encode_err("invalid_input", &msg),
-    };
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |e| {
+        let id = jstring_to_req(e, &worker_id, "worker_id")?;
+        Ok(release_worker_id_json(&id))
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -780,11 +845,10 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     _class: JClass<'local>,
     invite_token: JString<'local>,
 ) -> jstring {
-    let out = match jstring_to_req(&mut env, &invite_token, "invite_token") {
-        Ok(tok) => parse_invite_json(&tok),
-        Err(msg) => encode_err("invalid_input", &msg),
-    };
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |e| {
+        let tok = jstring_to_req(e, &invite_token, "invite_token")?;
+        Ok(parse_invite_json(&tok))
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -802,17 +866,15 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     arch: JString<'local>,
     relay_url: JString<'local>,
 ) -> jstring {
-    let out = (|| -> Result<String, String> {
-        let tok = jstring_to_req(&mut env, &invite_token, "invite_token")?;
-        let key = jbytes_to_key32(&mut env, &private_key_bytes)?;
-        let name = jstring_to_req(&mut env, &device_name, "device_name")?;
-        let os_s = jstring_to_opt(&mut env, &os)?.unwrap_or_else(|| "android".into());
-        let arch_s = jstring_to_opt(&mut env, &arch)?.unwrap_or_else(|| "aarch64".into());
-        let relay = jstring_to_opt(&mut env, &relay_url)?;
+    jni_json_entry(&mut env, |e| {
+        let tok = jstring_to_req(e, &invite_token, "invite_token")?;
+        let key = jbytes_to_key32(e, &private_key_bytes)?;
+        let name = jstring_to_req(e, &device_name, "device_name")?;
+        let os_s = jstring_to_opt(e, &os)?.unwrap_or_else(|| "android".into());
+        let arch_s = jstring_to_opt(e, &arch)?.unwrap_or_else(|| "aarch64".into());
+        let relay = jstring_to_opt(e, &relay_url)?;
         Ok(start_enroll_json(tok, key, name, os_s, arch_s, relay))
-    })()
-    .unwrap_or_else(|msg| encode_err("invalid_input", &msg));
-    to_jstring(&mut env, &out)
+    })
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -824,8 +886,7 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let out = poll_enroll_json();
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |_| Ok(poll_enroll_json()))
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
@@ -837,8 +898,7 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    let out = cancel_enroll_json();
-    to_jstring(&mut env, &out)
+    jni_json_entry(&mut env, |_| Ok(cancel_enroll_json()))
 }
 
 #[cfg(test)]
@@ -846,21 +906,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jni_json_helpers_reject_locked_session_and_validate_inputs() {
+    fn jni_json_helpers_catch_panics_reject_locked_session_and_encode_handover_on_error() {
         clear_session();
         let locked: serde_json::Value = serde_json::from_str(&cluster_status_json()).unwrap();
         assert_eq!(locked["ok"], false);
         assert_eq!(locked["error_kind"], "not_unlocked");
 
-        let bad_uuid: serde_json::Value =
-            serde_json::from_str(&cancel_task_json("not-a-uuid")).unwrap();
-        assert_eq!(bad_uuid["ok"], false);
-        assert_eq!(bad_uuid["error_kind"], "invalid_input");
+        let panic_out: serde_json::Value =
+            serde_json::from_str(&catch_json_panic(|| panic!("boom"))).unwrap();
+        assert_eq!(panic_out["ok"], false);
+        assert_eq!(panic_out["error_kind"], "internal");
 
-        let bad_roles: serde_json::Value =
-            serde_json::from_str(&create_invite_json("superuser", 1, 60, true)).unwrap();
-        assert_eq!(bad_roles["ok"], false);
-        assert_eq!(bad_roles["error_kind"], "invalid_input");
+        let err = ControlError::refused(
+            "only admin members can list members",
+            Some(HandoverUpdate {
+                old_master_addr: "127.0.0.1:8088".into(),
+                new_master_addr: "127.0.0.1:8099".into(),
+                epoch: 3,
+                all_addrs: vec!["127.0.0.1:8099".into()],
+            }),
+        );
+        let env: serde_json::Value =
+            serde_json::from_str(&encode_control_error_for_testing(&err)).unwrap();
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error_kind"], "refused");
+        assert_eq!(env["handover"]["new_master_addr"], "127.0.0.1:8099");
+        assert_eq!(env["handover"]["epoch"], 3);
 
         let gen = generate_device_keypair().unwrap();
         let derived: serde_json::Value =

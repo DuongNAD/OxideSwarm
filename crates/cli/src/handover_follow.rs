@@ -13,7 +13,7 @@ use rusty_grid_master::server::{AuthMode, ServerConfig};
 use rusty_grid_master::{SignpostConfig, SignpostServer};
 use rusty_grid_worker::{MasterHandoverCallback, MasterHandoverEvent};
 
-pub use oxidecontrol::handover::{
+pub use rusty_grid_control::handover::{
     reset_client_follow_state_for_testing, set_default_client_handover_callback,
     with_client_handover_callback, ClientHandoverCallback, ClientHandoverEvent,
 };

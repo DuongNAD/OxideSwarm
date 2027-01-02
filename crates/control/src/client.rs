@@ -1,9 +1,12 @@
 //! High-level control client and D3/D5 device identity & pairing flows (design 0130).
 //!
-//! Uses [`crate::connect::connect_control_target`] so all operations share the exact same
-//! LAN-first / P2P-fallback, pinned-key Noise `IK` handshake, and authenticated handover follow
-//! logic as `rusty_grid_cli`.
+//! Uses [`crate::connect::connect_control_target_with_preference`] so all operations share the
+//! exact same raced LAN/P2P, pinned-key Noise `IK` handshake, and authenticated handover follow
+//! logic as `rusty_grid_cli`, while keeping one persistent connection open across sequential
+//! requests (closed after 60 s idle or on session clear; read-only calls retry once on disconnect,
+//! mutating calls never retry).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,23 +21,28 @@ use rusty_grid_core::noise_auth::{
     MemberRole, NodeKeypair, RedactedString, KEY_LEN,
 };
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse, EndpointRole, MessageTransport};
+use rusty_grid_core::transport::GridStream;
 use rusty_grid_core::TaskId;
 
 use crate::connect::{
-    connect_control_target, open_raw_master_stream_with_options, resolve_client_wire_codec,
-    AUTH_TIMEOUT,
+    connect_control_target_with_preference, open_raw_master_stream_with_options,
+    resolve_client_wire_codec, AUTH_TIMEOUT, DEFAULT_LAN_HEAD_START,
 };
 use crate::handover::{ClientHandoverCallback, ClientHandoverEvent};
 use crate::invite::InviteToken;
 use crate::types::{
     normalize_approval_code, ApprovedMember, CancelTaskOutcome, ClusterSummary, ConnectionKind,
-    ControlCallMeta, ControlOutcome, ControlTarget, CreatedInvite, DeviceIdentity, EnrollState,
-    EnrolledResult, GeneratedKeypair, InviteItem, MemberItem, PairingPromptInfo,
-    ParsedInvitePreview, PendingRequestItem, RenameOutcome, RevokeOutcome, WorkerInfoData,
+    ControlCallMeta, ControlError, ControlErrorKind, ControlOutcome, ControlResult, ControlTarget,
+    CreatedInvite, DeviceIdentity, EnrollState, EnrolledResult, GeneratedKeypair, HandoverUpdate,
+    InviteItem, MemberItem, PairingPromptInfo, ParsedInvitePreview, PendingRequestItem,
+    RenameOutcome, RevokeOutcome, WorkerInfoData,
 };
 
 /// Maximum wait for a single RPC reply after the connection and `Hello` check succeed.
 pub const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Idle duration after which a cached control connection is closed automatically (design 0130 D4).
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum wait for a pending enrollment approval (matches master 10 min pending TTL + slack).
 const ENROLL_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -86,11 +94,32 @@ pub fn parse_invite_token(raw_token: &str) -> GridResult<ParsedInvitePreview> {
     })
 }
 
+struct CachedConnection {
+    transport: MessageTransport<GridStream>,
+    via: ConnectionKind,
+    connected_addr: String,
+    last_used: tokio::time::Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RpcSafety {
+    ReadOnly,
+    Mutating,
+}
+
 /// Authenticated control client for the owner's device (design 0130 D4).
+///
+/// Keeps one authenticated connection open across sequential requests, racing P2P beside LAN after
+/// a ~1 s head start and remembering the winning route until it fails or targets change.
 #[derive(Clone)]
 pub struct ControlClient {
     target: Arc<Mutex<ControlTarget>>,
+    preferred_route: Arc<Mutex<Option<ConnectionKind>>>,
+    conn: Arc<tokio::sync::Mutex<Option<CachedConnection>>>,
+    idle_gen: Arc<AtomicU64>,
     node_key: NodeKeypair,
+    lan_head_start: Duration,
+    idle_timeout: Duration,
     on_handover: Option<ClientHandoverCallback>,
 }
 
@@ -98,6 +127,7 @@ impl std::fmt::Debug for ControlClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ControlClient")
             .field("target", &self.target())
+            .field("preferred_route", &self.preferred_route())
             .field("member_id", &self.node_key.member_id())
             .finish()
     }
@@ -121,7 +151,12 @@ impl ControlClient {
         }
         Ok(Self {
             target: Arc::new(Mutex::new(target)),
+            preferred_route: Arc::new(Mutex::new(None)),
+            conn: Arc::new(tokio::sync::Mutex::new(None)),
+            idle_gen: Arc::new(AtomicU64::new(0)),
             node_key,
+            lan_head_start: DEFAULT_LAN_HEAD_START,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
             on_handover: None,
         })
     }
@@ -130,6 +165,18 @@ impl ControlClient {
     /// address (design 0127 D6).
     pub fn with_handover_callback(mut self, callback: ClientHandoverCallback) -> Self {
         self.on_handover = Some(callback);
+        self
+    }
+
+    /// Overrides the LAN head start before racing P2P concurrently (default: 1 s).
+    pub fn with_lan_head_start(mut self, head_start: Duration) -> Self {
+        self.lan_head_start = head_start;
+        self
+    }
+
+    /// Overrides the idle timeout after which a cached connection closes (default: 60 s).
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
         self
     }
 
@@ -142,8 +189,24 @@ impl ControlClient {
             .clone()
     }
 
+    /// Returns the remembered transport route that last succeeded, if any.
+    pub fn preferred_route(&self) -> Option<ConnectionKind> {
+        *self
+            .preferred_route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Closes any cached persistent connection immediately (e.g. when locking the app or changing
+    /// targets).
+    pub async fn close_connection(&self) {
+        self.idle_gen.fetch_add(1, Ordering::SeqCst);
+        let mut slot = self.conn.lock().await;
+        *slot = None;
+    }
+
     /// Replaces the mutable LAN address, P2P ticket, and/or relay URL while keeping the pinned
-    /// `master_key`.
+    /// `master_key`. Forgets the remembered route and drops any cached connection.
     pub fn update_target_addresses(
         &self,
         lan_addr: Option<String>,
@@ -157,10 +220,20 @@ impl ControlClient {
                 "target must keep at least a LAN address or a P2P ticket".into(),
             ));
         }
-        let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
-        guard.lan_addr = lan_addr.filter(|s| !s.trim().is_empty());
-        guard.p2p_ticket = p2p_ticket.filter(|s| !s.trim().is_empty());
-        guard.relay_url = relay_url.filter(|s| !s.trim().is_empty());
+        {
+            let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            guard.lan_addr = lan_addr.filter(|s| !s.trim().is_empty());
+            guard.p2p_ticket = p2p_ticket.filter(|s| !s.trim().is_empty());
+            guard.relay_url = relay_url.filter(|s| !s.trim().is_empty());
+        }
+        *self
+            .preferred_route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.idle_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.conn.try_lock() {
+            *slot = None;
+        }
         Ok(())
     }
 
@@ -173,93 +246,234 @@ impl ControlClient {
         }
     }
 
+    fn schedule_idle_close(&self, generation: u64) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let conn_weak = Arc::downgrade(&self.conn);
+            let gen_weak = Arc::downgrade(&self.idle_gen);
+            let idle_timeout = self.idle_timeout;
+            handle.spawn(async move {
+                tokio::time::sleep(idle_timeout).await;
+                let (Some(conn_arc), Some(gen_arc)) = (conn_weak.upgrade(), gen_weak.upgrade())
+                else {
+                    return;
+                };
+                if gen_arc.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let mut slot = conn_arc.lock().await;
+                if gen_arc.load(Ordering::SeqCst) == generation {
+                    if let Some(ref cached) = *slot {
+                        if cached.last_used.elapsed() >= idle_timeout {
+                            *slot = None;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn apply_handover(&self, handover: &HandoverUpdate) {
+        {
+            let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            guard.lan_addr = Some(handover.new_master_addr.clone());
+        }
+        if let Some(ref cb) = self.on_handover {
+            let ev = ClientHandoverEvent {
+                old_master_addr: handover.old_master_addr.clone(),
+                new_master_addr: handover.new_master_addr.clone(),
+                epoch: handover.epoch,
+                all_addrs: handover.all_addrs.clone(),
+            };
+            (cb.0)(&ev);
+        }
+    }
+
+    async fn ensure_connected(
+        &self,
+        slot: &mut Option<CachedConnection>,
+    ) -> ControlResult<(bool, Option<HandoverUpdate>)> {
+        if let Some(ref cached) = *slot {
+            if cached.last_used.elapsed() < self.idle_timeout {
+                return Ok((true, None));
+            }
+            *slot = None;
+        }
+        let target = self.target();
+        let preferred = self.preferred_route();
+        let (transport, meta) = match connect_control_target_with_preference(
+            &target,
+            &self.node_key,
+            preferred,
+            self.lan_head_start,
+        )
+        .await
+        {
+            Ok(ok) => ok,
+            Err(err) => {
+                *self
+                    .preferred_route
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(ControlError::from(err));
+            }
+        };
+        *self
+            .preferred_route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(meta.via);
+        if let Some(ref ho) = meta.handover {
+            self.apply_handover(ho);
+        }
+        *slot = Some(CachedConnection {
+            transport,
+            via: meta.via,
+            connected_addr: meta.connected_addr,
+            last_used: tokio::time::Instant::now(),
+        });
+        Ok((false, meta.handover))
+    }
+
     async fn rpc<T>(
         &self,
+        safety: RpcSafety,
         msg: &ClientMessage,
         parse: impl FnOnce(ClientResponse, &ControlCallMeta) -> GridResult<T>,
-    ) -> GridResult<ControlOutcome<T>> {
-        let target = self.target();
-        let (mut transport, meta) = connect_control_target(&target, &self.node_key).await?;
+    ) -> ControlResult<ControlOutcome<T>> {
+        let mut slot = self.conn.lock().await;
+        let mut parse_opt = Some(parse);
 
-        if let Some(ref handover) = meta.handover {
-            {
-                let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
-                guard.lan_addr = Some(handover.new_master_addr.clone());
-            }
-            if let Some(ref cb) = self.on_handover {
-                let ev = ClientHandoverEvent {
-                    old_master_addr: handover.old_master_addr.clone(),
-                    new_master_addr: handover.new_master_addr.clone(),
-                    epoch: handover.epoch,
-                    all_addrs: handover.all_addrs.clone(),
-                };
-                (cb.0)(&ev);
+        for attempt in 0..=1u8 {
+            let (reused, connect_handover) = self.ensure_connected(&mut slot).await?;
+            let cached = slot.as_mut().expect("connection ensured");
+            let meta = ControlCallMeta {
+                via: cached.via,
+                connected_addr: cached.connected_addr.clone(),
+                handover: connect_handover.clone(),
+            };
+
+            let io_res = tokio::time::timeout(CONTROL_RPC_TIMEOUT, async {
+                cached.transport.send_msg(msg).await?;
+                cached.transport.recv_msg::<ClientResponse>().await
+            })
+            .await;
+
+            match io_res {
+                Ok(Ok(Some(reply))) => {
+                    cached.last_used = tokio::time::Instant::now();
+                    let gen_id = self.idle_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.schedule_idle_close(gen_id);
+
+                    if let ClientResponse::Error { message } = reply {
+                        return Err(ControlError::refused(message, connect_handover));
+                    }
+                    let parser = parse_opt.take().expect("parse invoked once");
+                    let data = parser(reply, &meta)
+                        .map_err(|e| ControlError::from(e).with_handover(connect_handover))?;
+                    return Ok(ControlOutcome { data, meta });
+                }
+                Ok(Ok(None)) => {
+                    *slot = None;
+                    if reused && safety == RpcSafety::ReadOnly && attempt == 0 {
+                        continue;
+                    }
+                    *self
+                        .preferred_route
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    return Err(ControlError::new(
+                        ControlErrorKind::ConnectionFailed,
+                        "connection closed by master before reply arrived",
+                    )
+                    .with_handover(connect_handover));
+                }
+                Ok(Err(proto_err)) => {
+                    *slot = None;
+                    if reused && safety == RpcSafety::ReadOnly && attempt == 0 {
+                        continue;
+                    }
+                    *self
+                        .preferred_route
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    let grid_err = GridError::from(proto_err);
+                    return Err(ControlError::from(grid_err).with_handover(connect_handover));
+                }
+                Err(_) => {
+                    *slot = None;
+                    if reused && safety == RpcSafety::ReadOnly && attempt == 0 {
+                        continue;
+                    }
+                    *self
+                        .preferred_route
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    return Err(ControlError::new(
+                        ControlErrorKind::Timeout,
+                        format!(
+                            "control request timed out after {}s",
+                            CONTROL_RPC_TIMEOUT.as_secs()
+                        ),
+                    )
+                    .with_handover(connect_handover));
+                }
             }
         }
-
-        let reply = tokio::time::timeout(CONTROL_RPC_TIMEOUT, async {
-            transport.send_msg(msg).await?;
-            transport.recv_msg::<ClientResponse>().await
-        })
-        .await
-        .map_err(|_| GridError::Timeout {
-            operation: "control_rpc".into(),
-            duration_secs: CONTROL_RPC_TIMEOUT.as_secs(),
-        })??
-        .ok_or(GridError::ConnectionClosed)?;
-
-        if let ClientResponse::Error { message } = reply {
-            return Err(GridError::Config(message));
-        }
-        let data = parse(reply, &meta)?;
-        Ok(ControlOutcome { data, meta })
+        unreachable!("loop returns on attempt 1")
     }
 
     /// Fetches overall cluster task counts and connected worker snapshots (design 0130 D4).
-    pub async fn cluster_status(&self) -> GridResult<ControlOutcome<ClusterSummary>> {
-        self.rpc(&ClientMessage::ClusterStatus, |resp, _| match resp {
-            ClientResponse::ClusterStatus {
-                total_tasks,
-                pending_tasks,
-                running_tasks,
-                completed_tasks,
-                failed_tasks,
-                cancelled_tasks,
-                active_bytes,
-                max_active_bytes,
-                store_error,
-                workers,
-            } => Ok(ClusterSummary {
-                total_tasks,
-                pending_tasks,
-                running_tasks,
-                completed_tasks,
-                failed_tasks,
-                cancelled_tasks,
-                active_bytes,
-                max_active_bytes,
-                store_error,
-                workers: workers.into_iter().map(WorkerInfoData::from).collect(),
-            }),
-            other => Err(GridError::UnexpectedMessage {
-                expected: "ClusterStatus".into(),
-                actual: format!("{other:?}"),
-            }),
-        })
+    pub async fn cluster_status(&self) -> ControlResult<ControlOutcome<ClusterSummary>> {
+        self.rpc(
+            RpcSafety::ReadOnly,
+            &ClientMessage::ClusterStatus,
+            |resp, _| match resp {
+                ClientResponse::ClusterStatus {
+                    total_tasks,
+                    pending_tasks,
+                    running_tasks,
+                    completed_tasks,
+                    failed_tasks,
+                    cancelled_tasks,
+                    active_bytes,
+                    max_active_bytes,
+                    store_error,
+                    workers,
+                } => Ok(ClusterSummary {
+                    total_tasks,
+                    pending_tasks,
+                    running_tasks,
+                    completed_tasks,
+                    failed_tasks,
+                    cancelled_tasks,
+                    active_bytes,
+                    max_active_bytes,
+                    store_error,
+                    workers: workers.into_iter().map(WorkerInfoData::from).collect(),
+                }),
+                other => Err(GridError::UnexpectedMessage {
+                    expected: "ClusterStatus".into(),
+                    actual: format!("{other:?}"),
+                }),
+            },
+        )
         .await
     }
 
     /// Lists connected workers (design 0130 D4).
-    pub async fn list_workers(&self) -> GridResult<ControlOutcome<Vec<WorkerInfoData>>> {
-        self.rpc(&ClientMessage::ListWorkers, |resp, _| match resp {
-            ClientResponse::WorkerList { workers } => {
-                Ok(workers.into_iter().map(WorkerInfoData::from).collect())
-            }
-            other => Err(GridError::UnexpectedMessage {
-                expected: "WorkerList".into(),
-                actual: format!("{other:?}"),
-            }),
-        })
+    pub async fn list_workers(&self) -> ControlResult<ControlOutcome<Vec<WorkerInfoData>>> {
+        self.rpc(
+            RpcSafety::ReadOnly,
+            &ClientMessage::ListWorkers,
+            |resp, _| match resp {
+                ClientResponse::WorkerList { workers } => {
+                    Ok(workers.into_iter().map(WorkerInfoData::from).collect())
+                }
+                other => Err(GridError::UnexpectedMessage {
+                    expected: "WorkerList".into(),
+                    actual: format!("{other:?}"),
+                }),
+            },
+        )
         .await
     }
 
@@ -267,8 +481,9 @@ impl ControlClient {
     pub async fn cancel_task(
         &self,
         task_id: Uuid,
-    ) -> GridResult<ControlOutcome<CancelTaskOutcome>> {
+    ) -> ControlResult<ControlOutcome<CancelTaskOutcome>> {
         self.rpc(
+            RpcSafety::Mutating,
             &ClientMessage::CancelTask {
                 task_id: TaskId::from_uuid(task_id),
             },
@@ -293,9 +508,10 @@ impl ControlClient {
         max_uses: u32,
         expires_in_secs: u64,
         require_approval: bool,
-    ) -> GridResult<ControlOutcome<CreatedInvite>> {
+    ) -> ControlResult<ControlOutcome<CreatedInvite>> {
         let target_snapshot = self.target();
         self.rpc(
+            RpcSafety::Mutating,
             &ClientMessage::CreateInvite {
                 roles,
                 max_uses,
@@ -351,26 +567,34 @@ impl ControlClient {
     }
 
     /// Lists all active and revoked invites (D4).
-    pub async fn list_invites(&self) -> GridResult<ControlOutcome<Vec<InviteItem>>> {
-        self.rpc(&ClientMessage::ListInvites, |resp, _| match resp {
-            ClientResponse::InvitesList { invites } => {
-                Ok(invites.into_iter().map(InviteItem::from).collect())
-            }
-            other => Err(GridError::UnexpectedMessage {
-                expected: "InvitesList".into(),
-                actual: format!("{other:?}"),
-            }),
-        })
+    pub async fn list_invites(&self) -> ControlResult<ControlOutcome<Vec<InviteItem>>> {
+        self.rpc(
+            RpcSafety::ReadOnly,
+            &ClientMessage::ListInvites,
+            |resp, _| match resp {
+                ClientResponse::InvitesList { invites } => {
+                    Ok(invites.into_iter().map(InviteItem::from).collect())
+                }
+                other => Err(GridError::UnexpectedMessage {
+                    expected: "InvitesList".into(),
+                    actual: format!("{other:?}"),
+                }),
+            },
+        )
         .await
     }
 
     /// Revokes an invite by ID or unique prefix (D4).
-    pub async fn revoke_invite(&self, invite_id: &str) -> GridResult<ControlOutcome<String>> {
+    pub async fn revoke_invite(&self, invite_id: &str) -> ControlResult<ControlOutcome<String>> {
         let trimmed = invite_id.trim();
         if trimmed.is_empty() {
-            return Err(GridError::Config("invite_id cannot be empty".into()));
+            return Err(ControlError::new(
+                ControlErrorKind::InvalidInput,
+                "invite_id cannot be empty",
+            ));
         }
         self.rpc(
+            RpcSafety::Mutating,
             &ClientMessage::RevokeInvite {
                 invite_id: trimmed.to_string(),
             },
@@ -388,8 +612,9 @@ impl ControlClient {
     /// Lists pending enrollment requests waiting for approval (D4).
     pub async fn list_pending_enrollments(
         &self,
-    ) -> GridResult<ControlOutcome<Vec<PendingRequestItem>>> {
+    ) -> ControlResult<ControlOutcome<Vec<PendingRequestItem>>> {
         self.rpc(
+            RpcSafety::ReadOnly,
             &ClientMessage::ListPendingEnrollments,
             |resp, _| match resp {
                 ClientResponse::PendingEnrollmentsList { pending } => {
@@ -405,18 +630,24 @@ impl ControlClient {
     }
 
     /// Approves a pending enrollment request after verifying the 6-digit pairing code (D4).
+    ///
+    /// Mutating RPC: never retried automatically on disconnect.
     pub async fn approve_enrollment(
         &self,
         pending_id: &str,
         pairing_code: &str,
         expected_master_fingerprint: Option<&str>,
-    ) -> GridResult<ControlOutcome<ApprovedMember>> {
+    ) -> ControlResult<ControlOutcome<ApprovedMember>> {
         let pid = pending_id.trim();
         if pid.is_empty() {
-            return Err(GridError::Config("pending_id cannot be empty".into()));
+            return Err(ControlError::new(
+                ControlErrorKind::InvalidInput,
+                "pending_id cannot be empty",
+            ));
         }
         let wire_code = normalize_approval_code(pairing_code, expected_master_fingerprint)?;
         self.rpc(
+            RpcSafety::Mutating,
             &ClientMessage::ApproveEnrollment {
                 pending_id: pid.to_string(),
                 pairing_code: RedactedString(wire_code),
@@ -443,12 +674,19 @@ impl ControlClient {
     }
 
     /// Rejects a pending enrollment request (D4).
-    pub async fn reject_enrollment(&self, pending_id: &str) -> GridResult<ControlOutcome<String>> {
+    pub async fn reject_enrollment(
+        &self,
+        pending_id: &str,
+    ) -> ControlResult<ControlOutcome<String>> {
         let pid = pending_id.trim();
         if pid.is_empty() {
-            return Err(GridError::Config("pending_id cannot be empty".into()));
+            return Err(ControlError::new(
+                ControlErrorKind::InvalidInput,
+                "pending_id cannot be empty",
+            ));
         }
         self.rpc(
+            RpcSafety::Mutating,
             &ClientMessage::RejectEnrollment {
                 pending_id: pid.to_string(),
             },
@@ -464,26 +702,37 @@ impl ControlClient {
     }
 
     /// Lists enrolled cluster members (D4).
-    pub async fn list_members(&self) -> GridResult<ControlOutcome<Vec<MemberItem>>> {
-        self.rpc(&ClientMessage::ListMembers, |resp, _| match resp {
-            ClientResponse::MembersList { members } => {
-                Ok(members.into_iter().map(MemberItem::from).collect())
-            }
-            other => Err(GridError::UnexpectedMessage {
-                expected: "MembersList".into(),
-                actual: format!("{other:?}"),
-            }),
-        })
+    pub async fn list_members(&self) -> ControlResult<ControlOutcome<Vec<MemberItem>>> {
+        self.rpc(
+            RpcSafety::ReadOnly,
+            &ClientMessage::ListMembers,
+            |resp, _| match resp {
+                ClientResponse::MembersList { members } => {
+                    Ok(members.into_iter().map(MemberItem::from).collect())
+                }
+                other => Err(GridError::UnexpectedMessage {
+                    expected: "MembersList".into(),
+                    actual: format!("{other:?}"),
+                }),
+            },
+        )
         .await
     }
 
     /// Revokes an enrolled member by ID, unique prefix, or name (D4).
-    pub async fn revoke_member(&self, target: &str) -> GridResult<ControlOutcome<RevokeOutcome>> {
+    pub async fn revoke_member(
+        &self,
+        target: &str,
+    ) -> ControlResult<ControlOutcome<RevokeOutcome>> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
-            return Err(GridError::Config("target cannot be empty".into()));
+            return Err(ControlError::new(
+                ControlErrorKind::InvalidInput,
+                "target cannot be empty",
+            ));
         }
         self.rpc(
+            RpcSafety::Mutating,
             &ClientMessage::RevokeMember {
                 target: trimmed.to_string(),
             },
@@ -509,16 +758,23 @@ impl ControlClient {
         &self,
         target: &str,
         new_name: &str,
-    ) -> GridResult<ControlOutcome<RenameOutcome>> {
+    ) -> ControlResult<ControlOutcome<RenameOutcome>> {
         let trimmed = target.trim();
         let clean_name = new_name.trim();
         if trimmed.is_empty() {
-            return Err(GridError::Config("target cannot be empty".into()));
+            return Err(ControlError::new(
+                ControlErrorKind::InvalidInput,
+                "target cannot be empty",
+            ));
         }
         if clean_name.is_empty() {
-            return Err(GridError::Config("new_name cannot be empty".into()));
+            return Err(ControlError::new(
+                ControlErrorKind::InvalidInput,
+                "new_name cannot be empty",
+            ));
         }
         self.rpc(
+            RpcSafety::Mutating,
             &ClientMessage::RenameMember {
                 target: trimmed.to_string(),
                 new_name: clean_name.to_string(),
@@ -537,8 +793,9 @@ impl ControlClient {
     }
 
     /// Releases a stopped worker's persisted ID claim (D4).
-    pub async fn release_worker_id(&self, worker_id: Uuid) -> GridResult<ControlOutcome<Uuid>> {
+    pub async fn release_worker_id(&self, worker_id: Uuid) -> ControlResult<ControlOutcome<Uuid>> {
         self.rpc(
+            RpcSafety::Mutating,
             &ClientMessage::ReleaseWorkerId { worker_id },
             |resp, _| match resp {
                 ClientResponse::WorkerIdReleased { worker_id } => Ok(worker_id),
@@ -555,11 +812,7 @@ impl ControlClient {
 async fn open_enroll_stream(
     token: &InviteToken,
     relay_url: Option<&str>,
-) -> GridResult<(
-    String,
-    rusty_grid_core::transport::GridStream,
-    ConnectionKind,
-)> {
+) -> GridResult<(String, GridStream, ConnectionKind)> {
     let lan = token
         .master
         .as_deref()
@@ -605,11 +858,6 @@ async fn open_enroll_stream(
 }
 
 /// Redeems an `oxs1-invite:...` string with `node_key` (design 0130 D5).
-///
-/// Connects LAN-first then P2P with the invite's pinned `master_key`, derives the 6-digit pairing
-/// code from the Noise handshake hash, invokes `on_pending` so the caller can show the 6 digits
-/// while waiting for admin approval, confirms enrollment with `Hello`, and returns the enrolled
-/// cluster details. Setting `*cancel_rx` to `true` aborts waiting cleanly.
 #[allow(clippy::too_many_arguments)]
 pub async fn enroll_with_invite(
     raw_invite: &str,
@@ -719,7 +967,6 @@ pub async fn enroll_with_invite(
         }
     };
 
-    // Confirm enrollment on the same stream so the master commits the pending approval (0051 D4).
     let confirm_reply = tokio::time::timeout(AUTH_TIMEOUT, async {
         transport.send_msg(&ClientMessage::Hello).await?;
         transport.recv_msg::<ClientResponse>().await

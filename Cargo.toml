@@ -8,6 +8,7 @@ members = [
     "crates/tray",
     "crates/android_bridge",
     "crates/control",
+    "crates/control_bridge",
     "crates/agent_mesh",
 ]
 # cargo-fuzz crate (LV-1): own Cargo.lock, built with `cargo fuzz`, see fuzz/README.md.

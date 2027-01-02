@@ -1003,25 +1003,106 @@ pub async fn connect_master(
     connect_master_with_relay(addr, secret, relay_url.as_deref()).await
 }
 
-/// Connects a pinned OXS-AUTH v3 control client using LAN-first, falling back to P2P when both
-/// `lan_addr` and `p2p_ticket` are configured (design 0130 D4).
-///
-/// Always authenticates with `node_key` + `target.master_key` (never cluster secret, never local
-/// fallback) and follows authenticated master handovers (design 0127 D6).
+/// Head start given to the LAN route before racing the P2P ticket concurrently (design 0130 CT2).
+pub const DEFAULT_LAN_HEAD_START: Duration = Duration::from_secs(1);
+
+async fn connect_single_control_addr(
+    addr: String,
+    relay: Option<String>,
+    node_key: NodeKeypair,
+    master_key: PublicKey,
+) -> GridResult<(MessageTransport<GridStream>, ControlCallMeta)> {
+    let captured: Arc<Mutex<Option<HandoverUpdate>>> = Arc::new(Mutex::new(None));
+    let captured_cb = Arc::clone(&captured);
+    let observer = move |ev: &ClientHandoverEvent| {
+        if let Ok(mut guard) = captured_cb.lock() {
+            *guard = Some(HandoverUpdate::from(ev));
+        }
+    };
+    let res = with_client_v3_auth(
+        Some((node_key, master_key)),
+        with_client_local_v3_fallback(
+            None,
+            with_client_relay_url(relay.clone(), async {
+                connect_master_with_options(
+                    &addr,
+                    None,
+                    ConnectOptions {
+                        relay_url: relay.as_deref(),
+                        p2p_minimal_default: false,
+                        on_handover: Some(&observer),
+                    },
+                )
+                .await
+            }),
+        ),
+    )
+    .await;
+    res.map(|(transport, connected_addr, via_p2p)| {
+        let handover = captured.lock().ok().and_then(|g| g.clone());
+        let meta = ControlCallMeta {
+            via: if via_p2p {
+                ConnectionKind::P2p
+            } else {
+                ConnectionKind::Lan
+            },
+            connected_addr,
+            handover,
+        };
+        (transport, meta)
+    })
+}
+
+fn combine_route_errors(
+    first_label: &str,
+    first_err: GridError,
+    second_label: &str,
+    second_err: GridError,
+) -> GridError {
+    match second_err {
+        GridError::ConnectionFailed(detail) => GridError::ConnectionFailed(format!(
+            "{first_label} failed ({first_err}); {second_label} also failed ({detail})"
+        )),
+        other => other,
+    }
+}
+
+/// Connects a pinned OXS-AUTH v3 control client using LAN-first with a concurrent P2P race after
+/// [`DEFAULT_LAN_HEAD_START`] (design 0130 D4 / CT2).
 pub async fn connect_control_target(
     target: &ControlTarget,
     node_key: &NodeKeypair,
+) -> GridResult<(MessageTransport<GridStream>, ControlCallMeta)> {
+    connect_control_target_with_preference(target, node_key, None, DEFAULT_LAN_HEAD_START).await
+}
+
+/// Connects a pinned OXS-AUTH v3 control client, honoring an optional remembered winning route
+/// (`preferred_route`) and racing P2P concurrently beside LAN after `lan_head_start`.
+///
+/// - Always authenticates with `node_key` + `target.master_key` (never cluster secret, never local
+///   fallback) and follows authenticated master handovers (design 0127 D6).
+/// - When `preferred_route == Some(ConnectionKind::P2p)` and a P2P ticket is configured, tries P2P
+///   directly without touching LAN first, falling back to LAN only if P2P fails.
+/// - Otherwise starts LAN with a `lan_head_start` head start; if LAN has not finished by then,
+///   starts P2P concurrently and returns whichever route authenticates first (dropping the loser).
+pub async fn connect_control_target_with_preference(
+    target: &ControlTarget,
+    node_key: &NodeKeypair,
+    preferred_route: Option<ConnectionKind>,
+    lan_head_start: Duration,
 ) -> GridResult<(MessageTransport<GridStream>, ControlCallMeta)> {
     let lan = target
         .lan_addr
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let ticket = target
         .p2p_ticket
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if lan.is_none() && ticket.is_none() {
         return Err(GridError::Config(
             "ControlTarget must specify at least a LAN address or a P2P ticket".into(),
@@ -1029,79 +1110,119 @@ pub async fn connect_control_target(
     }
 
     let relay = target.relay_url.clone();
-    let creds = Some((node_key.clone(), target.master_key));
+    let master_key = target.master_key;
 
-    let try_one = |addr: String,
-                   relay_clone: Option<String>,
-                   creds_clone: Option<(NodeKeypair, PublicKey)>| async move {
-        let captured: Arc<Mutex<Option<HandoverUpdate>>> = Arc::new(Mutex::new(None));
-        let captured_cb = Arc::clone(&captured);
-        let observer = move |ev: &ClientHandoverEvent| {
-            if let Ok(mut guard) = captured_cb.lock() {
-                *guard = Some(HandoverUpdate::from(ev));
-            }
-        };
-        let res = with_client_v3_auth(
-            creds_clone,
-            with_client_local_v3_fallback(
-                None,
-                with_client_relay_url(relay_clone.clone(), async {
-                    connect_master_with_options(
-                        &addr,
-                        None,
-                        ConnectOptions {
-                            relay_url: relay_clone.as_deref(),
-                            p2p_minimal_default: false,
-                            on_handover: Some(&observer),
-                        },
+    match (lan, ticket) {
+        (Some(lan_addr), None) => {
+            connect_single_control_addr(lan_addr, relay, node_key.clone(), master_key).await
+        }
+        (None, Some(p2p_ticket)) => {
+            connect_single_control_addr(p2p_ticket, relay, node_key.clone(), master_key).await
+        }
+        (Some(lan_addr), Some(p2p_ticket)) if preferred_route == Some(ConnectionKind::P2p) => {
+            match connect_single_control_addr(
+                p2p_ticket,
+                relay.clone(),
+                node_key.clone(),
+                master_key,
+            )
+            .await
+            {
+                Ok(ok) => Ok(ok),
+                Err(p2p_err) if matches!(p2p_err, GridError::IncompatibleVersion(_)) => {
+                    Err(p2p_err)
+                }
+                Err(p2p_err) => {
+                    info!(
+                        lan_addr = %lan_addr,
+                        error = %p2p_err,
+                        "Remembered P2P control route failed; falling back to LAN"
+                    );
+                    connect_single_control_addr(
+                        lan_addr.clone(),
+                        relay,
+                        node_key.clone(),
+                        master_key,
                     )
                     .await
-                }),
-            ),
-        )
-        .await;
-        res.map(|(transport, connected_addr, via_p2p)| {
-            let handover = captured.lock().ok().and_then(|g| g.clone());
-            let meta = ControlCallMeta {
-                via: if via_p2p {
-                    ConnectionKind::P2p
-                } else {
-                    ConnectionKind::Lan
-                },
-                connected_addr,
-                handover,
-            };
-            (transport, meta)
-        })
-    };
-
-    if let Some(lan_addr) = lan {
-        match try_one(lan_addr.to_string(), relay.clone(), creds.clone()).await {
-            Ok(ok) => return Ok(ok),
-            Err(lan_err) => {
-                let Some(p2p_ticket) = ticket else {
-                    return Err(lan_err);
-                };
-                if matches!(lan_err, GridError::IncompatibleVersion(_)) {
-                    return Err(lan_err);
+                    .map_err(|lan_err| {
+                        combine_route_errors("P2P", p2p_err, &format!("LAN ({lan_addr})"), lan_err)
+                    })
                 }
+            }
+        }
+        (Some(lan_addr), Some(p2p_ticket)) => {
+            let mut lan_fut = Box::pin(connect_single_control_addr(
+                lan_addr.clone(),
+                relay.clone(),
+                node_key.clone(),
+                master_key,
+            ));
+
+            // Give LAN a short head start before spending P2P setup work.
+            let head_start = tokio::time::sleep(lan_head_start);
+            tokio::pin!(head_start);
+            let lan_early_err = tokio::select! {
+                res = &mut lan_fut => match res {
+                    Ok(ok) => return Ok(ok),
+                    Err(err) if matches!(err, GridError::IncompatibleVersion(_)) => return Err(err),
+                    Err(err) => Some(err),
+                },
+                () = &mut head_start => None,
+            };
+
+            if let Some(lan_err) = lan_early_err {
                 info!(
                     lan_addr = %lan_addr,
                     error = %lan_err,
                     "Control LAN connect failed; falling back to pinned P2P ticket"
                 );
-                return try_one(p2p_ticket.to_string(), relay, creds)
-                    .await
-                    .map_err(|p2p_err| match p2p_err {
-                        GridError::ConnectionFailed(detail) => GridError::ConnectionFailed(format!(
-                            "LAN ({lan_addr}) failed ({lan_err}); P2P fallback also failed ({detail})"
-                        )),
-                        other => other,
-                    });
+                return connect_single_control_addr(
+                    p2p_ticket,
+                    relay,
+                    node_key.clone(),
+                    master_key,
+                )
+                .await
+                .map_err(|p2p_err| {
+                    combine_route_errors(&format!("LAN ({lan_addr})"), lan_err, "P2P", p2p_err)
+                });
+            }
+
+            // LAN did not finish within the head start: race P2P concurrently beside LAN and
+            // take the first route that completes authentication and `Hello`.
+            info!(
+                lan_addr = %lan_addr,
+                head_start_ms = lan_head_start.as_millis() as u64,
+                "Control LAN connect still pending after head start; racing pinned P2P ticket"
+            );
+            let mut p2p_fut = Box::pin(connect_single_control_addr(
+                p2p_ticket,
+                relay,
+                node_key.clone(),
+                master_key,
+            ));
+            tokio::select! {
+                lan_res = &mut lan_fut => match lan_res {
+                    Ok(ok) => Ok(ok),
+                    Err(lan_err) if matches!(lan_err, GridError::IncompatibleVersion(_)) => {
+                        Err(lan_err)
+                    }
+                    Err(lan_err) => p2p_fut.await.map_err(|p2p_err| {
+                        combine_route_errors(&format!("LAN ({lan_addr})"), lan_err, "P2P", p2p_err)
+                    }),
+                },
+                p2p_res = &mut p2p_fut => match p2p_res {
+                    Ok(ok) => Ok(ok),
+                    Err(p2p_err) if matches!(p2p_err, GridError::IncompatibleVersion(_)) => {
+                        Err(p2p_err)
+                    }
+                    Err(p2p_err) => lan_fut.await.map_err(|lan_err| {
+                        combine_route_errors("P2P", p2p_err, &format!("LAN ({lan_addr})"), lan_err)
+                    }),
+                },
             }
         }
+        (None, None) => unreachable!("checked non-empty above"),
     }
-
-    let p2p_ticket = ticket.expect("checked non-empty above");
-    try_one(p2p_ticket.to_string(), relay, creds).await
 }

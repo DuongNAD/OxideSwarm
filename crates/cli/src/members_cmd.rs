@@ -18,7 +18,7 @@ use rusty_grid_core::noise_auth::{
 };
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 
-pub use oxidecontrol::invite::{
+pub use rusty_grid_control::invite::{
     field_ok, sanitize_terminal_text, InviteToken, InviteTokenError, INVITE_PREFIX,
 };
 
@@ -1268,7 +1268,7 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
-    use oxidecontrol::invite::MAX_FIELD_LEN;
+    use rusty_grid_control::invite::MAX_FIELD_LEN;
     use rusty_grid_core::noise_auth::{invite_payload_check_hex, NodeKeypair, RedactedBytes32};
 
     fn sample_invite() -> InviteToken {

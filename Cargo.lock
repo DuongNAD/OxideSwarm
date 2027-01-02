@@ -3658,8 +3658,24 @@ name = "rusty_grid_control"
 version = "0.5.1"
 dependencies = [
  "base64 0.23.1",
- "jni 0.22.4",
  "ring",
+ "rusty_grid_core",
+ "rusty_grid_master",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "rusty_grid_control_bridge"
+version = "0.5.1"
+dependencies = [
+ "jni 0.22.4",
+ "rusty_grid_control",
  "rusty_grid_core",
  "rusty_grid_master",
  "serde",

@@ -1826,9 +1826,9 @@ pub(crate) fn resolve_no_battery() -> bool {
 
 /// Parses a `RUSTY_GRID_P2P_MINIMAL` environment value (`1`, `true`, `yes`, or `on`,
 /// case-insensitive). Config files and alias names cannot disable DERP relay / address lookup.
-pub(crate) use oxidecontrol::connect::resolve_p2p_minimal;
+pub(crate) use rusty_grid_control::connect::resolve_p2p_minimal;
 #[cfg(test)]
-pub(crate) use oxidecontrol::connect::resolve_p2p_minimal_from;
+pub(crate) use rusty_grid_control::connect::resolve_p2p_minimal_from;
 
 /// Resolves when the worker is asked to stop: Ctrl-C, and the signals a service manager, `kill`
 /// or the platform's stop mechanism send (SIGTERM; on Windows the console-close, break and

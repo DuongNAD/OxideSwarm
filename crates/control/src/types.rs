@@ -84,6 +84,113 @@ pub struct ControlOutcome<T> {
     pub meta: ControlCallMeta,
 }
 
+/// Machine-readable error category surfaced by [`ControlError`] and JNI JSON error envelopes
+/// (design 0130 CT2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlErrorKind {
+    AuthFailed,
+    AuthRequired,
+    HandshakeFailed,
+    ConnectionFailed,
+    Timeout,
+    IncompatibleVersion,
+    /// The master answered `ClientResponse::Error` (policy or state refusal, distinct from local
+    /// typing/validation errors).
+    Refused,
+    InvalidInput,
+    NotUnlocked,
+    Internal,
+}
+
+impl ControlErrorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthFailed => "auth_failed",
+            Self::AuthRequired => "auth_required",
+            Self::HandshakeFailed => "handshake_failed",
+            Self::ConnectionFailed => "connection_failed",
+            Self::Timeout => "timeout",
+            Self::IncompatibleVersion => "incompatible_version",
+            Self::Refused => "refused",
+            Self::InvalidInput => "invalid_input",
+            Self::NotUnlocked => "not_unlocked",
+            Self::Internal => "internal",
+        }
+    }
+
+    pub fn from_grid_error(err: &GridError) -> Self {
+        match err {
+            GridError::AuthFailed(_) => Self::AuthFailed,
+            GridError::AuthRequired(_) => Self::AuthRequired,
+            GridError::HandshakeFailed(_) => Self::HandshakeFailed,
+            GridError::ConnectionFailed(_) | GridError::ConnectionClosed | GridError::Io(_) => {
+                Self::ConnectionFailed
+            }
+            GridError::Timeout { .. } => Self::Timeout,
+            GridError::IncompatibleVersion(_) => Self::IncompatibleVersion,
+            GridError::Config(_) => Self::InvalidInput,
+            _ => Self::Internal,
+        }
+    }
+}
+
+/// Structured error returned by [`crate::client::ControlClient`], distinguishing master refusals
+/// (`Refused`) from local input errors (`InvalidInput`) and preserving any authenticated master
+/// handover that occurred before a post-hop failure (design 0130 CT2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlError {
+    pub kind: ControlErrorKind,
+    pub message: String,
+    pub handover: Option<HandoverUpdate>,
+}
+
+impl ControlError {
+    pub fn new(kind: ControlErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            handover: None,
+        }
+    }
+
+    pub fn refused(message: impl Into<String>, handover: Option<HandoverUpdate>) -> Self {
+        Self {
+            kind: ControlErrorKind::Refused,
+            message: message.into(),
+            handover,
+        }
+    }
+
+    pub fn with_handover(mut self, handover: Option<HandoverUpdate>) -> Self {
+        if self.handover.is_none() {
+            self.handover = handover;
+        }
+        self
+    }
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+impl From<GridError> for ControlError {
+    fn from(err: GridError) -> Self {
+        Self {
+            kind: ControlErrorKind::from_grid_error(&err),
+            message: err.to_string(),
+            handover: None,
+        }
+    }
+}
+
+/// Result alias for [`crate::client::ControlClient`] operations.
+pub type ControlResult<T> = Result<T, ControlError>;
+
 /// Plain-data view of a connected worker machine (design 0130 D4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerInfoData {

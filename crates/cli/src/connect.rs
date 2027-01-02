@@ -14,7 +14,7 @@ use rusty_grid_core::task::{
 };
 use rusty_grid_core::transport::GridStream;
 
-pub use oxidecontrol::connect::{
+pub use rusty_grid_control::connect::{
     active_client_local_v3_fallback, active_client_relay_url, active_client_v3_auth,
     cli_master_key_flag, client_p2p_minimal_requested, is_p2p_ticket, master_requires_secret,
     normalize_master_addr, resolve_and_validate_rendezvous_url, resolve_client_wire_codec,
@@ -31,11 +31,16 @@ pub async fn open_raw_master_stream(
     secret: Option<&ClusterSecret>,
     relay_url: Option<&str>,
 ) -> GridResult<(String, GridStream, bool)> {
-    oxidecontrol::connect::open_raw_master_stream_with_options(addr, secret, relay_url, cfg!(test))
-        .await
+    rusty_grid_control::connect::open_raw_master_stream_with_options(
+        addr,
+        secret,
+        relay_url,
+        cfg!(test),
+    )
+    .await
 }
 
-fn cli_persist_handover(ev: &oxidecontrol::handover::ClientHandoverEvent) {
+fn cli_persist_handover(ev: &rusty_grid_control::handover::ClientHandoverEvent) {
     let source = crate::handover_follow::active_client_master_addr_source();
     crate::handover_follow::persist_or_announce_moved_master(
         &source,
@@ -53,10 +58,10 @@ pub async fn connect_master_with_relay(
     secret: Option<&ClusterSecret>,
     relay_url: Option<&str>,
 ) -> GridResult<MessageTransport<GridStream>> {
-    oxidecontrol::connect::connect_master_with_options(
+    rusty_grid_control::connect::connect_master_with_options(
         addr,
         secret,
-        oxidecontrol::connect::ConnectOptions {
+        rusty_grid_control::connect::ConnectOptions {
             relay_url,
             p2p_minimal_default: cfg!(test),
             on_handover: Some(&cli_persist_handover),

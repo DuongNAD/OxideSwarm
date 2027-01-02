@@ -1,22 +1,27 @@
-//! End-to-end tests of `oxidecontrol` (`rusty_grid_control`, design 0130 CT2) against real
-//! `MasterServer` and `SignpostServer` instances.
+//! End-to-end tests of `rusty_grid_control` (design 0130 CT2) against real `MasterServer` and
+//! `SignpostServer` instances.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Notify};
 use uuid::Uuid;
 
-use oxidecontrol::connect::set_client_p2p_minimal_preset_for_testing;
-use oxidecontrol::jni_bridge;
-use oxidecontrol::{
+use rusty_grid_control::connect::set_client_p2p_minimal_preset_for_testing;
+use rusty_grid_control::{
     enroll_with_invite, generate_device_keypair, parse_invite_token,
     reset_client_follow_state_for_testing, ClientHandoverCallback, ConnectionKind, ControlClient,
-    ControlTarget, EnrollState, InviteToken,
+    ControlErrorKind, ControlTarget, InviteToken, DEFAULT_LAN_HEAD_START,
 };
 use rusty_grid_core::error::GridError;
-use rusty_grid_core::noise_auth::{compute_enroll_proof, MemberEntry, MemberRole, NodeKeypair};
-use rusty_grid_core::protocol::{ClientMessage, ClientResponse, MessageTransport};
+use rusty_grid_core::noise_auth::{
+    compute_enroll_proof, v3_server_handshake, MemberEntry, MemberRole, NodeKeypair,
+};
+use rusty_grid_core::protocol::{
+    ClientMessage, ClientResponse, EndpointRole, MessageTransport, PROTOCOL_VERSION_MIN_COMPATIBLE,
+};
 use rusty_grid_core::task::{Task, TaskRequirements, TaskSpec};
 use rusty_grid_master::reaper::ReaperConfig;
 use rusty_grid_master::server::{AuthMode, MasterServer, MemberStore, ServerConfig};
@@ -270,7 +275,8 @@ async fn ct2_full_d4_operations_and_d5_enroll_against_real_master() {
         worker_member_kp,
     )
     .unwrap();
-    assert!(worker_client.list_members().await.is_err());
+    let worker_err = worker_client.list_members().await.unwrap_err();
+    assert_eq!(worker_err.kind, ControlErrorKind::Refused);
 
     let wrong_master_kp = NodeKeypair::generate().unwrap();
     let wrong_pin_client = ControlClient::new(
@@ -283,9 +289,10 @@ async fn ct2_full_d4_operations_and_d5_enroll_against_real_master() {
         phone_kp,
     )
     .unwrap();
+    let wrong_pin_err = wrong_pin_client.cluster_status().await.unwrap_err();
     assert!(matches!(
-        wrong_pin_client.cluster_status().await,
-        Err(GridError::AuthFailed(_) | GridError::HandshakeFailed(_))
+        wrong_pin_err.kind,
+        ControlErrorKind::AuthFailed | ControlErrorKind::HandshakeFailed
     ));
 
     let _ = master.shutdown();
@@ -449,113 +456,323 @@ async fn ct2_follows_authenticated_handover_and_refuses_unauthenticated_spy() {
 }
 
 #[tokio::test]
-async fn ct2_jni_json_session_lifecycle_wipe_and_enroll_polling() {
+async fn ct2_finding1_stalled_lan_races_p2p_and_remembers_winning_route() {
+    set_client_p2p_minimal_preset_for_testing(true);
+    assert_eq!(DEFAULT_LAN_HEAD_START, Duration::from_secs(1));
+
     let dir = tempfile::tempdir().unwrap();
     let master_kp = NodeKeypair::generate().unwrap();
     let master_pub = *master_kp.public_key();
-    let phone_gen = generate_device_keypair().unwrap();
-    let phone_kp = NodeKeypair::from_private_bytes(*phone_gen.private_bytes).unwrap();
+    let phone_kp = NodeKeypair::generate().unwrap();
     let members = MemberStore::load_from_dir(Some(dir.path())).unwrap();
     members
-        .ensure_local_host_admin(*phone_kp.public_key(), "owner-phone", true)
+        .ensure_local_host_admin(*phone_kp.public_key(), "phone", true)
         .unwrap();
 
-    let master = spawn_v3_master(dir.path(), master_kp, members.clone(), false).await;
-    let addr = master.server_addr().to_string();
+    let master = spawn_v3_master(dir.path(), master_kp, members, true).await;
+    let p2p_ticket = master
+        .p2p_ticket()
+        .map(str::to_string)
+        .expect("master with_p2p(true) must publish a ticket");
 
-    // Run blocking JNI JSON helpers on spawn_blocking since they use the bridge's Tokio runtime.
-    let addr_c = addr.clone();
-    let mk_hex = master_pub.to_hex();
-    let priv_bytes = phone_gen.private_bytes;
-    let invite_token =
-        tokio::task::spawn_blocking(move || {
-            jni_bridge::clear_session();
-            let unlocked: serde_json::Value = serde_json::from_str(
-                &jni_bridge::unlock_session_json(Some(addr_c), None, &mk_hex, None, priv_bytes),
-            )
-            .unwrap();
-            assert_eq!(unlocked["ok"], true);
+    // Stalled LAN listener: accepts TCP connections, counts them, and never sends any bytes.
+    let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = stalled_listener.local_addr().unwrap().to_string();
+    let lan_accepts = Arc::new(AtomicUsize::new(0));
+    let lan_accepts_task = Arc::clone(&lan_accepts);
+    let stalled_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stalled_listener.accept().await {
+            lan_accepts_task.fetch_add(1, Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
 
-            let st: serde_json::Value =
-                serde_json::from_str(&jni_bridge::cluster_status_json()).unwrap();
-            assert_eq!(st["ok"], true);
-            assert_eq!(st["meta"]["via"], "lan");
+    let client = ControlClient::new(
+        ControlTarget {
+            lan_addr: Some(stalled_addr.clone()),
+            p2p_ticket: Some(p2p_ticket.clone()),
+            master_key: master_pub,
+            relay_url: None,
+        },
+        phone_kp,
+    )
+    .unwrap()
+    .with_lan_head_start(Duration::from_millis(100));
 
-            let inv: serde_json::Value =
-                serde_json::from_str(&jni_bridge::create_invite_json("client", 1, 600, true))
-                    .unwrap();
-            assert_eq!(inv["ok"], true);
-            let tok = inv["data"]["invite_token"].as_str().unwrap().to_string();
+    // Call 1: LAN stalls -> P2P races beside LAN and wins -> route remembered as P2P.
+    let first = client.cluster_status().await.unwrap();
+    assert_eq!(first.meta.via, ConnectionKind::P2p);
+    assert_eq!(client.preferred_route(), Some(ConnectionKind::P2p));
+    assert_eq!(lan_accepts.load(Ordering::SeqCst), 1);
 
-            // Wipe session (D3): subsequent call must fail with not_unlocked.
-            jni_bridge::clear_session();
-            let after_clear: serde_json::Value =
-                serde_json::from_str(&jni_bridge::cluster_status_json()).unwrap();
-            assert_eq!(after_clear["ok"], false);
-            assert_eq!(after_clear["error_kind"], "not_unlocked");
-            tok
-        })
-        .await
+    // Close cached connection so Call 2 must open a fresh connection; remembered P2P route must
+    // win without touching the stalled LAN listener again.
+    client.close_connection().await;
+    let second = client.cluster_status().await.unwrap();
+    assert_eq!(second.meta.via, ConnectionKind::P2p);
+    assert_eq!(lan_accepts.load(Ordering::SeqCst), 1);
+
+    // Updating target addresses forgets the remembered route.
+    client
+        .update_target_addresses(Some(stalled_addr), Some(p2p_ticket), None)
+        .unwrap();
+    assert_eq!(client.preferred_route(), None);
+
+    stalled_task.abort();
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn ct2_finding2_ten_status_calls_reuse_one_master_connection_and_retry_once_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let master_kp = NodeKeypair::generate().unwrap();
+    let master_pub = *master_kp.public_key();
+    let phone_kp = NodeKeypair::generate().unwrap();
+    let members = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+    members
+        .ensure_local_host_admin(*phone_kp.public_key(), "phone", true)
         .unwrap();
 
-    // Exercise non-blocking D5 EnrollSession polling + approval via JNI helpers.
-    let spare_gen = generate_device_keypair().unwrap();
-    let spare_id = spare_gen.identity.member_id.clone();
-    let start_val: serde_json::Value = tokio::task::spawn_blocking(move || {
-        serde_json::from_str(&jni_bridge::start_enroll_json(
-            invite_token,
-            spare_gen.private_bytes,
-            "spare-phone".into(),
+    let master = spawn_v3_master(dir.path(), master_kp, members, false).await;
+    let master_addr = master.server_addr().to_string();
+
+    // Counting TCP proxy in front of MasterServer with deterministic connection drop trigger.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap().to_string();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_task = Arc::clone(&accepted);
+    let (drop_tx, drop_rx) = watch::channel(0u64);
+    let dropped_notify = Arc::new(Notify::new());
+    let dropped_notify_task = Arc::clone(&dropped_notify);
+
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client_stream, _)) = proxy_listener.accept().await {
+            accepted_task.fetch_add(1, Ordering::SeqCst);
+            let upstream_addr = master_addr.clone();
+            let mut conn_drop_rx = drop_rx.clone();
+            conn_drop_rx.borrow_and_update();
+            let dropped = Arc::clone(&dropped_notify_task);
+            tokio::spawn(async move {
+                let Ok(mut upstream_stream) = TcpStream::connect(&upstream_addr).await else {
+                    return;
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream_stream) => {}
+                    _ = conn_drop_rx.changed() => {
+                        drop(client_stream);
+                        drop(upstream_stream);
+                        dropped.notify_one();
+                    }
+                }
+            });
+        }
+    });
+
+    let client = ControlClient::new(
+        ControlTarget {
+            lan_addr: Some(proxy_addr),
+            p2p_ticket: None,
+            master_key: master_pub,
+            relay_url: None,
+        },
+        phone_kp,
+    )
+    .unwrap();
+
+    // 10 sequential read-only calls reuse the single cached master connection.
+    for _ in 0..10 {
+        let st = client.cluster_status().await.unwrap();
+        assert_eq!(st.meta.via, ConnectionKind::Lan);
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    // Drop the upstream proxy connection; next read-only call reconnects transparently once.
+    let drop_wait = dropped_notify.notified();
+    drop_tx.send(1).unwrap();
+    drop_wait.await;
+
+    let recovered = client.cluster_status().await.unwrap();
+    assert_eq!(recovered.meta.via, ConnectionKind::Lan);
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+    proxy_task.abort();
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn ct2_finding3_and_4_handover_reported_when_post_hop_request_refused() {
+    reset_client_follow_state_for_testing();
+
+    let dir_new = tempfile::tempdir().unwrap();
+    let master_kp = NodeKeypair::generate().unwrap();
+    let master_pub = *master_kp.public_key();
+    let phone_kp = NodeKeypair::generate().unwrap();
+
+    // Enroll phone as Client (NOT Admin) so handover succeeds, then `list_members` is refused.
+    let members_new = MemberStore::load_from_dir(Some(dir_new.path())).unwrap();
+    let inv = members_new
+        .create_invite(vec![MemberRole::Client], 1, 3600, false)
+        .unwrap();
+    let hash = [0x33u8; 32];
+    let proof = compute_enroll_proof(&inv.invite_secret.0, &hash);
+    members_new
+        .handle_enroll_request(
+            *phone_kp.public_key(),
+            &hash,
+            "3333-4444-5555-6666",
+            "127.0.0.1:50002",
+            &inv.invite_id,
+            &proof,
+            "viewer-phone".into(),
             "android".into(),
             "aarch64".into(),
-            None,
-        ))
-        .unwrap()
+        )
+        .unwrap();
+
+    let new_master = spawn_v3_master(dir_new.path(), master_kp.clone(), members_new, false).await;
+    let new_addr = new_master.server_addr().to_string();
+
+    let signpost_members = MemberStore::from_entries(vec![MemberEntry::new(
+        "viewer-phone",
+        *phone_kp.public_key(),
+        vec![MemberRole::Client],
+    )]);
+    let signpost = SignpostServer::spawn(SignpostConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        state_dir: None,
+        port_file: None,
+        handshake_timeout_secs: 5,
+        max_connections: 32,
+        max_pending_handshakes: 16,
+        wire_codec: Default::default(),
+        cluster_secret: None,
+        auth_mode: AuthMode::Members,
+        master_noise_key: Some(master_kp),
+        members: Arc::new(signpost_members),
+        mode: SignpostMode::Moved {
+            epoch: 2,
+            moved_to: vec![new_addr.clone()],
+        },
     })
     .await
     .unwrap();
-    assert_eq!(start_val["ok"], true);
+    let old_addr = signpost.local_addr().to_string();
 
-    let pending_info = loop {
-        let snap: serde_json::Value = tokio::task::spawn_blocking(|| {
-            serde_json::from_str(&jni_bridge::poll_enroll_json()).unwrap()
-        })
-        .await
-        .unwrap();
-        let state: EnrollState = serde_json::from_value(snap["data"].clone()).unwrap();
-        match state {
-            EnrollState::Pending(info) => break info,
-            EnrollState::Connecting => tokio::time::sleep(Duration::from_millis(20)).await,
-            other => panic!("unexpected enroll state: {other:?}"),
-        }
-    };
-    assert_eq!(pending_info.pairing_code.len(), 6);
-    members
-        .approve_pending(&pending_info.pending_id, &pending_info.pairing_code)
-        .unwrap();
-
-    let enrolled = loop {
-        let snap: serde_json::Value = tokio::task::spawn_blocking(|| {
-            serde_json::from_str(&jni_bridge::poll_enroll_json()).unwrap()
-        })
-        .await
-        .unwrap();
-        let state: EnrollState = serde_json::from_value(snap["data"].clone()).unwrap();
-        match state {
-            EnrollState::Enrolled(res) => break res,
-            EnrollState::Pending(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-            other => panic!("unexpected enroll state after approve: {other:?}"),
-        }
-    };
-    assert_eq!(enrolled.member_id, spare_id);
-    assert_eq!(enrolled.master_key_hex, master_pub.to_hex());
-
-    let cancel_snap: serde_json::Value = tokio::task::spawn_blocking(|| {
-        serde_json::from_str(&jni_bridge::cancel_enroll_json()).unwrap()
-    })
-    .await
+    let client = ControlClient::new(
+        ControlTarget {
+            lan_addr: Some(old_addr.clone()),
+            p2p_ticket: None,
+            master_key: master_pub,
+            relay_url: None,
+        },
+        phone_kp,
+    )
     .unwrap();
-    assert_eq!(cancel_snap["ok"], true);
 
-    let _ = master.shutdown();
+    let err = client.list_members().await.unwrap_err();
+    assert_eq!(err.kind, ControlErrorKind::Refused);
+    let ho = err
+        .handover
+        .expect("error must preserve authenticated handover update");
+    assert_eq!(ho.old_master_addr, old_addr);
+    assert_eq!(ho.new_master_addr, new_addr);
+    assert_eq!(ho.epoch, 2);
+    assert_eq!(client.target().lan_addr.as_deref(), Some(new_addr.as_str()));
+
+    // Distinct from local input validation errors.
+    let bad_input = client.revoke_invite("   ").await.unwrap_err();
+    assert_eq!(bad_input.kind, ControlErrorKind::InvalidInput);
+
+    signpost.stop().await;
+    let _ = new_master.shutdown();
+}
+
+#[tokio::test]
+async fn ct2_finding2_mutating_approve_sent_once_when_connection_breaks() {
+    let master_kp = NodeKeypair::generate().unwrap();
+    let master_pub = *master_kp.public_key();
+    let phone_kp = NodeKeypair::generate().unwrap();
+    let phone_pub = *phone_kp.public_key();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let approve_count = Arc::new(AtomicUsize::new(0));
+    let approve_count_task = Arc::clone(&approve_count);
+
+    // Authenticating mock server: answers Hello + ClusterStatus, counts ApproveEnrollment and
+    // immediately drops TCP without replying. Continues accepting connections so any buggy retry
+    // would be observed as approve_count > 1.
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mk = master_kp.clone();
+            let count = Arc::clone(&approve_count_task);
+            tokio::spawn(async move {
+                let mut transport = MessageTransport::new(stream);
+                let Ok(pending) =
+                    v3_server_handshake(&mut transport, &mk, |pk| pk == &phone_pub).await
+                else {
+                    return;
+                };
+                transport.enable_encryption(pending.session_key(), EndpointRole::Server);
+                while let Ok(Some(msg)) = transport.recv_msg::<ClientMessage>().await {
+                    match msg {
+                        ClientMessage::Hello => {
+                            let _ = transport
+                                .send_msg(&ClientResponse::Hello {
+                                    min_compatible_version: PROTOCOL_VERSION_MIN_COMPATIBLE,
+                                })
+                                .await;
+                        }
+                        ClientMessage::ClusterStatus => {
+                            let _ = transport
+                                .send_msg(&ClientResponse::ClusterStatus {
+                                    total_tasks: 0,
+                                    pending_tasks: 0,
+                                    running_tasks: 0,
+                                    completed_tasks: 0,
+                                    failed_tasks: 0,
+                                    cancelled_tasks: 0,
+                                    active_bytes: 0,
+                                    max_active_bytes: 1024,
+                                    store_error: None,
+                                    workers: Vec::new(),
+                                })
+                                .await;
+                        }
+                        ClientMessage::ApproveEnrollment { .. } => {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+
+    let client = ControlClient::new(
+        ControlTarget {
+            lan_addr: Some(addr),
+            p2p_ticket: None,
+            master_key: master_pub,
+            relay_url: None,
+        },
+        phone_kp,
+    )
+    .unwrap();
+
+    // Open and cache the connection with a read-only call first.
+    let st = client.cluster_status().await.unwrap();
+    assert_eq!(st.meta.via, ConnectionKind::Lan);
+
+    // Mutating ApproveEnrollment sees the broken connection and MUST NOT retry.
+    let err = client
+        .approve_enrollment("pending-test", "123456", None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ControlErrorKind::ConnectionFailed);
+    assert_eq!(approve_count.load(Ordering::SeqCst), 1);
+
+    server_task.abort();
 }
