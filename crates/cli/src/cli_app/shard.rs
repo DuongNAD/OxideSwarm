@@ -1109,6 +1109,7 @@ async fn upload_cli_shard_inputs(
     master_addr: &str,
     secret: &Option<rusty_grid_core::cluster_auth::ClusterSecret>,
 ) -> Result<CliShardUploads, ExitCode> {
+    // Scan and upload inputs only after ListWorkers preflight confirms eligible workers exist.
     let extra_inputs: PreparedInputs = if args.inputs.is_empty() {
         PreparedInputs::default()
     } else {
