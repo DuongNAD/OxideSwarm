@@ -5,6 +5,7 @@
 //! bounded JSON-line commands (`status`, `pause`, `resume`, `limits get`, `limits set`). Peers are
 //! verified to belong to the same OS user before any command runs.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,10 @@ const CONTROL_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// across platforms (e.g. `i64` nanoseconds on macOS/Linux) when an IPC client supplies an extreme
 /// `until_epoch_ms` value.
 const MAX_PAUSE_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// Maximum locally-cleared remote pause order IDs remembered by a worker process so an order
+/// lifted by local `worker resume` is never taken again on reconnect (design 0131 D4).
+const MAX_CLEARED_REMOTE_ORDER_IDS: usize = 256;
 
 /// Default pause rejection prefix understood by D3 masters (as well as 0.4.x masters via
 /// `"rejected by worker"`).
@@ -683,10 +688,19 @@ pub fn discover_control_worker_name() -> Result<Option<String>, String> {
 /// Asynchronous state transition events emitted by [`ControlHandle`] to the active worker session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlEvent {
-    PauseHandBack { reason: String },
-    HoldAnnounce { reason: String },
+    PauseHandBack {
+        reason: String,
+    },
+    HoldAnnounce {
+        reason: String,
+    },
     ResumeReconnect,
     LimitsUpdated,
+    /// Emitted when local `worker resume` or remote timed expiry clears an active remote pause
+    /// order so the session informs the Master (`WorkerMessage::PauseState { paused: false }`).
+    RemotePauseCleared {
+        order_id: u64,
+    },
 }
 
 /// Assignment eligibility outcome checked in `WorkerClient` right before running an `AssignTask`.
@@ -711,6 +725,16 @@ impl std::fmt::Debug for LimitPersistHook {
     }
 }
 
+fn record_cleared_remote_order(queue: &mut VecDeque<u64>, order_id: u64) {
+    if queue.contains(&order_id) {
+        return;
+    }
+    if queue.len() >= MAX_CLEARED_REMOTE_ORDER_IDS {
+        queue.pop_front();
+    }
+    queue.push_back(order_id);
+}
+
 fn sanitize_single_line_opt(raw: Option<String>, max_chars: usize) -> Option<String> {
     let cleaned: String = raw?
         .chars()
@@ -731,6 +755,12 @@ struct ControlStateInner {
     pause_reason: Option<String>,
     paused_until: Option<tokio::time::Instant>,
     paused_until_epoch_ms: Option<u64>,
+    remote_paused: bool,
+    remote_order_id: Option<u64>,
+    remote_pause_reason: Option<String>,
+    remote_paused_until: Option<tokio::time::Instant>,
+    remote_paused_until_epoch_ms: Option<u64>,
+    cleared_remote_order_ids: VecDeque<u64>,
     held: bool,
     hold_reason: Option<String>,
     hold_detail: Option<String>,
@@ -794,6 +824,12 @@ impl ControlHandle {
                 pause_reason: None,
                 paused_until: None,
                 paused_until_epoch_ms: None,
+                remote_paused: false,
+                remote_order_id: None,
+                remote_pause_reason: None,
+                remote_paused_until: None,
+                remote_paused_until_epoch_ms: None,
+                cleared_remote_order_ids: VecDeque::new(),
                 held: false,
                 hold_reason: None,
                 hold_detail: None,
@@ -856,8 +892,8 @@ impl ControlHandle {
             .clone()
     }
 
-    /// Returns the active hand-back reason if the worker is currently paused (or held with
-    /// running task hand-back) when a session starts or restarts.
+    /// Returns the active hand-back reason if the worker is currently paused (locally or
+    /// remotely) or held with running task hand-back when a session starts or restarts.
     pub fn active_pause_handback_reason(&self) -> Option<String> {
         let _ = self.check_pause_expiry();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -867,6 +903,13 @@ impl ControlHandle {
                     .pause_reason
                     .clone()
                     .unwrap_or_else(|| "contributor paused worker".to_string()),
+            )
+        } else if inner.remote_paused {
+            Some(
+                inner
+                    .remote_pause_reason
+                    .clone()
+                    .unwrap_or_else(|| "paused remotely by owner".to_string()),
             )
         } else if inner.held && inner.hold_hand_back_running {
             Some(
@@ -880,8 +923,8 @@ impl ControlHandle {
         }
     }
 
-    /// Returns the active manual pause or automatic hold reason, regardless of whether running
-    /// tasks are handed back (`BUG-44`).
+    /// Returns the active manual pause, remote pause, or automatic hold reason, regardless of
+    /// whether running tasks are handed back (`BUG-44`, design 0131 D4).
     pub fn active_pause_or_hold_reason(&self) -> Option<String> {
         let _ = self.check_pause_expiry();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -891,6 +934,13 @@ impl ControlHandle {
                     .pause_reason
                     .clone()
                     .unwrap_or_else(|| "contributor paused worker".to_string()),
+            )
+        } else if inner.remote_paused {
+            Some(
+                inner
+                    .remote_pause_reason
+                    .clone()
+                    .unwrap_or_else(|| "paused remotely by owner".to_string()),
             )
         } else if inner.held {
             Some(
@@ -1000,7 +1050,7 @@ impl ControlHandle {
     }
 
     fn build_snapshot(&self, inner: &ControlStateInner) -> ControlStatusSnapshot {
-        let (state, reason, detail) = if inner.paused {
+        let (state, reason, detail, until_ms) = if inner.paused {
             (
                 WorkerControlState::Paused,
                 inner
@@ -1008,6 +1058,17 @@ impl ControlHandle {
                     .clone()
                     .or_else(|| Some("contributor paused worker".to_string())),
                 None,
+                inner.paused_until_epoch_ms,
+            )
+        } else if inner.remote_paused {
+            (
+                WorkerControlState::Paused,
+                inner
+                    .remote_pause_reason
+                    .clone()
+                    .or_else(|| Some("paused remotely by owner".to_string())),
+                None,
+                inner.remote_paused_until_epoch_ms,
             )
         } else if inner.held {
             (
@@ -1017,9 +1078,10 @@ impl ControlHandle {
                     .clone()
                     .or_else(|| Some("local contributor limit active".to_string())),
                 inner.hold_detail.clone(),
+                None,
             )
         } else {
-            (WorkerControlState::Running, None, None)
+            (WorkerControlState::Running, None, None, None)
         };
         let config_path = self
             .config_path
@@ -1038,7 +1100,7 @@ impl ControlHandle {
             state,
             reason,
             detail,
-            paused_until_epoch_ms: inner.paused_until_epoch_ms,
+            paused_until_epoch_ms: until_ms,
             no_gpu_tasks: inner.limits.no_gpu_tasks,
             active_tasks: self.active_tasks.load(Ordering::Acquire),
             limits: inner.limits.clone(),
@@ -1091,23 +1153,146 @@ impl ControlHandle {
         Ok(snapshot)
     }
 
-    /// Clears contributor pause state and asks the active session to reconnect if held back.
+    /// Clears BOTH local pause and any remote pause order ("the person at the machine has the last
+    /// word", design 0131 D4), records any cleared remote `order_id` so it is never re-applied,
+    /// notifies the Master that the remote order is gone, and asks the active session to reconnect
+    /// if held back.
     pub fn resume(&self) -> ControlStatusSnapshot {
-        let (was_paused, still_held, snapshot) = {
+        let (was_any_paused, cleared_order_id, still_held, snapshot) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let was_paused = inner.paused;
+            let was_any_paused = inner.paused || inner.remote_paused;
             inner.paused = false;
             inner.pause_reason = None;
             inner.paused_until = None;
             inner.paused_until_epoch_ms = None;
-            (was_paused, inner.held, self.build_snapshot(&inner))
+            let cleared_order_id = if inner.remote_paused {
+                let oid = inner.remote_order_id.take();
+                inner.remote_paused = false;
+                inner.remote_pause_reason = None;
+                inner.remote_paused_until = None;
+                inner.remote_paused_until_epoch_ms = None;
+                if let Some(id) = oid {
+                    record_cleared_remote_order(&mut inner.cleared_remote_order_ids, id);
+                }
+                oid
+            } else {
+                None
+            };
+            (
+                was_any_paused,
+                cleared_order_id,
+                inner.held,
+                self.build_snapshot(&inner),
+            )
         };
+        if let Some(order_id) = cleared_order_id {
+            let _ = self
+                .event_tx
+                .send(ControlEvent::RemotePauseCleared { order_id });
+        }
         if !still_held
-            && (was_paused || self.session_pause_rejection_gen.load(Ordering::Acquire) != 0)
+            && (was_any_paused || self.session_pause_rejection_gen.load(Ordering::Acquire) != 0)
         {
             let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
         }
         snapshot
+    }
+
+    /// Applies a `MasterMessage::SetPause` directive (design 0131 D4), keeping remote pause
+    /// state separate from local pause and local limits.
+    ///
+    /// Returns the `paused` boolean to send in `WorkerMessage::PauseState`:
+    /// - On `pause == true`: returns `false` if `order_id` was previously cleared locally or has
+    ///   already expired; otherwise enables remote pause, triggers `PauseHandBack`, and returns
+    ///   `true`.
+    /// - On `pause == false`: lifts ONLY the remote pause order (leaving local pause and local
+    ///   limits untouched), emits `ResumeReconnect` if neither local pause nor local limits hold
+    ///   the worker, and returns whether the worker remains paused locally (`inner.paused`).
+    pub fn apply_remote_pause(
+        &self,
+        order_id: u64,
+        pause: bool,
+        until_epoch_ms: Option<u64>,
+        reason: Option<String>,
+    ) -> bool {
+        let _ = self.check_pause_expiry();
+        if pause {
+            let mut handback_reason: Option<String> = None;
+            let result = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.cleared_remote_order_ids.contains(&order_id) {
+                    false
+                } else {
+                    let until_instant = if let Some(target_ms) = until_epoch_ms {
+                        let now_ms = current_epoch_ms();
+                        if target_ms <= now_ms {
+                            if inner.remote_order_id == Some(order_id) {
+                                inner.remote_paused = false;
+                                inner.remote_order_id = None;
+                                inner.remote_pause_reason = None;
+                                inner.remote_paused_until = None;
+                                inner.remote_paused_until_epoch_ms = None;
+                            }
+                            return false;
+                        }
+                        let delta =
+                            Duration::from_millis(target_ms - now_ms).min(MAX_PAUSE_DURATION);
+                        tokio::time::Instant::now().checked_add(delta)
+                    } else {
+                        None
+                    };
+                    let why = sanitize_single_line_opt(reason, 256)
+                        .unwrap_or_else(|| "paused remotely by owner".to_string());
+                    inner.remote_paused = true;
+                    inner.remote_order_id = Some(order_id);
+                    inner.remote_pause_reason = Some(why.clone());
+                    inner.remote_paused_until = until_instant;
+                    inner.remote_paused_until_epoch_ms = until_epoch_ms;
+                    handback_reason = Some(why);
+                    true
+                }
+            };
+            if let Some(why) = handback_reason {
+                let _ = self
+                    .event_tx
+                    .send(ControlEvent::PauseHandBack { reason: why });
+            }
+            result
+        } else {
+            let (was_remote_paused, still_paused_locally, still_held) = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let was_remote = inner.remote_paused;
+                inner.remote_paused = false;
+                inner.remote_order_id = None;
+                inner.remote_pause_reason = None;
+                inner.remote_paused_until = None;
+                inner.remote_paused_until_epoch_ms = None;
+                (was_remote, inner.paused, inner.held)
+            };
+            if !still_paused_locally
+                && !still_held
+                && (was_remote_paused
+                    || self.session_pause_rejection_gen.load(Ordering::Acquire) != 0)
+            {
+                let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
+            }
+            still_paused_locally
+        }
+    }
+
+    /// Returns `true` when the worker currently holds a local manual pause.
+    pub fn is_locally_paused(&self) -> bool {
+        let _ = self.check_pause_expiry();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).paused
+    }
+
+    /// Returns `true` when the worker currently holds an active remote pause order.
+    pub fn is_remotely_paused(&self) -> bool {
+        let _ = self.check_pause_expiry();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remote_paused
     }
 
     /// Sets or clears automatic hold state (for D1 limit enforcement; `NET-9b`).
@@ -1145,13 +1330,13 @@ impl ControlHandle {
             } else {
                 None
             };
-            if held && !inner.paused {
+            if held && !inner.paused && !inner.remote_paused {
                 if inner.hold_hand_back_running && !was_hand_back {
                     trigger_handback = inner.hold_reason.clone();
                 } else if !was_held {
                     trigger_hold_announce = inner.hold_reason.clone();
                 }
-            } else if !held && was_held && !inner.paused {
+            } else if !held && was_held && !inner.paused && !inner.remote_paused {
                 trigger_resume = true;
             }
         }
@@ -1168,10 +1353,11 @@ impl ControlHandle {
         }
     }
 
-    /// Returns `true` when either manual pause or an automatic contributor limit hold is active.
+    /// Returns `true` when local manual pause, remote pause, or an automatic contributor limit
+    /// hold is active.
     pub fn is_paused_or_held(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.paused || inner.held
+        inner.paused || inner.remote_paused || inner.held
     }
 
     /// Returns a cloned snapshot of the current contributor limits configuration.
@@ -1183,20 +1369,50 @@ impl ControlHandle {
             .clone()
     }
 
-    /// Checks whether a timed pause has expired; if so, clears it and emits `ResumeReconnect`.
+    /// Checks whether a timed local or remote pause has expired; clears each independently and
+    /// emits `RemotePauseCleared` / `ResumeReconnect` when appropriate.
     pub fn check_pause_expiry(&self) -> Option<ControlStatusSnapshot> {
-        let expired = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.paused
-                && inner
-                    .paused_until
-                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        let now = tokio::time::Instant::now();
+        let (changed, expired_remote_order, should_reconnect, snapshot) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut changed = false;
+            let mut expired_remote_order = None;
+            if inner.paused && inner.paused_until.is_some_and(|d| now >= d) {
+                inner.paused = false;
+                inner.pause_reason = None;
+                inner.paused_until = None;
+                inner.paused_until_epoch_ms = None;
+                changed = true;
+            }
+            if inner.remote_paused && inner.remote_paused_until.is_some_and(|d| now >= d) {
+                let oid = inner.remote_order_id.take();
+                inner.remote_paused = false;
+                inner.remote_pause_reason = None;
+                inner.remote_paused_until = None;
+                inner.remote_paused_until_epoch_ms = None;
+                expired_remote_order = oid;
+                changed = true;
+            }
+            if !changed {
+                return None;
+            }
+            let should_reconnect = !inner.paused && !inner.remote_paused && !inner.held;
+            (
+                changed,
+                expired_remote_order,
+                should_reconnect,
+                self.build_snapshot(&inner),
+            )
         };
-        if expired {
-            Some(self.resume())
-        } else {
-            None
+        if let Some(order_id) = expired_remote_order {
+            let _ = self
+                .event_tx
+                .send(ControlEvent::RemotePauseCleared { order_id });
         }
+        if changed && should_reconnect {
+            let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
+        }
+        Some(snapshot)
     }
 
     /// Checks whether a new task assignment may begin execution on this worker.
@@ -1209,6 +1425,14 @@ impl ControlHandle {
                     .pause_reason
                     .clone()
                     .unwrap_or_else(|| "contributor paused worker".to_string()),
+            );
+        }
+        if inner.remote_paused {
+            return AssignmentDecision::RejectPaused(
+                inner
+                    .remote_pause_reason
+                    .clone()
+                    .unwrap_or_else(|| "paused remotely by owner".to_string()),
             );
         }
         if inner.held {

@@ -40,6 +40,7 @@ use crate::registry::WorkerRegistry;
 use super::client_and_members::ENROLL_CONFIRM_TIMEOUT_SECS;
 use super::members::{self, AuthMode, MemberStore};
 use super::WaiterMap;
+use crate::worker_pauses::{WorkerPauseStore, DEFAULT_REMOTE_PAUSE_CONFIRM_TIMEOUT};
 
 #[derive(Clone)]
 pub(crate) struct MasterAuthContext {
@@ -54,6 +55,10 @@ pub(crate) struct MasterAuthContext {
     pub member_connections: MemberConnections,
     pub p2p_ticket: Option<String>,
     pub enroll_confirm_timeout: Duration,
+    /// Persistent remote worker pause orders and in-flight confirm waiters (design 0131 D4).
+    pub worker_pauses: WorkerPauseStore,
+    /// Maximum wait for a worker to confirm `MasterMessage::SetPause` (default 10 s).
+    pub remote_pause_confirm_timeout: Duration,
 }
 
 impl Default for MasterAuthContext {
@@ -68,11 +73,32 @@ impl Default for MasterAuthContext {
             member_connections: MemberConnections::default(),
             p2p_ticket: None,
             enroll_confirm_timeout: Duration::from_secs(ENROLL_CONFIRM_TIMEOUT_SECS),
+            worker_pauses: WorkerPauseStore::in_memory(),
+            remote_pause_confirm_timeout: DEFAULT_REMOTE_PAUSE_CONFIRM_TIMEOUT,
         }
     }
 }
 
 impl MasterAuthContext {
+    pub(crate) fn from_server_config(
+        config: &super::ServerConfig,
+        p2p_ticket: Option<String>,
+    ) -> GridResult<Self> {
+        let worker_pauses = WorkerPauseStore::load_from_dir(config.state_dir.as_deref())?;
+        Ok(Self {
+            auth_mode: config.auth_mode,
+            master_noise_key: config.master_noise_key.clone(),
+            master_noise_key_path: config.master_noise_key_path.clone(),
+            local_node_key_path: config.local_node_key_path.clone(),
+            ephemeral_without_state_dir: config.ephemeral_key && config.state_dir.is_none(),
+            members: Arc::clone(&config.members),
+            member_connections: MemberConnections::default(),
+            p2p_ticket,
+            enroll_confirm_timeout: Duration::from_secs(ENROLL_CONFIRM_TIMEOUT_SECS),
+            worker_pauses,
+            remote_pause_confirm_timeout: config.remote_pause_confirm_timeout,
+        })
+    }
     /// Ensures `master_noise.key` is persisted on disk and the local host `node.key` is enrolled as
     /// `local-host` (`admin`) before `CreateInvite` hands out the master's v3 public key.
     pub fn ensure_v3_key_persisted(&self) -> GridResult<PublicKey> {
@@ -175,6 +201,16 @@ pub(super) fn check_v3_client_message_role(
                 Err((
                     "Refusing admin command from v3 member without the admin role",
                     "member does not have the admin role".to_string(),
+                ))
+            }
+        }
+        ClientMessage::SetWorkerPause { .. } => {
+            if auth_ctx.members.is_owner_or_local_host(public_key) {
+                Ok(())
+            } else {
+                Err((
+                    "Refusing remote worker pause from caller that is neither an owner device nor the master machine",
+                    "Remote worker pause/resume requires an owner device key or the master machine's key".to_string(),
                 ))
             }
         }

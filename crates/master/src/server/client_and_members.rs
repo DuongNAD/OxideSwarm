@@ -153,7 +153,7 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
     auth_ctx: MasterAuthContext,
     v3_peer: Option<AuthenticatedV3Peer>,
     member_conn: Option<ConnectionId>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     #[cfg(feature = "dashboard")] broadcast_tx: Option<
         tokio::sync::broadcast::Sender<crate::dashboard::dto::DashboardStreamMessage>,
     >,
@@ -662,6 +662,25 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                 )
                 .await?;
             }
+            ClientMessage::SetWorkerPause {
+                worker_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            } => {
+                handle_set_worker_pause(
+                    &mut transport,
+                    &auth_ctx,
+                    v3_peer.as_ref(),
+                    &registry,
+                    &scheduler_notify,
+                    worker_id,
+                    pause,
+                    until_epoch_ms,
+                    reason,
+                )
+                .await?;
+            }
             ClientMessage::SubscribeTaskOutput {
                 task_id,
                 after_seq,
@@ -694,7 +713,7 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                     continue;
                 };
                 let known_terminal = info.state.is_terminal().then(|| info.state.into());
-                let mut sub = match queue.output_broker().subscribe(
+                let sub = match queue.output_broker().subscribe(
                     task_id,
                     after_seq,
                     follow,
@@ -723,151 +742,157 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                     }
                 }
 
-                // Transition this dedicated connection into streaming mode (design 0109 D3),
-                // sending `TaskOutputChunk*` -> `TaskOutputEnd` and then closing cleanly.
-                const LIVE_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-                let (mut writer, mut reader) = transport.split();
-
-                let mut dropped_bytes = sub.dropped_bytes;
-                let mut write_failed = false;
-                for chunk in sub.replay.drain(..) {
-                    let resp = ClientResponse::TaskOutputChunk {
-                        task_id,
-                        stream: chunk.stream,
-                        seq: chunk.seq,
-                        attempt: chunk.attempt,
-                        dropped_bytes,
-                        bytes: chunk.bytes,
-                    };
-                    if tokio::time::timeout(LIVE_CLIENT_WRITE_TIMEOUT, writer.send_msg(&resp))
-                        .await
-                        .map_or(true, |r| r.is_err())
-                    {
-                        write_failed = true;
-                        break;
-                    }
-                }
-
-                if !write_failed {
-                    if let Some(mut rx) = sub.rx.take() {
-                        if *shutdown_rx.borrow() {
-                            let end = ClientResponse::TaskOutputEnd {
-                                task_id,
-                                dropped_bytes,
-                                terminal_status: None,
-                            };
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(2), writer.send_msg(&end))
-                                    .await;
-                        } else {
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    res = shutdown_rx.changed() => {
-                                        if res.is_err() || *shutdown_rx.borrow() {
-                                            let end = ClientResponse::TaskOutputEnd {
-                                                task_id,
-                                                dropped_bytes,
-                                                terminal_status: None,
-                                            };
-                                            let _ = tokio::time::timeout(
-                                                Duration::from_secs(2),
-                                                writer.send_msg(&end),
-                                            )
-                                            .await;
-                                            break;
-                                        }
-                                    }
-                                    peer_in = reader.recv_msg::<ClientMessage>() => {
-                                        // Peer disconnected or sent unexpected frame on streaming conn.
-                                        let _ = peer_in;
-                                        break;
-                                    }
-                                    event = rx.recv() => {
-                                        match event {
-                                            Some(crate::output_broker::LiveOutputEvent::Chunk {
-                                                stream,
-                                                seq,
-                                                attempt,
-                                                dropped_bytes: db,
-                                                bytes,
-                                            }) => {
-                                                dropped_bytes = db;
-                                                let resp = ClientResponse::TaskOutputChunk {
-                                                    task_id,
-                                                    stream,
-                                                    seq,
-                                                    attempt,
-                                                    dropped_bytes,
-                                                    bytes,
-                                                };
-                                                if tokio::time::timeout(
-                                                    LIVE_CLIENT_WRITE_TIMEOUT,
-                                                    writer.send_msg(&resp),
-                                                )
-                                                .await
-                                                .map_or(true, |r| r.is_err())
-                                                {
-                                                    break;
-                                                }
-                                            }
-                                            Some(crate::output_broker::LiveOutputEvent::End {
-                                                dropped_bytes: db,
-                                                terminal_status,
-                                            }) => {
-                                                let end = ClientResponse::TaskOutputEnd {
-                                                    task_id,
-                                                    dropped_bytes: db,
-                                                    terminal_status,
-                                                };
-                                                let _ = tokio::time::timeout(
-                                                    LIVE_CLIENT_WRITE_TIMEOUT,
-                                                    writer.send_msg(&end),
-                                                )
-                                                .await;
-                                                break;
-                                            }
-                                            None => {
-                                                let terminal_status = queue
-                                                    .get_task(&task_id)
-                                                    .await
-                                                    .filter(|i| i.state.is_terminal())
-                                                    .map(|i| i.state.into());
-                                                let end = ClientResponse::TaskOutputEnd {
-                                                    task_id,
-                                                    dropped_bytes,
-                                                    terminal_status,
-                                                };
-                                                let _ = tokio::time::timeout(
-                                                    LIVE_CLIENT_WRITE_TIMEOUT,
-                                                    writer.send_msg(&end),
-                                                )
-                                                .await;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let end = ClientResponse::TaskOutputEnd {
-                            task_id,
-                            dropped_bytes,
-                            terminal_status: sub.terminal_status,
-                        };
-                        let _ =
-                            tokio::time::timeout(LIVE_CLIENT_WRITE_TIMEOUT, writer.send_msg(&end))
-                                .await;
-                    }
-                }
-                drop(sub);
+                stream_subscribed_task_output(transport, &queue, shutdown_rx, task_id, sub).await;
                 break;
             }
         }
     }
 
     Ok(())
+}
+
+async fn stream_subscribed_task_output<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    transport: MessageTransport<S>,
+    queue: &TaskQueue,
+    mut shutdown_rx: watch::Receiver<bool>,
+    task_id: TaskId,
+    mut sub: crate::output_broker::OutputSubscription,
+) {
+    // Transition this dedicated connection into streaming mode (design 0109 D3),
+    // sending `TaskOutputChunk*` -> `TaskOutputEnd` and then closing cleanly.
+    const LIVE_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+    let (mut writer, mut reader) = transport.split();
+
+    let mut dropped_bytes = sub.dropped_bytes;
+    let mut write_failed = false;
+    for chunk in sub.replay.drain(..) {
+        let resp = ClientResponse::TaskOutputChunk {
+            task_id,
+            stream: chunk.stream,
+            seq: chunk.seq,
+            attempt: chunk.attempt,
+            dropped_bytes,
+            bytes: chunk.bytes,
+        };
+        if tokio::time::timeout(LIVE_CLIENT_WRITE_TIMEOUT, writer.send_msg(&resp))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
+            write_failed = true;
+            break;
+        }
+    }
+
+    if !write_failed {
+        if let Some(mut rx) = sub.rx.take() {
+            if *shutdown_rx.borrow() {
+                let end = ClientResponse::TaskOutputEnd {
+                    task_id,
+                    dropped_bytes,
+                    terminal_status: None,
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(2), writer.send_msg(&end)).await;
+            } else {
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                let end = ClientResponse::TaskOutputEnd {
+                                    task_id,
+                                    dropped_bytes,
+                                    terminal_status: None,
+                                };
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    writer.send_msg(&end),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                        peer_in = reader.recv_msg::<ClientMessage>() => {
+                            // Peer disconnected or sent unexpected frame on streaming conn.
+                            let _ = peer_in;
+                            break;
+                        }
+                        event = rx.recv() => {
+                            match event {
+                                Some(crate::output_broker::LiveOutputEvent::Chunk {
+                                    stream,
+                                    seq,
+                                    attempt,
+                                    dropped_bytes: db,
+                                    bytes,
+                                }) => {
+                                    dropped_bytes = db;
+                                    let resp = ClientResponse::TaskOutputChunk {
+                                        task_id,
+                                        stream,
+                                        seq,
+                                        attempt,
+                                        dropped_bytes,
+                                        bytes,
+                                    };
+                                    if tokio::time::timeout(
+                                        LIVE_CLIENT_WRITE_TIMEOUT,
+                                        writer.send_msg(&resp),
+                                    )
+                                    .await
+                                    .map_or(true, |r| r.is_err())
+                                    {
+                                        break;
+                                    }
+                                }
+                                Some(crate::output_broker::LiveOutputEvent::End {
+                                    dropped_bytes: db,
+                                    terminal_status,
+                                }) => {
+                                    let end = ClientResponse::TaskOutputEnd {
+                                        task_id,
+                                        dropped_bytes: db,
+                                        terminal_status,
+                                    };
+                                    let _ = tokio::time::timeout(
+                                        LIVE_CLIENT_WRITE_TIMEOUT,
+                                        writer.send_msg(&end),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                None => {
+                                    let terminal_status = queue
+                                        .get_task(&task_id)
+                                        .await
+                                        .filter(|i| i.state.is_terminal())
+                                        .map(|i| i.state.into());
+                                    let end = ClientResponse::TaskOutputEnd {
+                                        task_id,
+                                        dropped_bytes,
+                                        terminal_status,
+                                    };
+                                    let _ = tokio::time::timeout(
+                                        LIVE_CLIENT_WRITE_TIMEOUT,
+                                        writer.send_msg(&end),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let end = ClientResponse::TaskOutputEnd {
+                task_id,
+                dropped_bytes,
+                terminal_status: sub.terminal_status,
+            };
+            let _ = tokio::time::timeout(LIVE_CLIENT_WRITE_TIMEOUT, writer.send_msg(&end)).await;
+        }
+    }
+    drop(sub);
 }
 
 /// Seconds the joining machine has, after an admin approves, to confirm with `y` before the
@@ -1862,5 +1887,244 @@ where
         }
         _ => unreachable!("non-admin ClientMessage passed to handle_member_admin_message"),
     }
+    Ok(())
+}
+
+async fn persist_remote_pause_order(
+    store: crate::worker_pauses::WorkerPauseStore,
+    worker_id: Uuid,
+    pause: bool,
+    until_epoch_ms: Option<u64>,
+    reason: Option<String>,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || {
+        if pause {
+            store
+                .record_pause(worker_id, until_epoch_ms, reason)
+                .map(|o| o.order_id)
+        } else {
+            store.record_resume(worker_id).map(|(id, _)| id)
+        }
+    })
+    .await
+    .map_err(|e| format!("worker pause store task failed: {e}"))?
+    .map_err(|e| format!("failed to persist remote pause order: {e}"))
+}
+
+async fn handle_disconnected_worker_pause<S>(
+    transport: &mut MessageTransport<S>,
+    auth_ctx: &MasterAuthContext,
+    worker_id: Uuid,
+    pause: bool,
+) -> GridResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    if !pause && auth_ctx.worker_pauses.has_active_order(worker_id) {
+        match persist_remote_pause_order(
+            auth_ctx.worker_pauses.clone(),
+            worker_id,
+            false,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(order_id) => {
+                send_client_response(
+                    transport,
+                    &ClientResponse::WorkerPauseResult {
+                        worker_id,
+                        order_id,
+                        paused: false,
+                        confirmed: false,
+                        message: "Cleared pending remote pause order for disconnected worker"
+                            .into(),
+                    },
+                )
+                .await?;
+            }
+            Err(message) => {
+                send_client_response(transport, &ClientResponse::Error { message }).await?;
+            }
+        }
+        return Ok(());
+    }
+    send_client_response(
+        transport,
+        &ClientResponse::Error {
+            message: format!("Worker {worker_id} is not connected"),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Handles `ClientMessage::SetWorkerPause` (design 0131 D4 / P13-D):
+/// - Accepted only from an owner key or the running master machine's live key.
+/// - Refuses workers without `ProtocolCapabilities::REMOTE_PAUSE` (e.g. `0.5.1` / protocol 12)
+///   with a clear upgrade message; never sends `MasterMessage::SetPause` to them.
+/// - Persists open pause orders in `worker_pauses.json` (and removes on resume), sends
+///   `MasterMessage::SetPause`, and waits up to `remote_pause_confirm_timeout` (10 s default) for
+///   `WorkerMessage::PauseState` confirmation (returning `"not confirmed"` on timeout).
+#[allow(clippy::too_many_arguments)]
+async fn handle_set_worker_pause<S>(
+    transport: &mut MessageTransport<S>,
+    auth_ctx: &MasterAuthContext,
+    v3_peer: Option<&AuthenticatedV3Peer>,
+    registry: &WorkerRegistry,
+    scheduler_notify: &Arc<tokio::sync::Notify>,
+    worker_id: Uuid,
+    pause: bool,
+    until_epoch_ms: Option<u64>,
+    reason: Option<String>,
+) -> GridResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    if let Some(version) = transport.last_peer_version() {
+        let min_ver = rusty_grid_core::protocol::PROTOCOL_VERSION_REMOTE_PAUSE_SINCE;
+        if version < min_ver {
+            send_client_response(
+                transport,
+                &ClientResponse::Error {
+                    message: format!(
+                        "SetWorkerPause requires protocol version {min_ver} or newer (peer sent v{version})"
+                    ),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+        transport.set_peer_version(version);
+    }
+
+    let authorized = v3_peer.is_some_and(|peer| {
+        peer.purpose == HandshakePurpose::Member
+            && auth_ctx.members.is_owner_or_local_host(&peer.public_key)
+    });
+    if !authorized {
+        send_client_response(
+            transport,
+            &ClientResponse::Error {
+                message: "Remote worker pause/resume requires an owner device key or the master machine's key".into(),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if pause {
+        if let Err(msg) = crate::worker_pauses::validate_remote_pause_until(until_epoch_ms) {
+            send_client_response(transport, &ClientResponse::Error { message: msg }).await?;
+            return Ok(());
+        }
+    }
+
+    let Some((worker_name, peer_version, features)) = registry
+        .get_connected_worker_remote_pause_info(&worker_id)
+        .await
+    else {
+        return handle_disconnected_worker_pause(transport, auth_ctx, worker_id, pause).await;
+    };
+
+    if !features.contains(rusty_grid_core::protocol::ProtocolCapabilities::REMOTE_PAUSE)
+        || peer_version < rusty_grid_core::protocol::PROTOCOL_VERSION_REMOTE_PAUSE_SINCE
+    {
+        send_client_response(
+            transport,
+            &ClientResponse::Error {
+                message: format!(
+                    "Worker '{worker_name}' ({worker_id}) is running an older release (protocol {peer_version}) without remote pause support; update that worker to the new release first"
+                ),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let clean_reason = crate::worker_pauses::sanitize_pause_reason(reason);
+    let order_id = match persist_remote_pause_order(
+        auth_ctx.worker_pauses.clone(),
+        worker_id,
+        pause,
+        until_epoch_ms,
+        clean_reason.clone(),
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(message) => {
+            send_client_response(transport, &ClientResponse::Error { message }).await?;
+            return Ok(());
+        }
+    };
+
+    let confirm_rx = auth_ctx
+        .worker_pauses
+        .register_confirm_waiter(worker_id, order_id);
+    registry
+        .set_remote_paused(&worker_id, pause, if pause { until_epoch_ms } else { None })
+        .await;
+
+    let directive = rusty_grid_core::protocol::MasterMessage::SetPause {
+        order_id,
+        pause,
+        until_epoch_ms: if pause { until_epoch_ms } else { None },
+        reason: if pause { clean_reason } else { None },
+    };
+    if let Err(e) = registry.send_to_worker(&worker_id, directive).await {
+        auth_ctx
+            .worker_pauses
+            .remove_confirm_waiter(worker_id, order_id);
+        send_client_response(
+            transport,
+            &ClientResponse::Error {
+                message: format!("Failed to send pause order to worker {worker_id}: {e}"),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let reply = match tokio::time::timeout(auth_ctx.remote_pause_confirm_timeout, confirm_rx).await
+    {
+        Ok(Ok(worker_paused)) => {
+            if !pause && !worker_paused {
+                registry.clear_remote_pause_and_holdback(&worker_id).await;
+                scheduler_notify.notify_one();
+            }
+            let message = match (pause, worker_paused) {
+                (true, true) => "Worker paused".to_string(),
+                (false, false) => "Worker resumed".to_string(),
+                (false, true) => {
+                    "Remote pause lifted; worker remains paused locally at the machine".to_string()
+                }
+                (true, false) => {
+                    "Remote pause was not applied (expired or overridden locally)".to_string()
+                }
+            };
+            ClientResponse::WorkerPauseResult {
+                worker_id,
+                order_id,
+                paused: worker_paused,
+                confirmed: true,
+                message,
+            }
+        }
+        Ok(Err(_)) | Err(_) => {
+            auth_ctx
+                .worker_pauses
+                .remove_confirm_waiter(worker_id, order_id);
+            ClientResponse::WorkerPauseResult {
+                worker_id,
+                order_id,
+                paused: pause,
+                confirmed: false,
+                message: "not confirmed".to_string(),
+            }
+        }
+    };
+    send_client_response(transport, &reply).await?;
     Ok(())
 }

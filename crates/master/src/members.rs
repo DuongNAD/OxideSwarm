@@ -160,6 +160,9 @@ pub struct MembersFile {
     /// Public keys of revoked members that are permanently refused re-enrollment (design 0051 G4).
     #[serde(default)]
     pub revoked_keys: Vec<PublicKey>,
+    /// Public keys of the owner's devices (0, 1, or 2 keys; design 0130 D2 / design 0131 D4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_keys: Vec<PublicKey>,
 }
 
 impl Default for MembersFile {
@@ -172,6 +175,7 @@ impl Default for MembersFile {
             worker_last_seq: BTreeMap::new(),
             v2_worker_seq: BTreeMap::new(),
             revoked_keys: Vec::new(),
+            owner_keys: Vec::new(),
         }
     }
 }
@@ -286,6 +290,7 @@ struct PersistentMemberState {
     v2_worker_seq: BTreeMap<Uuid, u64>,
     next_worker_seq: u64,
     revoked_keys: HashSet<PublicKey>,
+    owner_keys: Vec<PublicKey>,
 }
 
 impl PersistentMemberState {
@@ -302,6 +307,7 @@ impl PersistentMemberState {
             worker_last_seq: self.worker_last_seq.clone(),
             v2_worker_seq: self.v2_worker_seq.clone(),
             revoked_keys,
+            owner_keys: self.owner_keys.clone(),
         }
     }
 
@@ -388,8 +394,12 @@ struct MemberStoreInner {
     save_path: Option<PathBuf>,
     auth_mode: AuthMode,
     state_generation: u64,
+    /// Live public key of the running master machine's own `node.key` (never persisted to
+    /// `members.json` so handover drops the old host's local privilege; design 0130 D2 / 0131 D4).
+    local_host_pubkey: Option<PublicKey>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum AdminMutationPlan<T, R> {
     NoOp(R),
     Persist {
@@ -1170,6 +1180,27 @@ impl MemberStore {
             guard.state.next_worker_seq = seq;
             guard.state.worker_owners = parsed.worker_owners;
             guard.state.revoked_keys = parsed.revoked_keys.into_iter().collect();
+            let mut deduped_owners = Vec::new();
+            for pk in parsed.owner_keys {
+                if guard.state.revoked_keys.contains(&pk) {
+                    tracing::warn!(
+                        member_id = %pk.member_id(),
+                        "Dropped revoked public key from owner_keys while loading members.json"
+                    );
+                    continue;
+                }
+                if !deduped_owners.contains(&pk) {
+                    deduped_owners.push(pk);
+                }
+            }
+            if deduped_owners.len() > 2 {
+                return Err(GridError::Config(format!(
+                    "invalid members file {}: owner_keys contains {} entries (maximum 2)",
+                    source_path.display(),
+                    deduped_owners.len()
+                )));
+            }
+            guard.state.owner_keys = deduped_owners;
             // A claim whose owner is no member (left by a registration that landed right after a
             // revocation in an older release) would lock its worker id for ever.
             let orphans = guard.state.prune_non_member_claims();
@@ -1240,6 +1271,95 @@ impl MemberStore {
         }
     }
 
+    /// Returns the configured owner device public keys (0, 1, or 2 keys; design 0130 D2 / 0131 D4).
+    pub fn owner_keys(&self) -> Vec<PublicKey> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .owner_keys
+            .clone()
+    }
+
+    /// Returns `true` if `pubkey` is marked as an owner device and currently enrolled as `admin`.
+    pub fn is_owner(&self, pubkey: &PublicKey) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.state.owner_keys.contains(pubkey)
+            && guard
+                .state
+                .by_pubkey
+                .get(pubkey)
+                .is_some_and(MemberEntry::has_admin_role)
+    }
+
+    /// Returns the live public key of the running master machine's own `node.key`, if known.
+    pub fn local_host_pubkey(&self) -> Option<PublicKey> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_host_pubkey
+    }
+
+    /// Records the live public key of the running master machine's own `node.key` (in-memory only).
+    pub fn set_local_host_pubkey(&self, pubkey: Option<PublicKey>) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_host_pubkey = pubkey;
+    }
+
+    /// Returns `true` if `pubkey` is an active owner key or the running master machine's own key
+    /// (enrolled as an active member and not revoked; design 0131 D4).
+    pub fn is_owner_or_local_host(&self, pubkey: &PublicKey) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let is_active_admin = guard
+            .state
+            .by_pubkey
+            .get(pubkey)
+            .is_some_and(MemberEntry::has_admin_role)
+            && !guard.state.revoked_keys.contains(pubkey);
+        if !is_active_admin {
+            return false;
+        }
+        guard.state.owner_keys.contains(pubkey) || guard.local_host_pubkey == Some(*pubkey)
+    }
+
+    /// Marks an enrolled `admin` public key as an owner device (up to 2 keys, persisting
+    /// `members.json` when backed by disk). Compatible with CT1's `owner_keys` schema.
+    pub fn set_owner_key(&self, pubkey: PublicKey) -> GridResult<()> {
+        self.run_admin_mutation(
+            |guard| {
+                let is_admin = guard
+                    .state
+                    .by_pubkey
+                    .get(&pubkey)
+                    .is_some_and(MemberEntry::has_admin_role);
+                if !is_admin {
+                    return Err(GridError::Config(format!(
+                        "member {} must have the admin role to be marked as an owner device",
+                        pubkey.member_id()
+                    )));
+                }
+                if guard.state.owner_keys.contains(&pubkey) {
+                    return Ok(AdminMutationPlan::NoOp(()));
+                }
+                if guard.state.owner_keys.len() >= 2 {
+                    return Err(GridError::Config(
+                        "cannot set more than 2 owner devices".into(),
+                    ));
+                }
+                let mut staged = guard.state.clone();
+                staged.owner_keys.push(pubkey);
+                Ok(AdminMutationPlan::Persist { staged, token: () })
+            },
+            |guard, (), _| {
+                if !guard.state.owner_keys.contains(&pubkey) {
+                    guard.state.owner_keys.push(pubkey);
+                }
+            },
+        )
+    }
+
     /// Ensures the master host's own `node.key` is enrolled with the `admin` role (design 0051 D6).
     /// When `persist` is `false`, the save path is cleared so nothing is written to disk.
     pub fn ensure_local_host_admin(
@@ -1289,6 +1409,7 @@ impl MemberStore {
                     );
                     return Ok(AdminMutationPlan::NoOp(()));
                 }
+                guard.local_host_pubkey = Some(host_pubkey);
                 let needs_update = match guard.state.by_pubkey.get(&host_pubkey) {
                     Some(entry) => !entry.roles.contains(&MemberRole::Admin),
                     None => true,
@@ -1304,6 +1425,7 @@ impl MemberStore {
                 })
             },
             |guard, name, _| {
+                guard.local_host_pubkey = Some(host_pubkey);
                 apply_host_admin(&mut guard.state, name);
                 let next_gen = guard
                     .member_generations

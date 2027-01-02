@@ -67,6 +67,9 @@ pub const PROTOCOL_VERSION_CANCELLED_TASKS_SINCE: u32 = 11;
 /// [`PROTOCOL_VERSION_CURRENT`] so protocol-12 (`v0.5.1`) peers keep live output and `cached`
 /// under protocol 13+ masters (design 0131 D1).
 pub const PROTOCOL_VERSION_LIVE_OUTPUT_SINCE: u32 = 12;
+/// Protocol version that introduced remote worker pause/resume (`SetWorkerPause`, `SetPause`,
+/// `PauseState`, `WorkerPauseResult`, and `ProtocolCapabilities::REMOTE_PAUSE`; design 0131 D4).
+pub const PROTOCOL_VERSION_REMOTE_PAUSE_SINCE: u32 = 13;
 /// Protocol version assumed when a JSON peer omits `protocol_version`.
 pub const LEGACY_UNVERSIONED_PROTOCOL_VERSION: u32 = 2;
 
@@ -150,6 +153,9 @@ impl ProtocolCapabilities {
     pub const TREE_V2: Self = Self(1 << 13);
     /// Live task stdout/stderr chunk streaming (`WorkerMessage::TaskOutputChunk`, AX-3, design 0109).
     pub const LIVE_OUTPUT: Self = Self(1 << 14);
+    /// Remote pause and resume initiated by an owner device or the master machine
+    /// (`MasterMessage::SetPause`, `WorkerMessage::PauseState`; design 0131 D4, protocol 13).
+    pub const REMOTE_PAUSE: Self = Self(1 << 15);
 
     pub const fn all_supported() -> Self {
         Self(
@@ -165,7 +171,8 @@ impl ProtocolCapabilities {
                 | Self::THREE_D.0
                 | Self::SESSION_RESUME.0
                 | Self::TREE_V2.0
-                | Self::LIVE_OUTPUT.0,
+                | Self::LIVE_OUTPUT.0
+                | Self::REMOTE_PAUSE.0,
         )
     }
 
@@ -393,6 +400,14 @@ pub enum WorkerMessage {
         seq: u64,
         bytes: TaskBytes,
     },
+    /// Confirms application of a remote pause/resume order (`MasterMessage::SetPause`) or notifies
+    /// the Master that a remote pause order was cleared locally (`worker resume`) or expired
+    /// (design 0131 D4, protocol 13). Appended last so existing positional indices do not move.
+    PauseState {
+        worker_id: Uuid,
+        order_id: u64,
+        paused: bool,
+    },
 }
 
 impl WorkerMessage {
@@ -421,6 +436,7 @@ impl WorkerMessage {
             Self::BlobRequest { .. } => "BlobRequest",
             Self::ResumeSession { .. } => "ResumeSession",
             Self::TaskOutputChunk { .. } => "TaskOutputChunk",
+            Self::PauseState { .. } => "PauseState",
         }
     }
 
@@ -439,6 +455,7 @@ impl WorkerMessage {
             Self::BlobRequest { .. } => Uuid::nil(),
             Self::ResumeSession { worker_id, .. } => *worker_id,
             Self::TaskOutputChunk { worker_id, .. } => *worker_id,
+            Self::PauseState { worker_id, .. } => *worker_id,
         }
     }
 }
@@ -507,6 +524,15 @@ pub enum MasterMessage {
     BlobReply {
         request_id: u64,
         reply: crate::blob_transfer::BlobReply,
+    },
+    /// Remote pause or resume directive sent only to a worker advertising
+    /// [`ProtocolCapabilities::REMOTE_PAUSE`] (design 0131 D4, protocol 13). Appended last so
+    /// existing positional (bincode) variant indices do not move.
+    SetPause {
+        order_id: u64,
+        pause: bool,
+        until_epoch_ms: Option<u64>,
+        reason: Option<String>,
     },
 }
 
@@ -689,6 +715,7 @@ impl MasterMessage {
             Self::RoleHandoverAck { .. } => "RoleHandoverAck",
             Self::UnknownVariant { .. } => "UnknownVariant",
             Self::BlobReply { .. } => "BlobReply",
+            Self::SetPause { .. } => "SetPause",
         }
     }
 }
@@ -776,6 +803,15 @@ pub enum ClientMessage {
         task_id: TaskId,
         after_seq: Option<u64>,
         follow: bool,
+    },
+    /// Pauses or resumes a worker from afar (design 0131 D4, protocol 13; accepted only from an
+    /// owner key or the master machine's live key). Appended last so existing positional indices
+    /// do not move.
+    SetWorkerPause {
+        worker_id: Uuid,
+        pause: bool,
+        until_epoch_ms: Option<u64>,
+        reason: Option<String>,
     },
 }
 
@@ -926,6 +962,15 @@ pub enum ClientResponse {
         dropped_bytes: u64,
         terminal_status: Option<TaskStatus>,
     },
+    /// Answer to `ClientMessage::SetWorkerPause` (design 0131 D4, protocol 13). Appended last so
+    /// existing positional indices do not move.
+    WorkerPauseResult {
+        worker_id: Uuid,
+        order_id: u64,
+        paused: bool,
+        confirmed: bool,
+        message: String,
+    },
 }
 
 impl ClientResponse {
@@ -936,13 +981,21 @@ impl ClientResponse {
     /// `TaskOutputEnd`). Protocol 13 (design 0131 D1) adds new variants at the end of enums without
     /// changing any existing message or struct, so `version >= PROTOCOL_VERSION_LIVE_OUTPUT_SINCE`
     /// (`>= 12`, including `v0.5.1` peers inside the `12..=13` window) keeps `cached` and live
-    /// output streaming intact.
+    /// output streaming intact while never exposing protocol-13-only variants (`WorkerPauseResult`)
+    /// to protocol-12 peers.
     ///
     /// For `version < PROTOCOL_VERSION_LIVE_OUTPUT_SINCE` (`< 12`), live output streaming degrades
     /// to an explicit protocol-12 error and `TaskCompleted` folds `cached = false`. For
     /// `version < PROTOCOL_VERSION_CANCELLED_TASKS_SINCE` (`< 11`), `ClusterStatus` also folds
     /// `cancelled_tasks` into `failed_tasks`.
     pub fn for_peer(&self, version: u32) -> Self {
+        if version < PROTOCOL_VERSION_REMOTE_PAUSE_SINCE
+            && matches!(self, Self::WorkerPauseResult { .. })
+        {
+            return Self::Error {
+                message: "Remote worker pause requires protocol 13 or newer".to_string(),
+            };
+        }
         if version >= PROTOCOL_VERSION_LIVE_OUTPUT_SINCE {
             return self.clone();
         }

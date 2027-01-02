@@ -75,7 +75,9 @@ pub use tasks_and_blobs::{
 };
 #[cfg(feature = "dashboard")]
 pub use tasks_and_blobs::{handle_task_progress_with_broadcast, handle_task_result_with_broadcast};
-use tasks_and_blobs::{spawn_blob_store_sweeper, terminal_result};
+use tasks_and_blobs::{
+    spawn_blob_store_sweeper, spawn_remote_pause_expiry_sweeper, terminal_result,
+};
 
 use crate::action_cache::{
     ActionCache, ActionCacheConfig, ACTION_CACHE_FILE, DEFAULT_ACTION_CACHE_MAX_BYTES,
@@ -240,6 +242,8 @@ pub struct ServerConfig {
     pub members: Arc<MemberStore>,
     /// True when `with_members` was called explicitly so `bind_full` does not overwrite it from `state_dir`.
     members_explicit: bool,
+    /// Maximum wait for a worker to confirm `MasterMessage::SetPause` (design 0131 D4, default 10 s).
+    pub remote_pause_confirm_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -299,6 +303,8 @@ impl Default for ServerConfig {
             local_node_key_path: None,
             members: Arc::new(MemberStore::new()),
             members_explicit: false,
+            remote_pause_confirm_timeout:
+                crate::worker_pauses::DEFAULT_REMOTE_PAUSE_CONFIRM_TIMEOUT,
         }
     }
 }
@@ -625,6 +631,12 @@ impl ServerConfig {
         members.set_auth_mode(self.auth_mode);
         self.members = Arc::new(members);
         self.members_explicit = true;
+        self
+    }
+
+    /// Overrides the remote pause confirmation timeout (default: 10 s, design 0131 D4).
+    pub fn with_remote_pause_confirm_timeout(mut self, timeout: Duration) -> Self {
+        self.remote_pause_confirm_timeout = timeout;
         self
     }
 }
@@ -990,17 +1002,7 @@ impl MasterServer {
             info!(port = local_addr.port(), path = %port_path.display(), "Port file published");
         }
 
-        let auth_ctx = MasterAuthContext {
-            auth_mode: config.auth_mode,
-            master_noise_key: config.master_noise_key.clone(),
-            master_noise_key_path: config.master_noise_key_path.clone(),
-            local_node_key_path: config.local_node_key_path.clone(),
-            ephemeral_without_state_dir: config.ephemeral_key && config.state_dir.is_none(),
-            members: Arc::clone(&config.members),
-            member_connections: crate::member_connections::MemberConnections::default(),
-            p2p_ticket: p2p_ticket.clone(),
-            enroll_confirm_timeout: Duration::from_secs(ENROLL_CONFIRM_TIMEOUT_SECS),
-        };
+        let auth_ctx = MasterAuthContext::from_server_config(&config, p2p_ticket.clone())?;
 
         Ok(Self {
             config,
@@ -1292,6 +1294,7 @@ impl MasterServer {
 
         // 3. Spawn Heartbeat Reaper with Queue Failover
         let reaper_shutdown_rx = shutdown_rx.clone();
+        let pause_sweep_interval = reaper_config.scan_interval.min(Duration::from_secs(1));
         #[cfg(feature = "dashboard")]
         crate::reaper::spawn_reaper_with_broadcast(
             registry.clone(),
@@ -1356,10 +1359,9 @@ impl MasterServer {
         };
 
         // Pins of finished tasks are released here when no result released them (failover out of
-        // retries, the reaper, a cancellation), and stalled uploads are dropped.
-        if let Some(store) = blob_store {
-            spawn_blob_store_sweeper(store, handle.queue().clone(), shutdown_rx.clone());
-        }
+        // retries, the reaper, a cancellation), and stalled uploads are dropped; timed remote
+        // pause orders also expire in the background.
+        spawn_background_sweepers(&handle, blob_store, pause_sweep_interval, &shutdown_rx);
 
         // 4. Spawn Unified Web Observability & Control Dashboard (if enabled)
         #[cfg(feature = "dashboard")]
@@ -1697,6 +1699,24 @@ async fn resolve_p2p_secret_key(key_path_opt: Option<&Path>) -> GridResult<iroh:
             Ok(secret_key)
         }
     }
+}
+
+fn spawn_background_sweepers(
+    handle: &MasterHandle,
+    blob_store: Option<Arc<BlobStore>>,
+    pause_sweep_interval: Duration,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if let Some(store) = blob_store {
+        spawn_blob_store_sweeper(store, handle.queue().clone(), shutdown_rx.clone());
+    }
+    spawn_remote_pause_expiry_sweeper(
+        handle.worker_pauses().clone(),
+        handle.registry().clone(),
+        handle.scheduler_notify().clone(),
+        pause_sweep_interval,
+        shutdown_rx.clone(),
+    );
 }
 
 /// Pause between `accept()` retries after an error, so that a persistent failure (out of file
@@ -2198,6 +2218,11 @@ impl MasterHandle {
     /// Returns the enrolled [`MemberStore`] for this master.
     pub fn members(&self) -> &Arc<MemberStore> {
         &self.members
+    }
+
+    /// Returns the persistent remote worker pause store (`worker_pauses.json`, design 0131 D4).
+    pub fn worker_pauses(&self) -> &crate::worker_pauses::WorkerPauseStore {
+        &self.auth_ctx.worker_pauses
     }
 
     /// Returns the shared OXS-AUTH v3 auth context (member store, connection registry, keys).

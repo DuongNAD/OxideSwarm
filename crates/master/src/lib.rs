@@ -30,6 +30,7 @@ pub mod store;
 #[cfg(feature = "dashboard")]
 pub mod web_ui;
 pub mod worker_index;
+pub mod worker_pauses;
 
 pub use action_cache::{
     ActionCache, ActionCacheConfig, ActionCacheStats, ACTION_CACHE_FILE,
@@ -83,6 +84,9 @@ pub use server::{
     DEFAULT_MASTER_MAX_BATCH_SIZE, DEFAULT_SESSION_RESUME_HOLD, DEFAULT_SESSION_RESUME_HOLD_SECS,
 };
 pub use speed::{SpeedBook, SpeedEntry, TaskKey, EMA_WEIGHT, MAX_SPEED_KEYS, MAX_WORKERS_PER_KEY};
+pub use worker_pauses::{
+    RemotePauseOrder, WorkerPauseStore, DEFAULT_REMOTE_PAUSE_CONFIRM_TIMEOUT, WORKER_PAUSES_FILE,
+};
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

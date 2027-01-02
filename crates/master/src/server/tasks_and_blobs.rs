@@ -490,6 +490,40 @@ pub(crate) fn feature_announcement(
     master_features::announcement(&features)
 }
 
+/// Prunes expired remote worker pause orders (`worker_pauses.json`, design 0131 D4) so timed
+/// remote pauses end automatically on the master side too and wake the scheduler.
+pub(super) fn spawn_remote_pause_expiry_sweeper(
+    worker_pauses: crate::worker_pauses::WorkerPauseStore,
+    registry: WorkerRegistry,
+    scheduler_notify: Arc<tokio::sync::Notify>,
+    sweep_interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let interval = sweep_interval.max(Duration::from_millis(50));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let expired = worker_pauses.prune_expired();
+                    if !expired.is_empty() {
+                        for wid in expired {
+                            registry.set_remote_paused(&wid, false, None).await;
+                        }
+                        scheduler_notify.notify_one();
+                    }
+                }
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow_and_update() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Releases the input blob pins of tasks that finished without a result that released them
 /// (failover out of retries, the reaper, a cancellation), releases terminal output pins once
 /// their retention period has elapsed, and drops uploads that stalled.

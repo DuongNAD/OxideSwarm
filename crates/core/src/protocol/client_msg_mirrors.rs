@@ -127,6 +127,16 @@ pub(super) enum HumanClientMessage {
         #[serde(default = "default_protocol_version")]
         protocol_version: u32,
     },
+    SetWorkerPause {
+        worker_id: Uuid,
+        pause: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_epoch_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -223,6 +233,13 @@ pub(super) enum BinaryClientMessage {
         task_id: TaskId,
         after_seq: Option<u64>,
         follow: bool,
+        protocol_version: u32,
+    },
+    SetWorkerPause {
+        worker_id: Uuid,
+        pause: bool,
+        until_epoch_ms: Option<u64>,
+        reason: Option<String>,
         protocol_version: u32,
     },
 }
@@ -484,6 +501,18 @@ impl HumanClientMessage {
                 follow,
                 protocol_version,
             },
+            ClientMessage::SetWorkerPause {
+                worker_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            } => HumanClientMessage::SetWorkerPause {
+                worker_id,
+                pause,
+                until_epoch_ms,
+                reason,
+                protocol_version,
+            },
         }
     }
 
@@ -539,6 +568,9 @@ impl HumanClientMessage {
                 protocol_version, ..
             }
             | Self::SubscribeTaskOutput {
+                protocol_version, ..
+            }
+            | Self::SetWorkerPause {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -651,6 +683,18 @@ impl BinaryClientMessage {
                 follow,
                 protocol_version,
             },
+            ClientMessage::SetWorkerPause {
+                worker_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            } => BinaryClientMessage::SetWorkerPause {
+                worker_id,
+                pause,
+                until_epoch_ms,
+                reason,
+                protocol_version,
+            },
         }
     }
 
@@ -706,6 +750,9 @@ impl BinaryClientMessage {
                 protocol_version, ..
             }
             | Self::SubscribeTaskOutput {
+                protocol_version, ..
+            }
+            | Self::SetWorkerPause {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -805,6 +852,18 @@ impl From<HumanClientMessage> for ClientMessage {
                 after_seq,
                 follow,
             },
+            HumanClientMessage::SetWorkerPause {
+                worker_id,
+                pause,
+                until_epoch_ms,
+                reason,
+                ..
+            } => ClientMessage::SetWorkerPause {
+                worker_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            },
         }
     }
 }
@@ -903,6 +962,18 @@ impl From<BinaryClientMessage> for ClientMessage {
                 task_id,
                 after_seq,
                 follow,
+            },
+            BinaryClientMessage::SetWorkerPause {
+                worker_id,
+                pause,
+                until_epoch_ms,
+                reason,
+                ..
+            } => ClientMessage::SetWorkerPause {
+                worker_id,
+                pause,
+                until_epoch_ms,
+                reason,
             },
         }
     }

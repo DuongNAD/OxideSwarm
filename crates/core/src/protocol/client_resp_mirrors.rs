@@ -192,6 +192,15 @@ pub(super) enum HumanClientResponse {
         #[serde(default = "default_protocol_version")]
         protocol_version: u32,
     },
+    WorkerPauseResult {
+        worker_id: Uuid,
+        order_id: u64,
+        paused: bool,
+        confirmed: bool,
+        message: String,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -342,6 +351,14 @@ pub(super) enum BinaryClientResponse {
         task_id: TaskId,
         dropped_bytes: u64,
         terminal_status: Option<TaskStatus>,
+        protocol_version: u32,
+    },
+    WorkerPauseResult {
+        worker_id: Uuid,
+        order_id: u64,
+        paused: bool,
+        confirmed: bool,
+        message: String,
         protocol_version: u32,
     },
 }
@@ -629,6 +646,12 @@ impl HumanClientResponse {
                 workspaces,
                 protocol_version,
             },
+            other => Self::from_client_response_admin(other, protocol_version),
+        }
+    }
+
+    fn from_client_response_admin(msg: ClientResponse, protocol_version: u32) -> Self {
+        match msg {
             ClientResponse::EnrollPending { pending_id } => HumanClientResponse::EnrollPending {
                 pending_id,
                 protocol_version,
@@ -748,6 +771,21 @@ impl HumanClientResponse {
                 terminal_status,
                 protocol_version,
             },
+            ClientResponse::WorkerPauseResult {
+                worker_id,
+                order_id,
+                paused,
+                confirmed,
+                message,
+            } => HumanClientResponse::WorkerPauseResult {
+                worker_id,
+                order_id,
+                paused,
+                confirmed,
+                message,
+                protocol_version,
+            },
+            _ => unreachable!("non-admin variants handled in from_client_response"),
         }
     }
 
@@ -833,6 +871,9 @@ impl HumanClientResponse {
                 protocol_version, ..
             }
             | Self::TaskOutputEnd {
+                protocol_version, ..
+            }
+            | Self::WorkerPauseResult {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -936,6 +977,12 @@ impl BinaryClientResponse {
                 workspaces,
                 protocol_version,
             },
+            other => Self::from_client_response_admin(other, protocol_version),
+        }
+    }
+
+    fn from_client_response_admin(msg: ClientResponse, protocol_version: u32) -> Self {
+        match msg {
             ClientResponse::EnrollPending { pending_id } => BinaryClientResponse::EnrollPending {
                 pending_id,
                 protocol_version,
@@ -1055,6 +1102,21 @@ impl BinaryClientResponse {
                 terminal_status,
                 protocol_version,
             },
+            ClientResponse::WorkerPauseResult {
+                worker_id,
+                order_id,
+                paused,
+                confirmed,
+                message,
+            } => BinaryClientResponse::WorkerPauseResult {
+                worker_id,
+                order_id,
+                paused,
+                confirmed,
+                message,
+                protocol_version,
+            },
+            _ => unreachable!("non-admin variants handled in from_client_response"),
         }
     }
 
@@ -1140,6 +1202,9 @@ impl BinaryClientResponse {
                 protocol_version, ..
             }
             | Self::TaskOutputEnd {
+                protocol_version, ..
+            }
+            | Self::WorkerPauseResult {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -1323,6 +1388,20 @@ impl From<HumanClientResponse> for ClientResponse {
                 dropped_bytes,
                 terminal_status,
             },
+            HumanClientResponse::WorkerPauseResult {
+                worker_id,
+                order_id,
+                paused,
+                confirmed,
+                message,
+                ..
+            } => ClientResponse::WorkerPauseResult {
+                worker_id,
+                order_id,
+                paused,
+                confirmed,
+                message,
+            },
         }
     }
 }
@@ -1500,6 +1579,20 @@ impl From<BinaryClientResponse> for ClientResponse {
                 dropped_bytes,
                 terminal_status,
             },
+            BinaryClientResponse::WorkerPauseResult {
+                worker_id,
+                order_id,
+                paused,
+                confirmed,
+                message,
+                ..
+            } => ClientResponse::WorkerPauseResult {
+                worker_id,
+                order_id,
+                paused,
+                confirmed,
+                message,
+            },
         }
     }
 }
@@ -1560,7 +1653,17 @@ pub(super) fn serialize_client_response_for_peer(
     codec: super::WireCodec,
 ) -> Result<bytes::Bytes, super::ProtocolError> {
     if peer_version >= super::PROTOCOL_VERSION_LIVE_OUTPUT_SINCE {
-        return serialize_client_response_with_version(msg, peer_version, codec);
+        let adapted = msg.for_peer(peer_version);
+        if matches!(adapted, ClientResponse::Error { .. })
+            && !matches!(msg, ClientResponse::Error { .. })
+        {
+            return serialize_client_response_with_version(
+                &adapted,
+                super::PROTOCOL_VERSION_CURRENT,
+                codec,
+            );
+        }
+        return serialize_client_response_with_version(&adapted, peer_version, codec);
     }
     let adapted = msg.for_peer(peer_version);
     if matches!(adapted, ClientResponse::Error { .. }) {

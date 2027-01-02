@@ -106,6 +106,11 @@ enum HumanWorkerMessage {
         seq: u64,
         bytes: TaskBytes,
     },
+    PauseState {
+        worker_id: Uuid,
+        order_id: u64,
+        paused: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -191,6 +196,11 @@ enum BinaryWorkerMessage {
         stream: OutputStream,
         seq: u64,
         bytes: TaskBytes,
+    },
+    PauseState {
+        worker_id: Uuid,
+        order_id: u64,
+        paused: bool,
     },
 }
 
@@ -452,6 +462,15 @@ impl From<WorkerMessage> for HumanWorkerMessage {
                 seq,
                 bytes,
             },
+            WorkerMessage::PauseState {
+                worker_id,
+                order_id,
+                paused,
+            } => HumanWorkerMessage::PauseState {
+                worker_id,
+                order_id,
+                paused,
+            },
         }
     }
 }
@@ -578,6 +597,15 @@ impl From<HumanWorkerMessage> for WorkerMessage {
                 stream,
                 seq,
                 bytes,
+            },
+            HumanWorkerMessage::PauseState {
+                worker_id,
+                order_id,
+                paused,
+            } => WorkerMessage::PauseState {
+                worker_id,
+                order_id,
+                paused,
             },
         }
     }
@@ -706,6 +734,15 @@ impl From<WorkerMessage> for BinaryWorkerMessage {
                 seq,
                 bytes,
             },
+            WorkerMessage::PauseState {
+                worker_id,
+                order_id,
+                paused,
+            } => BinaryWorkerMessage::PauseState {
+                worker_id,
+                order_id,
+                paused,
+            },
         }
     }
 }
@@ -833,6 +870,15 @@ impl From<BinaryWorkerMessage> for WorkerMessage {
                 seq,
                 bytes,
             },
+            BinaryWorkerMessage::PauseState {
+                worker_id,
+                order_id,
+                paused,
+            } => WorkerMessage::PauseState {
+                worker_id,
+                order_id,
+                paused,
+            },
         }
     }
 }
@@ -910,6 +956,14 @@ enum HumanMasterMessage {
         request_id: u64,
         reply: crate::blob_transfer::BlobReply,
     },
+    SetPause {
+        order_id: u64,
+        pause: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_epoch_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 /// The bincode mirror of [`MasterMessage`] (`MasterMessage` layout is shared across v10 and v11).
@@ -956,6 +1010,12 @@ pub(super) enum BinaryMasterMessage {
     BlobReply {
         request_id: u64,
         reply: crate::blob_transfer::BlobReply,
+    },
+    SetPause {
+        order_id: u64,
+        pause: bool,
+        until_epoch_ms: Option<u64>,
+        reason: Option<String>,
     },
 }
 
@@ -1084,6 +1144,17 @@ impl From<MasterMessage> for HumanMasterMessage {
             MasterMessage::BlobReply { request_id, reply } => {
                 HumanMasterMessage::BlobReply { request_id, reply }
             }
+            MasterMessage::SetPause {
+                order_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            } => HumanMasterMessage::SetPause {
+                order_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            },
         }
     }
 }
@@ -1144,6 +1215,17 @@ impl From<HumanMasterMessage> for MasterMessage {
             HumanMasterMessage::BlobReply { request_id, reply } => {
                 MasterMessage::BlobReply { request_id, reply }
             }
+            HumanMasterMessage::SetPause {
+                order_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            } => MasterMessage::SetPause {
+                order_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            },
         }
     }
 }
@@ -1204,6 +1286,17 @@ impl From<MasterMessage> for BinaryMasterMessage {
             MasterMessage::BlobReply { request_id, reply } => {
                 BinaryMasterMessage::BlobReply { request_id, reply }
             }
+            MasterMessage::SetPause {
+                order_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            } => BinaryMasterMessage::SetPause {
+                order_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            },
         }
     }
 }
@@ -1264,6 +1357,17 @@ impl From<BinaryMasterMessage> for MasterMessage {
             BinaryMasterMessage::BlobReply { request_id, reply } => {
                 MasterMessage::BlobReply { request_id, reply }
             }
+            BinaryMasterMessage::SetPause {
+                order_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            } => MasterMessage::SetPause {
+                order_id,
+                pause,
+                until_epoch_ms,
+                reason,
+            },
         }
     }
 }

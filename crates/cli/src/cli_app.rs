@@ -729,10 +729,10 @@ pub struct WorkerArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum WorkerControlSubcommand {
-    /// Pause this worker immediately and hand back running tasks uncharged
+    /// Pause this worker locally (or a remote worker via --worker <UUID>)
     Pause(WorkerPauseArgs),
-    /// Resume a paused worker
-    Resume(WorkerControlTargetArgs),
+    /// Resume a paused worker locally (or a remote worker via --worker <UUID>)
+    Resume(WorkerResumeArgs),
     /// Query local worker pause state and active contributor limits
     Status(WorkerControlTargetArgs),
     /// Get or set contributor limits on a running worker
@@ -748,12 +748,78 @@ pub struct WorkerPauseArgs {
     )]
     pub until: Option<String>,
 
+    #[arg(long, value_name = "TEXT", help = "Reason recorded for the pause")]
+    pub reason: Option<String>,
+
     #[arg(
         long,
-        value_name = "TEXT",
-        help = "Reason recorded locally for the pause"
+        value_name = "UUID",
+        help = "Pause a remote worker via the Master (protocol 13; owner key or master machine key only)"
     )]
-    pub reason: Option<String>,
+    pub worker: Option<uuid::Uuid>,
+
+    #[arg(
+        long,
+        value_name = "ADDR",
+        help = "Master address or P2P ticket when using --worker"
+    )]
+    pub master: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "Custom HTTPS iroh relay URL when using --worker"
+    )]
+    pub relay_url: Option<String>,
+
+    #[arg(
+        long,
+        help = "Allow connecting to a non-loopback Master without a secret (for testing)"
+    )]
+    pub insecure: bool,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Path to worker control socket or named pipe"
+    )]
+    pub control_socket: Option<PathBuf>,
+
+    #[arg(long, help = "Named worker to target (matches worker --name)")]
+    pub name: Option<String>,
+
+    #[arg(long, help = "Output machine-readable JSON")]
+    pub json: bool,
+}
+
+#[derive(Parser, Debug, Clone, Default)]
+pub struct WorkerResumeArgs {
+    #[arg(
+        long,
+        value_name = "UUID",
+        help = "Resume a remote worker via the Master (protocol 13; owner key or master machine key only)"
+    )]
+    pub worker: Option<uuid::Uuid>,
+
+    #[arg(
+        long,
+        value_name = "ADDR",
+        help = "Master address or P2P ticket when using --worker"
+    )]
+    pub master: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "URL",
+        help = "Custom HTTPS iroh relay URL when using --worker"
+    )]
+    pub relay_url: Option<String>,
+
+    #[arg(
+        long,
+        help = "Allow connecting to a non-loopback Master without a secret (for testing)"
+    )]
+    pub insecure: bool,
 
     #[arg(
         long,

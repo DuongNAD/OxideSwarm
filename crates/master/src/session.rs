@@ -531,6 +531,7 @@ pub(crate) struct WorkerSession<
     waiters: WaiterMap,
     blob_store: Option<Arc<BlobStore>>,
     action_cache: Option<Arc<ActionCache>>,
+    worker_pauses: crate::worker_pauses::WorkerPauseStore,
     shutdown_rx: watch::Receiver<bool>,
     #[cfg(feature = "dashboard")]
     broadcast_tx: Option<DashboardTx>,
@@ -1448,12 +1449,7 @@ impl<
         let blob_service = blob_store
             .clone()
             .map(|store| BlobService::spawn(store, outbound_tx.clone()));
-
-        let sched_notify = scheduler_notify.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            sched_notify.notify_one();
-        });
+        Self::schedule_post_register_nudge(scheduler_notify.clone());
 
         Ok(Some(Self {
             worker_id,
@@ -1468,12 +1464,20 @@ impl<
             waiters,
             blob_store,
             action_cache,
+            worker_pauses: auth_ctx.worker_pauses.clone(),
             shutdown_rx,
             #[cfg(feature = "dashboard")]
             broadcast_tx,
             #[cfg(feature = "p2p")]
             p2p_guard,
         }))
+    }
+
+    fn schedule_post_register_nudge(sched_notify: Arc<tokio::sync::Notify>) {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sched_notify.notify_one();
+        });
     }
 
     async fn send_shutdown_and_flush(&mut self) {
@@ -1485,12 +1489,143 @@ impl<
             .await;
     }
 
+    async fn replay_persisted_remote_pause(&self) {
+        if !self
+            .negotiated_features
+            .contains(ProtocolCapabilities::REMOTE_PAUSE)
+        {
+            return;
+        }
+        let Some(order) = self.worker_pauses.active_order_for_worker(self.worker_id) else {
+            return;
+        };
+        self.registry
+            .set_remote_paused(&self.worker_id, true, order.until_epoch_ms)
+            .await;
+        let msg = MasterMessage::SetPause {
+            order_id: order.order_id,
+            pause: true,
+            until_epoch_ms: order.until_epoch_ms,
+            reason: order.reason.clone(),
+        };
+        if let Err(e) = self.outbound_tx.send(msg).await {
+            warn!(
+                worker_id = %self.worker_id,
+                order_id = order.order_id,
+                error = %e,
+                "Failed to replay persisted remote pause order on worker registration"
+            );
+        }
+    }
+
+    async fn handle_pause_state(&self, claimed: Uuid, order_id: u64, paused: bool) -> bool {
+        if claimed != self.worker_id {
+            warn!(
+                expected = %self.worker_id,
+                got = %claimed,
+                order_id,
+                "Dropping PauseState with mismatched worker_id"
+            );
+            return true;
+        }
+        if !paused {
+            if let Err(e) = self
+                .worker_pauses
+                .clear_if_order_matches(self.worker_id, order_id)
+            {
+                warn!(
+                    worker_id = %self.worker_id,
+                    order_id,
+                    error = %e,
+                    "Failed to persist cleared remote pause order"
+                );
+            }
+            self.registry
+                .clear_remote_pause_and_holdback(&self.worker_id)
+                .await;
+            self.scheduler_notify.notify_one();
+        } else if let Some(order) = self.worker_pauses.active_order_for_worker(self.worker_id) {
+            if order.order_id == order_id {
+                self.registry
+                    .set_remote_paused(&self.worker_id, true, order.until_epoch_ms)
+                    .await;
+            }
+        }
+        self.worker_pauses
+            .resolve_confirm_waiter(self.worker_id, order_id, paused);
+        true
+    }
+
+    async fn handle_task_output_chunk(
+        &self,
+        claimed: Uuid,
+        task_id: rusty_grid_core::TaskId,
+        stream: rusty_grid_core::protocol::OutputStream,
+        seq: u64,
+        bytes: rusty_grid_core::task::Bytes,
+    ) -> bool {
+        let worker_id = self.worker_id;
+        let session_id = self.session_id;
+        if bytes.len() > rusty_grid_core::protocol::MAX_LIVE_OUTPUT_CHUNK_BYTES {
+            warn!(
+                worker_id = %worker_id,
+                session_id = session_id,
+                task_id = %task_id,
+                chunk_bytes = bytes.len(),
+                max_bytes = rusty_grid_core::protocol::MAX_LIVE_OUTPUT_CHUNK_BYTES,
+                "TaskOutputChunk exceeded MAX_LIVE_OUTPUT_CHUNK_BYTES; disconnecting worker session"
+            );
+            handle_worker_disconnect_with_broadcast(
+                &self.registry,
+                &self.queue,
+                &self.scheduler_notify,
+                Some(&self.waiters),
+                &worker_id,
+                Some(session_id),
+                "TaskOutputChunk exceeded maximum chunk size",
+                false,
+                #[cfg(feature = "dashboard")]
+                self.broadcast_tx.as_ref(),
+            )
+            .await;
+            return false;
+        }
+        if claimed != worker_id {
+            warn!(
+                expected = %worker_id,
+                got = %claimed,
+                task_id = %task_id,
+                "Dropping TaskOutputChunk with mismatched worker_id"
+            );
+            return true;
+        }
+        if !self
+            .queue
+            .is_task_owned_by_session(&task_id, worker_id, session_id)
+            .await
+        {
+            debug!(
+                worker_id = %worker_id,
+                session_id = session_id,
+                task_id = %task_id,
+                "Dropping TaskOutputChunk for task not owned by this active worker session"
+            );
+            return true;
+        }
+        let _ = self
+            .queue
+            .output_broker()
+            .ingest(task_id, stream, seq, bytes);
+        true
+    }
+
     async fn run(&mut self) -> GridResult<()> {
         let default_lane = self.lanes.default_lane_kind();
         if *self.shutdown_rx.borrow_and_update() {
             info!(worker_id = %self.worker_id, "Master shutting down; notifying worker");
             self.send_shutdown_and_flush().await;
         } else {
+            self.replay_persisted_remote_pause().await;
             loop {
                 tokio::select! {
                     inbound = self.lanes.recv_next() => {
@@ -1894,61 +2029,17 @@ impl<
                     bytes,
                 },
             ) => {
-                // Post-decode / pre-buffer chunk bound (design 0109 D1.6 & Security): a chunk
-                // exceeding `MAX_LIVE_OUTPUT_CHUNK_BYTES` is a protocol violation that closes the
-                // offending worker session immediately.
-                if bytes.len() > rusty_grid_core::protocol::MAX_LIVE_OUTPUT_CHUNK_BYTES {
-                    warn!(
-                        worker_id = %worker_id,
-                        session_id = session_id,
-                        task_id = %task_id,
-                        chunk_bytes = bytes.len(),
-                        max_bytes = rusty_grid_core::protocol::MAX_LIVE_OUTPUT_CHUNK_BYTES,
-                        "TaskOutputChunk exceeded MAX_LIVE_OUTPUT_CHUNK_BYTES; disconnecting worker session"
-                    );
-                    handle_worker_disconnect_with_broadcast(
-                        &self.registry,
-                        &self.queue,
-                        &self.scheduler_notify,
-                        Some(&self.waiters),
-                        &worker_id,
-                        Some(session_id),
-                        "TaskOutputChunk exceeded maximum chunk size",
-                        false,
-                        #[cfg(feature = "dashboard")]
-                        self.broadcast_tx.as_ref(),
-                    )
-                    .await;
-                    return false;
-                }
-                if claimed != worker_id {
-                    warn!(
-                        expected = %worker_id,
-                        got = %claimed,
-                        task_id = %task_id,
-                        "Dropping TaskOutputChunk with mismatched worker_id"
-                    );
-                    return true;
-                }
-                if !self
-                    .queue
-                    .is_task_owned_by_session(&task_id, worker_id, session_id)
+                self.handle_task_output_chunk(claimed, task_id, stream, seq, bytes)
                     .await
-                {
-                    debug!(
-                        worker_id = %worker_id,
-                        session_id = session_id,
-                        task_id = %task_id,
-                        "Dropping TaskOutputChunk for task not owned by this active worker session"
-                    );
-                    return true;
-                }
-                let _ = self
-                    .queue
-                    .output_broker()
-                    .ingest(task_id, stream, seq, bytes);
-                true
             }
+            (
+                LaneKind::Unified | LaneKind::Control,
+                WorkerMessage::PauseState {
+                    worker_id: claimed,
+                    order_id,
+                    paused,
+                },
+            ) => self.handle_pause_state(claimed, order_id, paused).await,
             (LaneKind::Unified, WorkerMessage::UnknownVariant { tag, ref raw_bytes }) => {
                 warn!(
                     worker_id = %worker_id,

@@ -508,6 +508,14 @@ pub(crate) fn worker_messages() -> Vec<(&'static str, WorkerMessage)> {
                 bytes: Bytes::from_static(b"line 1\n\xff"),
             },
         ),
+        (
+            "PauseState",
+            WorkerMessage::PauseState {
+                worker_id: worker_id(),
+                order_id: 91,
+                paused: true,
+            },
+        ),
     ];
     check_instances("WorkerMessage", &all, |msg| match msg {
         WorkerMessage::Register { .. } => "Register",
@@ -522,6 +530,7 @@ pub(crate) fn worker_messages() -> Vec<(&'static str, WorkerMessage)> {
         WorkerMessage::BlobRequest { .. } => "BlobRequest",
         WorkerMessage::ResumeSession { .. } => "ResumeSession",
         WorkerMessage::TaskOutputChunk { .. } => "TaskOutputChunk",
+        WorkerMessage::PauseState { .. } => "PauseState",
     });
     all
 }
@@ -607,6 +616,15 @@ pub(crate) fn master_messages() -> Vec<(&'static str, MasterMessage)> {
                 },
             },
         ),
+        (
+            "SetPause",
+            MasterMessage::SetPause {
+                order_id: 91,
+                pause: true,
+                until_epoch_ms: Some((EPOCH_SECS + 3_600) * 1_000),
+                reason: Some("owner maintenance".into()),
+            },
+        ),
     ];
     check_instances("MasterMessage", &all, |msg| match msg {
         MasterMessage::RegisterAck { .. } => "RegisterAck",
@@ -618,6 +636,7 @@ pub(crate) fn master_messages() -> Vec<(&'static str, MasterMessage)> {
         MasterMessage::RoleHandoverAck { .. } => "RoleHandoverAck",
         MasterMessage::UnknownVariant { .. } => "UnknownVariant",
         MasterMessage::BlobReply { .. } => "BlobReply",
+        MasterMessage::SetPause { .. } => "SetPause",
     });
     all
 }
@@ -739,6 +758,15 @@ pub(crate) fn client_messages() -> Vec<(&'static str, ClientMessage)> {
                 follow: true,
             },
         ),
+        (
+            "SetWorkerPause",
+            ClientMessage::SetWorkerPause {
+                worker_id: worker_id(),
+                pause: true,
+                until_epoch_ms: Some((EPOCH_SECS + 3_600) * 1_000),
+                reason: Some("owner maintenance".into()),
+            },
+        ),
     ];
     check_instances("ClientMessage", &all, |msg| match msg {
         ClientMessage::SubmitTask { .. } => "SubmitTask",
@@ -763,6 +791,7 @@ pub(crate) fn client_messages() -> Vec<(&'static str, ClientMessage)> {
         ClientMessage::RenameMember { .. } => "RenameMember",
         ClientMessage::ReleaseWorkerId { .. } => "ReleaseWorkerId",
         ClientMessage::SubscribeTaskOutput { .. } => "SubscribeTaskOutput",
+        ClientMessage::SetWorkerPause { .. } => "SetWorkerPause",
     });
     all
 }
@@ -1000,6 +1029,16 @@ pub(crate) fn client_responses() -> Vec<(&'static str, ClientResponse)> {
                 terminal_status: Some(TaskStatus::Completed),
             },
         ),
+        (
+            "WorkerPauseResult",
+            ClientResponse::WorkerPauseResult {
+                worker_id: worker_id(),
+                order_id: 91,
+                paused: true,
+                confirmed: true,
+                message: "Worker paused".into(),
+            },
+        ),
     ];
     check_instances("ClientResponse", &all, |msg| match msg {
         ClientResponse::TaskSubmitted { .. } => "TaskSubmitted",
@@ -1030,6 +1069,7 @@ pub(crate) fn client_responses() -> Vec<(&'static str, ClientResponse)> {
         ClientResponse::WorkerIdReleased { .. } => "WorkerIdReleased",
         ClientResponse::TaskOutputChunk { .. } => "TaskOutputChunk",
         ClientResponse::TaskOutputEnd { .. } => "TaskOutputEnd",
+        ClientResponse::WorkerPauseResult { .. } => "WorkerPauseResult",
     });
     all
 }

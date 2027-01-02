@@ -1735,6 +1735,24 @@ impl WorkerClient {
                         debug!(request_id, "Blob reply for a request nobody waits for");
                     }
                 }
+                MasterMessage::SetPause {
+                    order_id,
+                    pause,
+                    until_epoch_ms,
+                    reason,
+                } => {
+                    let paused =
+                        self.control
+                            .apply_remote_pause(order_id, pause, until_epoch_ms, reason);
+                    let _ = session
+                        .control_tx
+                        .send(WorkerMessage::PauseState {
+                            worker_id: self.worker_id,
+                            order_id,
+                            paused,
+                        })
+                        .await;
+                }
             },
             Some(Inbound::Closed(lane)) => {
                 info!(lane, "Master closed the connection (EOF)");
@@ -1854,6 +1872,23 @@ impl WorkerClient {
                     }
                 }
             }
+            Ok(crate::control::ControlEvent::RemotePauseCleared { order_id }) => {
+                let _ = session
+                    .control_tx
+                    .send(WorkerMessage::PauseState {
+                        worker_id,
+                        order_id,
+                        paused: false,
+                    })
+                    .await;
+                let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                while session.control_tx.capacity() < session.control_tx.max_capacity()
+                    && !session.control_tx.is_closed()
+                    && tokio::time::Instant::now() < drain_deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
             Ok(crate::control::ControlEvent::ResumeReconnect) => {
                 if !self.control.is_paused_or_held() {
                     *last_pause_announce = None;
@@ -1861,6 +1896,13 @@ impl WorkerClient {
                 if handback_in_flight.load(Ordering::Acquire) > 0 {
                     *pending_resume_reconnect = true;
                 } else if self.should_reconnect_after_hold_clears(session).await {
+                    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                    while session.control_tx.capacity() < session.control_tx.max_capacity()
+                        && !session.control_tx.is_closed()
+                        && tokio::time::Instant::now() < drain_deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                     info!(
                         worker_id = %worker_id,
                         "Worker resumed while held back; closing session to re-register immediately"

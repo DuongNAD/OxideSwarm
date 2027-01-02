@@ -1535,7 +1535,8 @@ fn test_protocol_constants_capabilities_and_variant_name() {
         | (1 << 11)
         | (1 << 12)
         | (1 << 13)
-        | (1 << 14);
+        | (1 << 14)
+        | (1 << 15);
     assert_eq!(ProtocolCapabilities::all_supported().bits(), expected_all);
 
     let a = ProtocolCapabilities::AEAD_ENCRYPTION;

@@ -27,14 +27,36 @@ const PREVIOUS: u32 = 12;
 /// Entries of the current layout that differ from the previous release's, with the reason. A
 /// new entry that changes without being listed fails the test, and so does a listed one that no
 /// longer differs (design 0083 D7.3).
-const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[(
-    "ClientResponse::Hello",
-    "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (12 in protocol 13 vs 11 in protocol 12); wire layout is unchanged",
-)];
+const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[
+    (
+        "ClientMessage::SetWorkerPause",
+        "added in protocol 13 (P13-D, design 0131 D4) at end of enum",
+    ),
+    (
+        "ClientResponse::Hello",
+        "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (12 in protocol 13 vs 11 in protocol 12); wire layout is unchanged",
+    ),
+    (
+        "ClientResponse::WorkerPauseResult",
+        "added in protocol 13 (P13-D, design 0131 D4) at end of enum; never sent to v12 peers",
+    ),
+    (
+        "MasterMessage::SetPause",
+        "added in protocol 13 (P13-D, design 0131 D4) at end of enum; gated on REMOTE_PAUSE bit, never sent to v12 workers",
+    ),
+    (
+        "WorkerMessage::PauseState",
+        "added in protocol 13 (P13-D, design 0131 D4) at end of enum",
+    ),
+];
 
 /// Message variants introduced in protocol 13 that did not exist in the frozen v12 layout.
-/// Protocol 13 base (P13-A, design 0131 D1) introduces no new messages yet.
-const ADDED_IN_CURRENT: &[&str] = &[];
+const ADDED_IN_CURRENT: &[&str] = &[
+    "ClientMessage::SetWorkerPause",
+    "ClientResponse::WorkerPauseResult",
+    "MasterMessage::SetPause",
+    "WorkerMessage::PauseState",
+];
 
 fn previous_text() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PREVIOUS_WIRE_LAYOUT_FILE);
@@ -139,6 +161,19 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
 
     for (variant, msg) in master_messages() {
         let key = format!("MasterMessage::{variant}");
+        if ADDED_IN_CURRENT.contains(&key.as_str()) {
+            assert!(
+                !previous.contains_key(&key),
+                "{key} is listed in ADDED_IN_CURRENT but exists in the previous file"
+            );
+            // Protocol-13-only master messages are gated on worker capabilities and rejected by v12.
+            let frame = serialize_message_for_peer(&msg, WireCodec::Bincode, PREVIOUS).unwrap();
+            assert!(
+                deserialize_message_as_v12::<MasterMessage>(&frame).is_err(),
+                "{key}: frozen v12 worker reader must reject protocol-13-only MasterMessage"
+            );
+            continue;
+        }
         let recorded = previous
             .get(&key)
             .unwrap_or_else(|| panic!("{key} is not in the previous file"));

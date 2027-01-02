@@ -143,6 +143,8 @@ fn make_test_worker_entry(
         excluded_until: None,
         consecutive_pause_rejections: 0,
         paused_until: None,
+        remote_paused: false,
+        remote_paused_until_epoch_ms: None,
         consecutive_gpu_pause_rejections: 0,
         gpu_paused_until: None,
         heartbeat_interval: tau,

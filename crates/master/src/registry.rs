@@ -111,6 +111,10 @@ pub struct WorkerEntry {
     pub consecutive_pause_rejections: u32,
     /// Scheduling hold-back deadline while contributor-paused; surfaced as `state:paused`.
     pub paused_until: Option<Instant>,
+    /// True when an active remote pause order (design 0131 D4) is holding this worker back.
+    pub remote_paused: bool,
+    /// Optional wall-clock expiry (Unix ms) for the active remote pause order.
+    pub remote_paused_until_epoch_ms: Option<u64>,
     /// Consecutive GPU-only pause refusals (`Task rejected by worker: no gpu tasks`).
     pub consecutive_gpu_pause_rejections: u32,
     /// GPU scheduling hold-back deadline while `--no-gpu-tasks` is active; CPU tasks still schedule.
@@ -244,6 +248,17 @@ impl WorkerEntry {
         }
     }
 
+    /// Returns `true` when either contributor pause hold-back or an unexpired remote pause order
+    /// is holding this worker back from scheduling.
+    pub fn is_paused_at(&self, now: Instant, now_epoch_ms: u64) -> bool {
+        let local_paused = matches!(self.paused_until, Some(until) if until > now);
+        let remote_active = self.remote_paused
+            && self
+                .remote_paused_until_epoch_ms
+                .is_none_or(|until_ms| until_ms > now_epoch_ms);
+        local_paused || remote_active
+    }
+
     pub fn to_info(&self) -> WorkerInfo {
         let mut mobile_status = self.mobile_status.clone();
         if self
@@ -264,6 +279,7 @@ impl WorkerEntry {
             self.peer_version
         ));
         let now = Instant::now();
+        let now_ms = crate::worker_pauses::now_epoch_ms();
         WorkerInfo {
             worker_id: self.worker_id,
             session_id: self.session_id,
@@ -277,7 +293,7 @@ impl WorkerEntry {
             ram_available_mb: self.ram_available_mb,
             features: self.features,
             mobile_status,
-            paused: matches!(self.paused_until, Some(until) if until > now),
+            paused: self.is_paused_at(now, now_ms),
             gpu_paused: matches!(self.gpu_paused_until, Some(until) if until > now),
         }
     }
@@ -579,6 +595,8 @@ impl WorkerRegistry {
             existing.consecutive_rejections = 0;
             existing.consecutive_pause_rejections = 0;
             existing.paused_until = None;
+            existing.remote_paused = false;
+            existing.remote_paused_until_epoch_ms = None;
             existing.consecutive_gpu_pause_rejections = 0;
             existing.gpu_paused_until = None;
             // Hold a re-registering mobile worker until its first post-RegisterAck
@@ -671,6 +689,8 @@ impl WorkerRegistry {
                 excluded_until,
                 consecutive_pause_rejections: 0,
                 paused_until: None,
+                remote_paused: false,
+                remote_paused_until_epoch_ms: None,
                 consecutive_gpu_pause_rejections: 0,
                 gpu_paused_until: None,
                 heartbeat_interval: hb_interval,
@@ -1440,6 +1460,49 @@ impl WorkerRegistry {
         Some(hold)
     }
 
+    /// Sets or clears master-side remote pause tracking for a connected worker (design 0131 D4).
+    pub async fn set_remote_paused(
+        &self,
+        worker_id: &Uuid,
+        paused: bool,
+        until_epoch_ms: Option<u64>,
+    ) {
+        let mut inner = self.inner.write().await;
+        if let Some(entry) = inner.workers.get_mut(worker_id) {
+            entry.remote_paused = paused;
+            entry.remote_paused_until_epoch_ms = if paused { until_epoch_ms } else { None };
+        }
+    }
+
+    /// Clears remote pause tracking and any contributor pause hold-back when a worker confirms
+    /// `WorkerMessage::PauseState { paused: false }` so the scheduler can resume it immediately.
+    pub async fn clear_remote_pause_and_holdback(&self, worker_id: &Uuid) {
+        let mut inner = self.inner.write().await;
+        if let Some(entry) = inner.workers.get_mut(worker_id) {
+            entry.remote_paused = false;
+            entry.remote_paused_until_epoch_ms = None;
+            entry.consecutive_pause_rejections = 0;
+            entry.paused_until = None;
+        }
+    }
+
+    /// Returns `(worker_name, peer_version, features)` for a connected (non-Disconnected) worker.
+    pub async fn get_connected_worker_remote_pause_info(
+        &self,
+        worker_id: &Uuid,
+    ) -> Option<(String, u32, ProtocolCapabilities)> {
+        let inner = self.inner.read().await;
+        let entry = inner.workers.get(worker_id)?;
+        if entry.status == WorkerStatus::Disconnected {
+            return None;
+        }
+        Some((
+            entry.capabilities.name.clone(),
+            entry.peer_version,
+            entry.features,
+        ))
+    }
+
     /// Clears contributor-pause hold-backs when the worker completes or executes a task cleanly.
     /// Completing a CPU task clears `paused_until`; `gpu_paused_until` is cleared only when a GPU
     /// task completes (or on session re-registration).
@@ -1624,12 +1687,13 @@ impl WorkerRegistry {
     pub async fn list_schedulable_workers(&self) -> Vec<WorkerInfo> {
         let inner = self.inner.read().await;
         let now = Instant::now();
+        let now_ms = crate::worker_pauses::now_epoch_ms();
         inner
             .workers
             .values()
             .filter(|e| e.status != WorkerStatus::Disconnected)
             .filter(|e| !matches!(e.excluded_until, Some(until) if until > now))
-            .filter(|e| !matches!(e.paused_until, Some(until) if until > now))
+            .filter(|e| !e.is_paused_at(now, now_ms))
             .map(|e| e.to_info())
             .collect()
     }
@@ -1640,13 +1704,14 @@ impl WorkerRegistry {
     pub async fn scheduler_snapshot(&self) -> (Vec<WorkerInfo>, Vec<WorkerInfo>, u64) {
         let inner = self.inner.read().await;
         let now = Instant::now();
+        let now_ms = crate::worker_pauses::now_epoch_ms();
         let mut schedulable = Vec::with_capacity(inner.workers.len());
         let mut registered = Vec::with_capacity(inner.workers.len());
         for e in inner.workers.values() {
             let info = e.to_info();
             if e.status != WorkerStatus::Disconnected
                 && !matches!(e.excluded_until, Some(until) if until > now)
-                && !matches!(e.paused_until, Some(until) if until > now)
+                && !e.is_paused_at(now, now_ms)
             {
                 schedulable.push(info.clone());
             }

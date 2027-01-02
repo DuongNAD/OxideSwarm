@@ -344,6 +344,13 @@ pub fn deserialize_message_as_v12<M: DeserializeOwned + 'static>(
     let tid = std::any::TypeId::of::<M>();
     if tid == std::any::TypeId::of::<MasterMessage>() {
         let (msg, codec) = deserialize_message::<MasterMessage>(bytes)?;
+        if matches!(msg, MasterMessage::SetPause { .. }) {
+            return Err(ProtocolError::IncompatibleVersion {
+                peer_version: PROTOCOL_VERSION_CURRENT,
+                current_version: V12,
+                min_compatible_version: V12,
+            });
+        }
         if let MasterMessage::RegisterAck {
             accepted: true,
             protocol_version,
@@ -386,6 +393,13 @@ pub fn deserialize_message_as_v12<M: DeserializeOwned + 'static>(
             Some(tag) => return Err(ProtocolError::InvalidFormatTag(tag)),
             None => return Err(ProtocolError::UnexpectedEof),
         };
+        if matches!(msg, ClientResponse::WorkerPauseResult { .. }) {
+            return Err(ProtocolError::IncompatibleVersion {
+                peer_version: PROTOCOL_VERSION_CURRENT,
+                current_version: V12,
+                min_compatible_version: V12,
+            });
+        }
         if !is_error && stamp != V12 {
             return Err(ProtocolError::IncompatibleVersion {
                 peer_version: stamp,

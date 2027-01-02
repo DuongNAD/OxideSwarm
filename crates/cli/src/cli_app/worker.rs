@@ -15,15 +15,18 @@ use rusty_grid_worker::{NoticeLevel, ProcessPriority, WorkerClient, WorkerConfig
 
 use crate::config::{
     resolve_bool, resolve_opt_field, resolve_opt_string, resolve_opt_u64, resolve_opt_usize,
-    resolve_u64, resolve_usize, ConfigFile, SecretSection,
+    resolve_string, resolve_u64, resolve_usize, ConfigFile, SecretSection, CLIENT_MASTER_ENV_VARS,
 };
-use crate::connect::{normalize_master_addr, AUTH_EXIT_CODE, DEFAULT_MASTER_ADDR};
+use crate::connect::{
+    connect_master, normalize_master_addr, report_master_failure, AUTH_EXIT_CODE,
+    DEFAULT_MASTER_ADDR,
+};
 use crate::secret_cmd::{
-    announce_peer_secret, peer_insecure, PeerRole, PeerSecretOutcome, SecretOpts,
+    announce_peer_secret, client_secret, peer_insecure, PeerRole, PeerSecretOutcome, SecretOpts,
 };
 
 use super::{
-    resolve_no_battery, resolve_p2p_minimal, resolve_relay_url, resolve_wire_codec,
+    exchange, resolve_no_battery, resolve_p2p_minimal, resolve_relay_url, resolve_wire_codec,
     wait_for_worker_shutdown_signal, WorkerArgs, WorkerControlSubcommand, WorkerLimitsSubcommand,
     MIB,
 };
@@ -714,6 +717,65 @@ fn resolve_worker_connection_and_auth(
     })
 }
 
+async fn dispatch_worker_action(
+    action: WorkerControlSubcommand,
+    args: WorkerArgs,
+    worker_cfg: Option<&crate::config::WorkerFileConfig>,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+) -> ExitCode {
+    match &action {
+        WorkerControlSubcommand::Pause(p) if p.worker.is_some() => {
+            let until_epoch_ms = match p.until.as_deref() {
+                Some(spec) => match parse_pause_until(spec, chrono::Utc::now()) {
+                    Ok(ms) => Some(ms),
+                    Err(e) => {
+                        eprintln!("worker pause: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            return run_remote_worker_pause(
+                p.worker.unwrap(),
+                true,
+                until_epoch_ms,
+                p.reason.clone(),
+                p.master.clone().or(args.master),
+                p.relay_url.clone().or(args.relay_url),
+                p.insecure || args.insecure,
+                p.json,
+                config_file,
+                secret_opts,
+            )
+            .await;
+        }
+        WorkerControlSubcommand::Resume(r) if r.worker.is_some() => {
+            return run_remote_worker_pause(
+                r.worker.unwrap(),
+                false,
+                None,
+                None,
+                r.master.clone().or(args.master),
+                r.relay_url.clone().or(args.relay_url),
+                r.insecure || args.insecure,
+                r.json,
+                config_file,
+                secret_opts,
+            )
+            .await;
+        }
+        _ => {}
+    }
+    run_worker_control_action(
+        action,
+        args.control_socket.as_deref(),
+        args.name.as_deref(),
+        worker_cfg.and_then(|w| w.name.as_deref()),
+    )
+    .await
+}
+
 pub(super) async fn run_worker(
     args: WorkerArgs,
     config_file: Option<ConfigFile>,
@@ -722,13 +784,8 @@ pub(super) async fn run_worker(
     rusty_grid_core::capabilities::suppress_windows_error_dialogs();
     let worker_cfg = config_file.as_ref().and_then(|c| c.worker.clone());
     if let Some(action) = args.action.clone() {
-        return run_worker_control_action(
-            action,
-            args.control_socket.as_deref(),
-            args.name.as_deref(),
-            worker_cfg.as_ref().and_then(|w| w.name.as_deref()),
-        )
-        .await;
+        return dispatch_worker_action(action, args, worker_cfg.as_ref(), config_file, secret_opts)
+            .await;
     }
     let hw_cfg = worker_cfg.as_ref().and_then(|w| w.hardware.clone());
     let WorkerConnectionAuth {
@@ -1026,6 +1083,154 @@ fn resolve_control_endpoint_for_cli_with(
     })?;
     endpoint.validate()?;
     Ok(endpoint)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_worker_pause(
+    worker_id: uuid::Uuid,
+    pause: bool,
+    until_epoch_ms: Option<u64>,
+    reason: Option<String>,
+    master_flag: Option<String>,
+    relay_flag: Option<String>,
+    insecure: bool,
+    json: bool,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+) -> ExitCode {
+    let relay_url = match resolve_relay_url(
+        relay_flag,
+        config_file.as_ref().and_then(|c| c.status_relay_url()),
+        crate::connect::client_p2p_minimal_requested(),
+    ) {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    crate::connect::with_client_relay_url(
+        relay_url,
+        run_remote_worker_pause_inner(
+            worker_id,
+            pause,
+            until_epoch_ms,
+            reason,
+            master_flag,
+            insecure,
+            json,
+            config_file,
+            secret_opts,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_worker_pause_inner(
+    worker_id: uuid::Uuid,
+    pause: bool,
+    until_epoch_ms: Option<u64>,
+    reason: Option<String>,
+    master_flag: Option<String>,
+    insecure: bool,
+    json: bool,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+) -> ExitCode {
+    let status_cfg = config_file.as_ref().and_then(|c| c.status.clone());
+    let master_addr = resolve_string(
+        master_flag,
+        CLIENT_MASTER_ENV_VARS,
+        status_cfg.as_ref().and_then(|s| s.target_master()),
+        DEFAULT_MASTER_ADDR,
+    );
+    let secret = match client_secret(
+        &secret_opts,
+        config_file.as_ref(),
+        SecretSection::Status,
+        &master_addr,
+        peer_insecure(insecure, status_cfg.as_ref().and_then(|s| s.insecure)),
+    ) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let had_secret = secret.is_some();
+    let mut transport = match connect_master(&master_addr, secret.as_ref()).await {
+        Ok(t) => t,
+        Err(e) => {
+            return report_master_failure(
+                &master_addr,
+                had_secret,
+                if pause {
+                    "Failed to connect to Master for worker pause"
+                } else {
+                    "Failed to connect to Master for worker resume"
+                },
+                &e,
+            );
+        }
+    };
+    let req = rusty_grid_core::protocol::ClientMessage::SetWorkerPause {
+        worker_id,
+        pause,
+        until_epoch_ms,
+        reason,
+    };
+    let resp = match exchange(
+        &mut transport,
+        &master_addr,
+        had_secret,
+        &req,
+        if pause {
+            "Failed to send remote worker pause request"
+        } else {
+            "Failed to send remote worker resume request"
+        },
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    match resp {
+        rusty_grid_core::protocol::ClientResponse::WorkerPauseResult {
+            worker_id,
+            order_id,
+            paused,
+            confirmed,
+            message,
+        } => {
+            if json {
+                let val = serde_json::json!({
+                    "worker_id": worker_id.to_string(),
+                    "order_id": order_id,
+                    "paused": paused,
+                    "confirmed": confirmed,
+                    "message": message,
+                });
+                println!("{val}");
+            } else {
+                println!(
+                    "worker {} (order {}): {} (paused={}, confirmed={})",
+                    worker_id, order_id, message, paused, confirmed
+                );
+            }
+            if confirmed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        rusty_grid_core::protocol::ClientResponse::Error { message } => {
+            eprintln!("Error: {message}");
+            ExitCode::FAILURE
+        }
+        other => {
+            eprintln!("Unexpected response from Master: {other:?}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 pub(crate) async fn run_worker_control_action(
