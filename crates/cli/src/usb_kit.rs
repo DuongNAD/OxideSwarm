@@ -1672,234 +1672,271 @@ async fn run_usb_create(
         Err(code) => return code,
     };
 
-    with_client_relay_url(relay_url, async move {
-        let mut transport = match connect_master(&connect_addr, secret.as_ref()).await {
-            Ok(t) => t,
-            Err(e) => {
-                return report_master_failure(&connect_addr, secret.is_some(), "usb create", &e);
-            }
-        };
-
-        match tokio::time::timeout(
-            USB_MASTER_RPC_TIMEOUT,
-            transport.send_msg(&ClientMessage::CreateInvite {
-                roles: roles.clone(),
-                max_uses: args.machines,
-                expires_in_secs,
-                require_approval: !args.no_approval,
-            }),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                eprintln!("Failed to send CreateInvite request to Master ({connect_addr}): {e}");
-                transport.close().await;
-                return ExitCode::FAILURE;
-            }
-            Err(_) => {
-                eprintln!("Timed out sending CreateInvite request to Master ({connect_addr})");
-                transport.close().await;
-                return ExitCode::FAILURE;
-            }
-        }
-
-        let created = match tokio::time::timeout(
-            USB_MASTER_RPC_TIMEOUT,
-            transport.recv_msg::<ClientResponse>(),
-        )
-        .await
-        {
-            Ok(Ok(Some(ClientResponse::InviteCreated {
-                invite_id,
-                invite_secret,
-                roles,
-                max_uses,
-                expires_at,
-                require_approval,
-                master_key,
-                p2p_ticket,
-            }))) => (
-                invite_id,
-                invite_secret,
-                roles,
-                max_uses,
-                expires_at,
-                require_approval,
-                master_key,
-                p2p_ticket,
-            ),
-            Ok(Ok(Some(ClientResponse::Error { message, .. }))) => {
-                eprintln!(
-                    "Master rejected invite creation: {}",
-                    crate::members_cmd::sanitize_terminal_text(&message)
-                );
-                transport.close().await;
-                return ExitCode::FAILURE;
-            }
-            Ok(Ok(Some(other))) => {
-                eprintln!("Unexpected response from Master while creating invite: {other:?}");
-                transport.close().await;
-                return ExitCode::FAILURE;
-            }
-            Ok(Ok(None)) => {
-                eprintln!("Master closed connection before answering CreateInvite");
-                transport.close().await;
-                return ExitCode::FAILURE;
-            }
-            Ok(Err(e)) => {
-                eprintln!(
-                    "Failed to receive CreateInvite response from Master ({connect_addr}): {e}"
-                );
-                transport.close().await;
-                return ExitCode::FAILURE;
-            }
-            Err(_) => {
-                eprintln!(
-                    "Timed out waiting for CreateInvite response from Master ({connect_addr})"
-                );
-                transport.close().await;
-                return ExitCode::FAILURE;
-            }
-        };
-
-        let (
-            invite_id,
-            invite_secret,
-            granted_roles,
-            max_uses,
-            expires_at,
-            require_approval,
-            master_key,
-            master_ticket,
-        ) = created;
-
-        let cleanup_revoke = |id: String,
-                              mut tr: rusty_grid_core::protocol::MessageTransport<
-            rusty_grid_core::transport::GridStream,
-        >| async move {
-            let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                let _ = tr
-                    .send_msg(&ClientMessage::RevokeInvite { invite_id: id })
-                    .await;
-                let _ = tr.recv_msg::<ClientResponse>().await;
-                tr.close().await;
-            })
-            .await;
-        };
-
-        let (master, ticket) =
-            match finalize_invite_targets(local_master, local_ticket, master_ticket) {
-                Ok(v) => v,
+    crate::connect::with_client_prefer_local_v3(
+        true,
+        with_client_relay_url(relay_url, async move {
+            let mut transport = match connect_master(&connect_addr, secret.as_ref()).await {
+                Ok(t) => t,
                 Err(e) => {
-                    eprintln!("Error: {e}");
+                    return report_master_failure(
+                        &connect_addr,
+                        secret.is_some(),
+                        "usb create",
+                        &e,
+                    );
+                }
+            };
+
+            match tokio::time::timeout(
+                USB_MASTER_RPC_TIMEOUT,
+                transport.send_msg(&ClientMessage::CreateInvite {
+                    roles: roles.clone(),
+                    max_uses: args.machines,
+                    expires_in_secs,
+                    require_approval: !args.no_approval,
+                }),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "Failed to send CreateInvite request to Master ({connect_addr}): {e}"
+                    );
+                    transport.close().await;
+                    return ExitCode::FAILURE;
+                }
+                Err(_) => {
+                    eprintln!("Timed out sending CreateInvite request to Master ({connect_addr})");
+                    transport.close().await;
+                    return ExitCode::FAILURE;
+                }
+            }
+
+            let created = match tokio::time::timeout(
+                USB_MASTER_RPC_TIMEOUT,
+                transport.recv_msg::<ClientResponse>(),
+            )
+            .await
+            {
+                Ok(Ok(Some(ClientResponse::InviteCreated {
+                    invite_id,
+                    invite_secret,
+                    roles,
+                    max_uses,
+                    expires_at,
+                    require_approval,
+                    master_key,
+                    p2p_ticket,
+                }))) => (
+                    invite_id,
+                    invite_secret,
+                    roles,
+                    max_uses,
+                    expires_at,
+                    require_approval,
+                    master_key,
+                    p2p_ticket,
+                ),
+                Ok(Ok(Some(ClientResponse::Error { message, .. }))) => {
+                    eprintln!(
+                        "Master rejected invite creation: {}",
+                        crate::members_cmd::sanitize_terminal_text(&message)
+                    );
+                    transport.close().await;
+                    return ExitCode::FAILURE;
+                }
+                Ok(Ok(Some(other))) => {
+                    eprintln!("Unexpected response from Master while creating invite: {other:?}");
+                    transport.close().await;
+                    return ExitCode::FAILURE;
+                }
+                Ok(Ok(None)) => {
+                    eprintln!("Master closed connection before answering CreateInvite");
+                    transport.close().await;
+                    return ExitCode::FAILURE;
+                }
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "Failed to receive CreateInvite response from Master ({connect_addr}): {e}"
+                    );
+                    transport.close().await;
+                    return ExitCode::FAILURE;
+                }
+                Err(_) => {
+                    eprintln!(
+                        "Timed out waiting for CreateInvite response from Master ({connect_addr})"
+                    );
+                    transport.close().await;
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let (
+                invite_id,
+                invite_secret,
+                granted_roles,
+                max_uses,
+                expires_at,
+                require_approval,
+                master_key,
+                master_ticket,
+            ) = created;
+
+            let cleanup_revoke = |id: String,
+                                  mut tr: rusty_grid_core::protocol::MessageTransport<
+                rusty_grid_core::transport::GridStream,
+            >| async move {
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    let _ = tr
+                        .send_msg(&ClientMessage::RevokeInvite { invite_id: id })
+                        .await;
+                    let _ = tr.recv_msg::<ClientResponse>().await;
+                    tr.close().await;
+                })
+                .await;
+            };
+
+            let (master, ticket) =
+                match finalize_invite_targets(local_master, local_ticket, master_ticket) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        cleanup_revoke(invite_id, transport).await;
+                        return ExitCode::FAILURE;
+                    }
+                };
+
+            let token = InviteToken {
+                master,
+                ticket,
+                master_key,
+                invite_id: invite_id.clone(),
+                invite_secret,
+                expires_at,
+                roles: granted_roles.clone(),
+                require_approval,
+            };
+            let encoded = Zeroizing::new(token.encode());
+            let invite_oxs = match encrypt_invite_oxs(&encoded, &passphrase) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    eprintln!("Error encrypting invite.oxs: {e}");
                     cleanup_revoke(invite_id, transport).await;
                     return ExitCode::FAILURE;
                 }
             };
 
-        let token = InviteToken {
-            master,
-            ticket,
-            master_key,
-            invite_id: invite_id.clone(),
-            invite_secret,
-            expires_at,
-            roles: granted_roles.clone(),
-            require_approval,
-        };
-        let encoded = Zeroizing::new(token.encode());
-        let invite_oxs = match encrypt_invite_oxs(&encoded, &passphrase) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                eprintln!("Error encrypting invite.oxs: {e}");
+            let created_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let role_names: Vec<String> = granted_roles
+                .iter()
+                .map(|r| match r {
+                    MemberRole::Worker => "worker".to_string(),
+                    MemberRole::Client => "client".to_string(),
+                    MemberRole::Admin => "admin".to_string(),
+                })
+                .collect();
+            let metadata = KitMetadata {
+                kit_format: 1,
+                version: release.clone(),
+                created_at,
+                expires_at,
+                machines: max_uses,
+                roles: role_names,
+                workspaces: args.workspaces,
+                gpu: args.gpu,
+                require_approval,
+                invite_id: invite_id.clone(),
+            };
+
+            let write_spec = KitWriteSpec {
+                plan: &dest_plan,
+                archives: &archives,
+                invite_oxs: &invite_oxs,
+                metadata: &metadata,
+                no_autostart: args.no_autostart,
+                isolation: args.isolation.as_deref(),
+            };
+            if let Err(e) = write_kit_to_destination(&write_spec) {
+                eprintln!(
+                    "Error writing USB kit to '{}': {e}",
+                    dest_plan.kit_dir.display()
+                );
                 cleanup_revoke(invite_id, transport).await;
                 return ExitCode::FAILURE;
             }
-        };
 
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let role_names: Vec<String> = granted_roles
-            .iter()
-            .map(|r| match r {
-                MemberRole::Worker => "worker".to_string(),
-                MemberRole::Client => "client".to_string(),
-                MemberRole::Admin => "admin".to_string(),
-            })
-            .collect();
-        let metadata = KitMetadata {
-            kit_format: 1,
-            version: release.clone(),
-            created_at,
-            expires_at,
-            machines: max_uses,
-            roles: role_names,
-            workspaces: args.workspaces,
-            gpu: args.gpu,
-            require_approval,
-            invite_id: invite_id.clone(),
-        };
+            transport.close().await;
 
-        let write_spec = KitWriteSpec {
-            plan: &dest_plan,
-            archives: &archives,
-            invite_oxs: &invite_oxs,
-            metadata: &metadata,
-            no_autostart: args.no_autostart,
-            isolation: args.isolation.as_deref(),
-        };
-        if let Err(e) = write_kit_to_destination(&write_spec) {
-            eprintln!(
-                "Error writing USB kit to '{}': {e}",
-                dest_plan.kit_dir.display()
+            print_usb_kit_summary(
+                &dest_plan.kit_dir,
+                &release,
+                &invite_id,
+                max_uses,
+                &granted_roles,
+                require_approval,
+                args.workspaces,
+                args.gpu,
+                generated_passphrase,
+                &passphrase,
             );
-            cleanup_revoke(invite_id, transport).await;
-            return ExitCode::FAILURE;
-        }
-
-        transport.close().await;
-
-        println!("USB setup kit written to {}", dest_plan.kit_dir.display());
-        println!("  version:    {release}");
-        println!(
-            "  invite id:  {}",
-            crate::members_cmd::sanitize_terminal_text(&invite_id)
-        );
-        println!("  machines:   {max_uses}");
-        println!("  roles:      {}", format_roles(&granted_roles));
-        println!(
-            "  approval:   {}",
-            if require_approval {
-                "required per machine"
-            } else {
-                "disabled (--no-approval)"
-            }
-        );
-        println!(
-            "  workspaces: {}",
-            if args.workspaces {
-                "enabled when Cargo is available"
-            } else {
-                "disabled"
-            }
-        );
-        println!(
-            "  gpu:        {}",
-            if args.gpu { "included" } else { "not included" }
-        );
-        if generated_passphrase {
-            println!();
-            println!("Kit passphrase (write this down; NOT saved on the stick):");
-            println!("  {}", &*passphrase);
-        } else {
-            println!("  passphrase: set from stdin (not printed and not saved on the stick)");
-        }
-        ExitCode::SUCCESS
-    })
+            ExitCode::SUCCESS
+        }),
+    )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_usb_kit_summary(
+    kit_dir: &Path,
+    release: &str,
+    invite_id: &str,
+    max_uses: u32,
+    granted_roles: &[MemberRole],
+    require_approval: bool,
+    workspaces: bool,
+    gpu: bool,
+    generated_passphrase: bool,
+    passphrase: &str,
+) {
+    println!("USB setup kit written to {}", kit_dir.display());
+    println!("  version:    {release}");
+    println!(
+        "  invite id:  {}",
+        crate::members_cmd::sanitize_terminal_text(invite_id)
+    );
+    println!("  machines:   {max_uses}");
+    println!("  roles:      {}", format_roles(granted_roles));
+    println!(
+        "  approval:   {}",
+        if require_approval {
+            "required per machine"
+        } else {
+            "disabled (--no-approval)"
+        }
+    );
+    println!(
+        "  workspaces: {}",
+        if workspaces {
+            "enabled when Cargo is available"
+        } else {
+            "disabled"
+        }
+    );
+    println!(
+        "  gpu:        {}",
+        if gpu { "included" } else { "not included" }
+    );
+    if generated_passphrase {
+        println!();
+        println!("Kit passphrase (write this down; NOT saved on the stick):");
+        println!("  {passphrase}");
+    } else {
+        println!("  passphrase: set from stdin (not printed and not saved on the stick)");
+    }
 }
 
 #[cfg(test)]

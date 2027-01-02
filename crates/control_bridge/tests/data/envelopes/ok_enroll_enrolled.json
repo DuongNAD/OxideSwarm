@@ -1,0 +1,1 @@
+{"ok":true,"data":{"state":"enrolled","member_id":"0123456789abcdef","roles":["admin"],"master_key_hex":"2222222222222222222222222222222222222222222222222222222222222222","master_fingerprint":"aaaa-bbbb-cccc-dddd","lan_addr":"192.0.2.10:8088","p2p_ticket":"iroh://sample-ticket","via":"lan"}}

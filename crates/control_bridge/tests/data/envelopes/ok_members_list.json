@@ -1,0 +1,1 @@
+{"ok":true,"data":[{"id":"0123456789abcdef","name":"owner-phone","public_key_hex":"1111111111111111111111111111111111111111111111111111111111111111","fingerprint":"1111-2222-3333-4444","roles":["admin","client"],"enrolled_at":1767225600,"last_seen":1767225700,"via_invite":"0102030405060708"}],"meta":{"via":"lan","connected_addr":"192.0.2.10:8088"}}

@@ -1118,7 +1118,7 @@ impl WorkerClient {
 
     /// Connects over plain TCP, discovering the Master first when the address is `auto`.
     pub(super) async fn establish_tcp(&self) -> GridResult<(WorkerStreamMode, String)> {
-        let mut target_addr = self.config.master_addr.clone();
+        let mut target_addr = self.current_master_addr();
         #[cfg(feature = "p2p")]
         let mut discovered_p2p_ticket: Option<String> = None;
         if target_addr.is_empty()
@@ -1253,7 +1253,7 @@ impl WorkerClient {
             Finished(GridResult<(WorkerStreamMode, String)>),
         }
 
-        let mut deadline = self.resume_deadline;
+        let mut deadline = self.resume_window.deadline();
         let established = {
             let establish_fut = self.establish_stream();
             tokio::pin!(establish_fut);
@@ -1286,7 +1286,9 @@ impl WorkerClient {
                 }
             }
         };
-        self.resume_deadline = deadline;
+        if deadline.is_none() {
+            self.resume_window.clear();
+        }
         let established = match established {
             EstablishSelect::Shutdown => {
                 info!(worker_id = %self.worker_id, "Shutdown requested while connecting to Master");
@@ -1295,7 +1297,7 @@ impl WorkerClient {
             EstablishSelect::PreSleep(ack) => {
                 info!(worker_id = %self.worker_id, "System sleep notice received while connecting to Master; pausing until wake");
                 self.keep_awake.set_suspended(true);
-                self.resume_deadline = None;
+                self.resume_window.clear();
                 let _ = tokio::time::timeout(
                     crate::power::PRESLEEP_DRAIN_BUDGET,
                     self.expire_resume_window(crate::power::SYSTEM_SLEEP_DISCONNECT_REASON),
@@ -1353,7 +1355,7 @@ impl WorkerClient {
                     PreSleep(Option<crate::power::PowerAckGuard>),
                     Finished(GridResult<Duration>),
                 }
-                let mut deadline = self.resume_deadline;
+                let mut deadline = self.resume_window.deadline();
                 let handshake = {
                     let hs_fut = self.perform_handshake(&mut ctrl_transport);
                     tokio::pin!(hs_fut);
@@ -1384,7 +1386,9 @@ impl WorkerClient {
                         }
                     }
                 };
-                self.resume_deadline = deadline;
+                if deadline.is_none() {
+                    self.resume_window.clear();
+                }
                 let heartbeat_interval = match handshake {
                     HandshakeSelect::Finished(Ok(interval)) => interval,
                     outcome => {
@@ -1395,7 +1399,7 @@ impl WorkerClient {
                             HandshakeSelect::PreSleep(ack) => {
                                 info!(worker_id = %self.worker_id, "System sleep notice received during P2P handshake; pausing until wake");
                                 self.keep_awake.set_suspended(true);
-                                self.resume_deadline = None;
+                                self.resume_window.clear();
                                 let _ = tokio::time::timeout(
                                     crate::power::PRESLEEP_DRAIN_BUDGET,
                                     self.expire_resume_window(
@@ -1469,7 +1473,7 @@ impl WorkerClient {
             PreSleep(Option<crate::power::PowerAckGuard>),
             Finished(GridResult<Duration>),
         }
-        let mut deadline = self.resume_deadline;
+        let mut deadline = self.resume_window.deadline();
         let handshake = {
             let hs_fut = self.perform_handshake(&mut transport);
             tokio::pin!(hs_fut);
@@ -1500,7 +1504,9 @@ impl WorkerClient {
                 }
             }
         };
-        self.resume_deadline = deadline;
+        if deadline.is_none() {
+            self.resume_window.clear();
+        }
         let handshake = match handshake {
             HandshakeSelect::Shutdown => {
                 info!(worker_id = %self.worker_id, "Shutdown requested during handshake");
@@ -1509,7 +1515,7 @@ impl WorkerClient {
             HandshakeSelect::PreSleep(ack) => {
                 info!(worker_id = %self.worker_id, "System sleep notice received during handshake; pausing until wake");
                 self.keep_awake.set_suspended(true);
-                self.resume_deadline = None;
+                self.resume_window.clear();
                 let _ = tokio::time::timeout(
                     crate::power::PRESLEEP_DRAIN_BUDGET,
                     self.expire_resume_window(crate::power::SYSTEM_SLEEP_DISCONNECT_REASON),
@@ -2029,10 +2035,10 @@ impl WorkerClient {
             && farewell.is_none()
             && grace > Duration::ZERO
         {
-            self.resume_deadline = Some(tokio::time::Instant::now() + grace);
+            self.resume_window.start(tokio::time::Instant::now(), grace);
             self.resume_window_active.store(true, Ordering::Release);
         } else {
-            self.resume_deadline = None;
+            self.resume_window.clear();
             self.resume_window_active.store(false, Ordering::Release);
         }
         *self
@@ -2249,7 +2255,7 @@ impl WorkerClient {
             self.resume_window_active.store(false, Ordering::Release);
             (cps, res)
         };
-        self.resume_deadline = None;
+        self.resume_window.clear();
         (blob_client, buffered_checkpoints, buffered_results)
     }
 
@@ -2713,6 +2719,8 @@ impl WorkerClient {
                     )));
                 }
 
+                let handover_event = self.check_and_record_register_epoch(message.as_deref())?;
+
                 let interval = if heartbeat_interval_secs > 0 {
                     Duration::from_secs(heartbeat_interval_secs)
                 } else {
@@ -2756,10 +2764,7 @@ impl WorkerClient {
                 }
 
                 if hold_secs > 0 {
-                    if self
-                        .resume_deadline
-                        .is_some_and(|d| tokio::time::Instant::now() >= d)
-                    {
+                    if self.resume_window.is_expired(tokio::time::Instant::now()) {
                         self.expire_resume_window("session-resume grace window expired")
                             .await;
                     }
@@ -2796,6 +2801,10 @@ impl WorkerClient {
                         heartbeat_interval_secs = interval.as_secs(),
                         "Worker successfully registered with Master"
                     );
+                }
+
+                if let Some(ev) = handover_event {
+                    self.notify_master_handover(&ev);
                 }
 
                 Ok(interval)

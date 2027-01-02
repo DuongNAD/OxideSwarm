@@ -476,7 +476,9 @@ pub(crate) async fn serve_worker_blob_request(
 pub(crate) fn feature_announcement(
     blob_store: Option<&Arc<BlobStore>>,
     session_resume_hold_secs: u64,
+    master_epoch: u64,
 ) -> String {
+    use rusty_grid_core::handover::master_epoch_feature;
     use rusty_grid_core::protocol::master_features;
     let mut features = master_features::SUPPORTED.to_vec();
     if blob_store.is_some() {
@@ -487,6 +489,8 @@ pub(crate) fn feature_announcement(
         session_resume_token = master_features::session_resume_feature(session_resume_hold_secs);
         features.push(&session_resume_token);
     }
+    let epoch_token = master_epoch_feature(master_epoch);
+    features.push(&epoch_token);
     master_features::announcement(&features)
 }
 

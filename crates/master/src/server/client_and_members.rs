@@ -25,7 +25,7 @@ use crate::queue::{TaskQueue, TaskResultOrStatus, TaskState, TaskStatusDetail};
 use crate::registry::{WorkerInfo, WorkerRegistry};
 
 use super::handshakes::{check_v3_client_message_role, MasterAuthContext, REFUSAL_DRAIN_TIMEOUT};
-use super::members::{self, MemberStore};
+use super::members::{self, AdminCaller, MemberStore};
 use super::tasks_and_blobs::{
     admit_blob_task, cancel_member_submitted_tasks_with_broadcast, cancel_task_and_notify,
     handle_workers_revoked_with_broadcast, prune_closed_waiters, send_client_response,
@@ -1467,6 +1467,7 @@ pub(crate) struct RevokeMemberOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn revoke_member_with_teardown(
     target: String,
+    caller: AdminCaller,
     keep_conn: Option<ConnectionId>,
     auth_ctx: &MasterAuthContext,
     registry: &WorkerRegistry,
@@ -1479,7 +1480,7 @@ pub(crate) async fn revoke_member_with_teardown(
 ) -> GridResult<RevokeMemberOutcome> {
     let members_store = auth_ctx.members.clone();
     let (entry, owned_workers) =
-        run_member_store_blocking(move || members_store.revoke_member(&target)).await?;
+        run_member_store_blocking(move || members_store.revoke_member(&target, caller)).await?;
 
     // Design 0051 D5. The member is already gone from the store, so its key is refused at its next
     // handshake (step 4) and any connection that registers from now on refuses itself.
@@ -1553,6 +1554,25 @@ pub(crate) async fn revoke_member_with_teardown(
     })
 }
 
+fn resolve_network_admin_caller(
+    auth_ctx: &MasterAuthContext,
+    v3_peer: Option<&AuthenticatedV3Peer>,
+    transport_encrypted: bool,
+) -> Option<AdminCaller> {
+    if let Some(peer) = v3_peer {
+        let is_v3_admin = peer.purpose == HandshakePurpose::Member
+            && auth_ctx
+                .members
+                .get(&peer.public_key)
+                .is_some_and(|m| m.has_admin_role());
+        is_v3_admin.then_some(AdminCaller::Member(peer.public_key))
+    } else if transport_encrypted {
+        Some(AdminCaller::ClusterSecret)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_member_admin_message<S>(
     transport: &mut MessageTransport<S>,
@@ -1571,15 +1591,8 @@ pub(super) async fn handle_member_admin_message<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let is_v3_admin = v3_peer.is_some_and(|peer| {
-        peer.purpose == HandshakePurpose::Member
-            && auth_ctx
-                .members
-                .get(&peer.public_key)
-                .is_some_and(|m| m.has_admin_role())
-    });
-    let is_v2_authenticated = v3_peer.is_none() && transport.is_encrypted();
-    if !is_v3_admin && !is_v2_authenticated {
+    let Some(caller) = resolve_network_admin_caller(auth_ctx, v3_peer, transport.is_encrypted())
+    else {
         send_client_response(
             transport,
             &ClientResponse::Error {
@@ -1588,7 +1601,7 @@ where
         )
         .await?;
         return Ok(());
-    }
+    };
     match msg {
         ClientMessage::CreateInvite {
             roles,
@@ -1616,6 +1629,7 @@ where
                     max_uses,
                     expires_in_secs,
                     require_approval,
+                    caller,
                 )?;
                 Ok((pk, rec))
             })
@@ -1700,7 +1714,7 @@ where
             let members_store = auth_ctx.members.clone();
             let pid_clone = pending_id.clone();
             match run_member_store_blocking(move || {
-                members_store.approve_pending(&pid_clone, pairing_code.as_str())
+                members_store.approve_pending(&pid_clone, pairing_code.as_str(), caller)
             })
             .await
             {
@@ -1760,6 +1774,7 @@ where
         ClientMessage::RevokeMember { target } => {
             match revoke_member_with_teardown(
                 target,
+                caller,
                 member_conn,
                 auth_ctx,
                 registry,
@@ -1799,8 +1814,10 @@ where
         }
         ClientMessage::RenameMember { target, new_name } => {
             let members_store = auth_ctx.members.clone();
-            match run_member_store_blocking(move || members_store.rename_member(&target, &new_name))
-                .await
+            match run_member_store_blocking(move || {
+                members_store.rename_member(&target, &new_name, caller)
+            })
+            .await
             {
                 Ok(entry) => {
                     info!(

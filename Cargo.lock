@@ -3632,6 +3632,7 @@ dependencies = [
  "libc",
  "ring",
  "rustls-native-certs",
+ "rusty_grid_control",
  "rusty_grid_core",
  "rusty_grid_master",
  "rusty_grid_worker",
@@ -3649,6 +3650,41 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "rusty_grid_control"
+version = "0.5.1"
+dependencies = [
+ "base64 0.23.1",
+ "ring",
+ "rusty_grid_core",
+ "rusty_grid_master",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "rusty_grid_control_bridge"
+version = "0.5.1"
+dependencies = [
+ "jni 0.22.4",
+ "rusty_grid_control",
+ "rusty_grid_core",
+ "rusty_grid_master",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
  "zeroize",
 ]
 

@@ -54,6 +54,8 @@ pub(crate) struct MasterAuthContext {
     pub member_connections: MemberConnections,
     pub p2p_ticket: Option<String>,
     pub enroll_confirm_timeout: Duration,
+    /// Current handover epoch announced in `RegisterAck` (`master-epoch=<n>`, design 0127 D5).
+    pub master_epoch: u64,
 }
 
 impl Default for MasterAuthContext {
@@ -68,6 +70,7 @@ impl Default for MasterAuthContext {
             member_connections: MemberConnections::default(),
             p2p_ticket: None,
             enroll_confirm_timeout: Duration::from_secs(ENROLL_CONFIRM_TIMEOUT_SECS),
+            master_epoch: 0,
         }
     }
 }
