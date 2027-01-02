@@ -1141,7 +1141,49 @@ mod tests {
 
     #[tokio::test]
     async fn bug181_logs_follow_returns_nonzero_when_master_closes_before_terminal_state() {
-        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        struct IsolatedHomeGuard {
+            saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+            _dir: tempfile::TempDir,
+        }
+        impl IsolatedHomeGuard {
+            fn new() -> Self {
+                const VARS: &[&str] = &[
+                    "OXIDESWARM_HOME",
+                    "OXIDESWARM_SECRET",
+                    "OXIDESWARM_SECRET_FILE",
+                    "OXIDESWARM_CONFIG",
+                    "RUSTY_GRID_CONFIG",
+                    "RUSTY_GRID_MASTER_KEY",
+                    "RUSTY_GRID_AUTH",
+                    "RUSTY_GRID_STATE_DIR",
+                    "RUSTY_GRID_WIRE_CODEC",
+                ];
+                let dir = tempfile::tempdir().unwrap();
+                let saved: Vec<_> = VARS.iter().map(|&k| (k, std::env::var_os(k))).collect();
+                for &k in VARS {
+                    std::env::remove_var(k);
+                }
+                std::env::set_var("OXIDESWARM_HOME", dir.path().join("empty_oxideswarm"));
+                crate::connect::set_default_client_v3_auth(None);
+                crate::connect::set_default_client_local_v3_fallback(None);
+                Self { saved, _dir: dir }
+            }
+        }
+        impl Drop for IsolatedHomeGuard {
+            fn drop(&mut self) {
+                crate::connect::set_default_client_v3_auth(None);
+                crate::connect::set_default_client_local_v3_fallback(None);
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _env_guard = crate::test_env_lock::lock_async().await;
+        let _home_guard = IsolatedHomeGuard::new();
         let task_id = TaskId(Uuid::new_v4());
 
         // Case 1: Master streams one chunk and abruptly closes TCP (EOF, e.g. member revoked).
