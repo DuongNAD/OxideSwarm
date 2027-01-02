@@ -76,7 +76,8 @@ ALLOWED_SYNTHETIC_HOSTNAMES = frozenset({
 
 # Matches default Windows hostnames (`DESKTOP-` or `LAPTOP-` + 7 letters/digits; lowercase form
 # requires at least one digit so ordinary prose like `desktop-healthy` or `laptop-battery` is
-# unaffected) and default macOS hostnames (`<name>s-MacBook`, with optional model suffix).
+# unaffected) and default macOS hostnames (`<name>s-MacBook` or localized
+# `MacBook(-Air|-Pro)?-<connector>-<Name>`).
 REAL_MACHINE_NAME_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9])(?:DESKTOP|LAPTOP)-[A-Z0-9]{7}(?![A-Za-z0-9])"),
     re.compile(
@@ -88,6 +89,11 @@ REAL_MACHINE_NAME_PATTERNS = (
         r"(?<![A-Za-z0-9])[A-Za-z0-9][A-Za-z0-9_-]*s-MacBook(?:-[A-Za-z0-9]+)?(?![A-Za-z0-9])",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"(?<![A-Za-z0-9])MacBook(?:-(?:Air|Pro))?-(?:cua|de|von|van|di|da|do|af)-"
+        r"[A-Za-z0-9][A-Za-z0-9_-]*(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
 )
 
 GENERIC_HOSTNAMES = frozenset({
@@ -95,11 +101,19 @@ GENERIC_HOSTNAMES = frozenset({
     "localhost.localdomain",
     "ip6-localhost",
     "ubuntu",
+    "debian",
+    "fedora",
+    "docker",
     "linux",
     "macos",
     "windows",
     "runner",
     "github",
+    "server",
+    "master",
+    "worker",
+    "desktop",
+    "laptop",
 })
 
 
@@ -832,6 +846,8 @@ class TestMilestone1EmpiricalStress(unittest.TestCase):
         unlisted_lower = "desktop" + "-ab12cd9"
         unlisted_mac = "Jordan" + "s-MacBook-Air"
         unlisted_mac_bare = "Taylor" + "s-MacBook"
+        unlisted_mac_vi = "MacBook-Air-" + "cua" + "-Minh"
+        unlisted_mac_fr = "MacBook-Pro-" + "de" + "-Claire"
 
         allowed_text = "\n".join([
             "worker=worker-DESKTOP-AB12CD3 slot=DESKTOP-AB12CD3_0",
@@ -846,6 +862,8 @@ class TestMilestone1EmpiricalStress(unittest.TestCase):
             f"low={unlisted_lower}",
             f"mac={unlisted_mac}.local",
             f"bare={unlisted_mac_bare}",
+            f"vi={unlisted_mac_vi}.local",
+            f"fr={unlisted_mac_fr}",
         ])
         hits = find_machine_name_violations_in_text(bad_text)
         found_tokens = [token for _, token in hits]
@@ -857,7 +875,18 @@ class TestMilestone1EmpiricalStress(unittest.TestCase):
                 unlisted_lower,
                 unlisted_mac,
                 unlisted_mac_bare,
+                unlisted_mac_vi,
+                unlisted_mac_fr,
             ],
+        )
+
+        # Generic machine hostnames (e.g. "worker", "master", "debian") are skipped so everyday
+        # repo diffs do not trip on common words.
+        self.assertEqual(
+            local_hostname_candidates(
+                ["worker", "master", "server", "desktop", "laptop", "debian", "fedora", "docker"]
+            ),
+            [],
         )
 
         # End-to-end file scan refuses an unlisted invented name written to a temporary file.
