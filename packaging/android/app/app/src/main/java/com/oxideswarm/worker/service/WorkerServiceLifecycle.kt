@@ -12,6 +12,7 @@ import com.oxideswarm.worker.runner.WorkerStatusView
 data class ServiceLifecycleEffect(
     val ensureForeground: Boolean = false,
     val ensureWakeLocks: Boolean = false,
+    val renewCpuWakeLock: Boolean = false,
     val startEngine: Boolean = false,
     val stopEngine: Boolean = false,
     val releaseWakeLocks: Boolean = false,
@@ -36,6 +37,7 @@ data class ServiceLifecycleEffect(
  *    leaves foreground so the phone is never kept awake.
  */
 class WorkerServiceLifecycle {
+    @Volatile
     var engineActive: Boolean = false
         private set
 
@@ -167,6 +169,19 @@ class WorkerServiceLifecycle {
     }
 
     /**
+     * Handles the periodic CPU wake-lock renewal timer (`AND-3`, design 0128 AN3).
+     *
+     * Refreshes the 24 h safety timeout before it expires whenever the worker is still active and
+     * holding wake locks, and becomes a clean no-op once stopped or after self-exit/failed start.
+     */
+    fun onWakeLockRenewalTick(): ServiceLifecycleEffect {
+        if (!engineActive || !wakeLocksHeld) {
+            return ServiceLifecycleEffect()
+        }
+        return ServiceLifecycleEffect(renewCpuWakeLock = true)
+    }
+
+    /**
      * Handles explicit stop (`ACTION_STOP` from notification or [OxideWorkerService.stopWorkerService]).
      * Always releases wake locks and leaves foreground, even if `engineActive` was already `false`.
      */
@@ -183,5 +198,13 @@ class WorkerServiceLifecycle {
             reportedState = WorkerState.STOPPED,
             reportedMessage = "Worker stopped",
         )
+    }
+
+    companion object {
+        /** Safety timeout passed to Android `PowerManager.WakeLock.acquire(timeout)`. */
+        const val CPU_WAKE_LOCK_TIMEOUT_MS: Long = 24L * 60L * 60L * 1000L
+
+        /** Renewal cadence: refresh halfway through the 24 h window so it never silently expires. */
+        const val CPU_WAKE_LOCK_RENEW_INTERVAL_MS: Long = 12L * 60L * 60L * 1000L
     }
 }

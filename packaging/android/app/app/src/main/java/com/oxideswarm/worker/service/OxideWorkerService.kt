@@ -23,6 +23,8 @@ import com.oxideswarm.worker.settings.SavedWorkerSettings
 import com.oxideswarm.worker.settings.WorkerSettings
 import com.oxideswarm.worker.util.SystemInfoHelper
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class OxideWorkerService : Service(), WorkerEngineListener {
 
@@ -33,6 +35,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
+    @Volatile
     private var activeEngine: WorkerEngine? = null
 
     // Current state caching
@@ -56,9 +59,25 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         }
     }
 
+    // Periodic CPU wake-lock renewal before its 24 h safety timeout expires (AND-3)
+    private val wakeLockRenewRunnable = object : Runnable {
+        override fun run() {
+            val effect = lifecycle.onWakeLockRenewalTick()
+            applyLifecycleEffect(effect)
+            if (effect.renewCpuWakeLock) {
+                statusHandler.postDelayed(this, WorkerServiceLifecycle.CPU_WAKE_LOCK_RENEW_INTERVAL_MS)
+            }
+        }
+    }
+
     // Mobile telemetry cache and listeners
     private var batteryReceiver: BroadcastReceiver? = null
+    private var deviceIdleReceiver: BroadcastReceiver? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
+    private val powerEventExecutor = Executors.newSingleThreadExecutor()
+    private val deviceIdleDispatcher = DeviceIdleDispatcher { isIdle ->
+        OxideWorkerBridge.onDeviceIdleModeChanged(isIdle)
+    }
     private var currentBatteryPct: Int = -1
     private var currentBatteryTemp: Float = Float.NaN
     private var currentIsCharging: Boolean = false
@@ -173,6 +192,45 @@ class OxideWorkerService : Service(), WorkerEngineListener {
                 Log.w(TAG, "Failed to register thermal status listener", e)
             }
         }
+
+        // 3. Device Idle (Doze) Sleep/Wake Monitoring (AND-3, design 0128 AN3)
+        deviceIdleReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                val isIdle = pm.isDeviceIdleMode
+                val active = lifecycle.engineActive && activeEngine === OxideWorkerBridge
+                if (!active) return
+
+                val pendingResult = goAsync()
+                try {
+                    powerEventExecutor.execute {
+                        try {
+                            val delivered = deviceIdleDispatcher.dispatch(
+                                isWorkerActive = lifecycle.engineActive && activeEngine === OxideWorkerBridge,
+                                isIdle = isIdle
+                            )
+                            if (delivered) {
+                                Log.i(TAG, "Delivered Android device idle transition (isIdle=$isIdle) to native worker")
+                                statusHandler.post { pollBridgeStatus() }
+                            }
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "Failed delivering device idle transition (isIdle=$isIdle)", e)
+                        } finally {
+                            pendingResult.finish()
+                        }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    pendingResult.finish()
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            this,
+            deviceIdleReceiver,
+            IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -231,14 +289,22 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         }
         if (effect.ensureWakeLocks) {
             acquireWakeLocks()
+            scheduleCpuWakeLockRenewal()
+        }
+        if (effect.renewCpuWakeLock) {
+            renewCpuWakeLock()
         }
         if (effect.stopEngine) {
             statusHandler.removeCallbacks(statusPollRunnable)
+            statusHandler.removeCallbacks(wakeLockRenewRunnable)
+            deviceIdleDispatcher.reset()
             activeEngine?.stop()
             activeEngine = null
         }
         if (effect.releaseWakeLocks) {
             statusHandler.removeCallbacks(statusPollRunnable)
+            statusHandler.removeCallbacks(wakeLockRenewRunnable)
+            deviceIdleDispatcher.reset()
             activeEngine = null
             releaseWakeLocks()
         }
@@ -269,7 +335,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OxideSwarm::CpuWakeLock").apply {
                     setReferenceCounted(false)
-                    acquire(24 * 60 * 60 * 1000L) // Safety timeout 24h
+                    acquire(WorkerServiceLifecycle.CPU_WAKE_LOCK_TIMEOUT_MS)
                 }
                 Log.i(TAG, "Acquired PARTIAL_WAKE_LOCK (OxideSwarm::CpuWakeLock)")
             }
@@ -317,6 +383,32 @@ class OxideWorkerService : Service(), WorkerEngineListener {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to acquire MulticastLock", e)
+        }
+    }
+
+    private fun scheduleCpuWakeLockRenewal() {
+        statusHandler.removeCallbacks(wakeLockRenewRunnable)
+        statusHandler.postDelayed(
+            wakeLockRenewRunnable,
+            WorkerServiceLifecycle.CPU_WAKE_LOCK_RENEW_INTERVAL_MS
+        )
+    }
+
+    private fun renewCpuWakeLock() {
+        try {
+            val lock = cpuWakeLock ?: run {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OxideSwarm::CpuWakeLock").also {
+                    it.setReferenceCounted(false)
+                    cpuWakeLock = it
+                }
+            }
+            // Non-reference-counted WakeLock: re-calling acquire(timeout) resets the 24 h timeout
+            // cleanly without stacking extra reference counts.
+            lock.acquire(WorkerServiceLifecycle.CPU_WAKE_LOCK_TIMEOUT_MS)
+            Log.i(TAG, "Renewed PARTIAL_WAKE_LOCK (OxideSwarm::CpuWakeLock) for 24h")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to renew CPU wake lock", e)
         }
     }
 
@@ -377,6 +469,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
 
     private fun startWorkerEngine(config: WorkerConfig, targetLabel: String) {
         currentConfig = config
+        deviceIdleDispatcher.reset()
 
         val storageCtx = WorkerSettings.deviceProtectedContext(this)
         // Choose optimal engine: In-Process JNI if available (immune to PPK), or ManagedProcessRunner
@@ -531,6 +624,16 @@ class OxideWorkerService : Service(), WorkerEngineListener {
             }
             batteryReceiver = null
         }
+
+        deviceIdleReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (e: Exception) {
+                Log.w(TAG, "Error unregistering device idle receiver", e)
+            }
+            deviceIdleReceiver = null
+        }
+        powerEventExecutor.shutdownNow()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && thermalListener != null) {
             try {

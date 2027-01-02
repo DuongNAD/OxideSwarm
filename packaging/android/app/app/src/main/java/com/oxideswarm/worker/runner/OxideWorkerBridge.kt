@@ -192,6 +192,35 @@ object OxideWorkerBridge : WorkerEngine {
         }
     }
 
+    /**
+     * Triggers reversible pre-sleep task evacuation (`SystemPowerEvent::WillSleep`, `AND-3`).
+     * Never permanently shuts down the worker; call [onDeviceIdleModeChanged] with `false` on wake
+     * so the worker reconnects with the same `worker_id`.
+     */
+    fun triggerFastEvacuation(reason: String = "system sleep"): Boolean {
+        if (!isLibraryAvailable) return false
+        return try {
+            nativeTriggerFastEvacuation(reason)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Exception in nativeTriggerFastEvacuation", e)
+            false
+        }
+    }
+
+    /**
+     * Forwards Android `PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED` into the native worker's
+     * `SystemPowerEvent` stream (`AND-3`, design 0128 AN3).
+     */
+    fun onDeviceIdleModeChanged(isIdle: Boolean): Boolean {
+        if (!isLibraryAvailable) return false
+        return try {
+            nativeOnDeviceIdleModeChanged(isIdle)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Exception in nativeOnDeviceIdleModeChanged", e)
+            false
+        }
+    }
+
     // Callbacks invoked from native C/Rust thread via JNI
     @JvmStatic
     fun onNativeLog(level: String, message: String) {
@@ -229,6 +258,10 @@ object OxideWorkerBridge : WorkerEngine {
     private external fun nativeGetWorkerStatus(): String
 
     private external fun nativeDiscoverMaster(timeoutMs: Long): String
+
+    private external fun nativeTriggerFastEvacuation(reason: String): Boolean
+
+    private external fun nativeOnDeviceIdleModeChanged(isIdle: Boolean): Boolean
 
     private external fun nativeUpdateTelemetry(
         batteryPct: Int,

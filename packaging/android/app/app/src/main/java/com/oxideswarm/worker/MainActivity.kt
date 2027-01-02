@@ -442,6 +442,7 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
         val (colorRes, canStart, canStop) = when (view.connectionState) {
             WorkerConnectionState.CONNECTED -> Triple(R.color.status_green, false, true)
             WorkerConnectionState.STARTING -> Triple(R.color.status_amber, false, true)
+            WorkerConnectionState.SLEEPING -> Triple(R.color.status_amber, false, true)
             WorkerConnectionState.LOST -> Triple(R.color.status_amber, false, true)
             WorkerConnectionState.REFUSED -> Triple(R.color.status_red, !OxideWorkerBridge.isRunning(), OxideWorkerBridge.isRunning())
             WorkerConnectionState.STOPPED -> Triple(R.color.status_red, true, false)

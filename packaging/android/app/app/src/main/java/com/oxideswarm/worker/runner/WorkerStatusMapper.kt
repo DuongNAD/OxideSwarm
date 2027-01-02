@@ -9,6 +9,7 @@ import java.util.Locale
 enum class WorkerConnectionState {
     STARTING,
     CONNECTED,
+    SLEEPING,
     REFUSED,
     LOST,
     STOPPED
@@ -59,6 +60,8 @@ object WorkerStatusMapper {
         val resolvedState = when {
             connState == "connected" || connected || rawStatus == "RUNNING" ->
                 WorkerConnectionState.CONNECTED
+            connState == "sleeping" || rawStatus == "SLEEPING" ->
+                WorkerConnectionState.SLEEPING
             connState == "refused" ||
                 rawStatus.startsWith("REFUSED:") ||
                 rawStatus.startsWith("ERROR:") ||
@@ -108,6 +111,19 @@ object WorkerStatusMapper {
                 notificationDetail = "Waiting for master registration...",
                 reason = null,
                 activeTasks = activeTasks,
+                totalTasks = totalTasks,
+                workerId = workerId,
+                batteryTempDisplay = tempDisplay
+            )
+            WorkerConnectionState.SLEEPING -> WorkerStatusView(
+                connectionState = WorkerConnectionState.SLEEPING,
+                workerState = WorkerState.STARTING,
+                statusLabel = "SLEEPING",
+                detail = "Sleeping (tasks evacuated); will reconnect on wake",
+                notificationTitle = "Sleeping | $targetLabel",
+                notificationDetail = "Device idle; tasks evacuated until wake",
+                reason = effectiveReason ?: "system sleep",
+                activeTasks = 0,
                 totalTasks = totalTasks,
                 workerId = workerId,
                 batteryTempDisplay = tempDisplay

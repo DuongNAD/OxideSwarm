@@ -64,6 +64,18 @@ class WorkerStatusMapperTest {
     }
 
     @Test
+    fun mapsSleepingStateDuringDeviceIdle() {
+        val json = """{"status":"SLEEPING","connection_state":"sleeping","connected":false,"reason":"system sleep","active_tasks":0,"tasks_started":4,"worker_id":"w-1","telemetry":{"battery_temperature":35.0,"battery_temperature_display":"35.0 C"}}"""
+        val view = WorkerStatusMapper.parseStatusJson(json, "192.0.2.10:8088")
+        assertEquals(WorkerConnectionState.SLEEPING, view.connectionState)
+        assertEquals(WorkerState.STARTING, view.workerState)
+        assertEquals("SLEEPING", view.statusLabel)
+        assertEquals("system sleep", view.reason)
+        assertTrue(view.detail.contains("Sleeping"))
+        assertEquals("Sleeping | 192.0.2.10:8088", view.notificationTitle)
+    }
+
+    @Test
     fun mapsStoppedAndEmptyJsonCleanly() {
         val stopped = WorkerStatusMapper.parseStatusJson(
             """{"status":"STOPPED","connection_state":"stopped","connected":false,"active_tasks":0,"tasks_started":0}""",

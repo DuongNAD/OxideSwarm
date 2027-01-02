@@ -130,4 +130,57 @@ class WorkerServiceLifecycleTest {
         assertEquals(6, noCfg.stopSelfStartId!!)
         assertEquals(WorkerState.ERROR, noCfg.reportedState)
     }
+
+    @Test
+    fun periodicCpuWakeLockRenewalRefreshesWhileActiveAndStopsAfterStopOrSelfExit() {
+        assertTrue(
+            "Renewal interval must be strictly shorter than the 24 h wake-lock timeout",
+            WorkerServiceLifecycle.CPU_WAKE_LOCK_RENEW_INTERVAL_MS in 1L until WorkerServiceLifecycle.CPU_WAKE_LOCK_TIMEOUT_MS,
+        )
+
+        val lc = WorkerServiceLifecycle()
+        lc.onServiceCreated()
+        assertFalse(
+            "Idle service before ACTION_START must not renew wake lock",
+            lc.onWakeLockRenewalTick().renewCpuWakeLock,
+        )
+
+        lc.onActionStart(startId = 20, hasConfig = true, targetLabel = "192.0.2.10:8088")
+        lc.onEngineStartResult(started = true)
+        assertTrue(
+            "Active worker must renew CPU wake lock before its 24 h timeout",
+            lc.onWakeLockRenewalTick().renewCpuWakeLock,
+        )
+
+        // During reversible device-idle sleep, nativeRunning stays true and notification shows Sleeping.
+        val sleepingView = WorkerStatusMapper.parseStatusJson(
+            """{"status":"SLEEPING","connection_state":"sleeping","connected":false,"reason":"system sleep","active_tasks":0,"tasks_started":2,"worker_id":"w-1"}""",
+            "192.0.2.10:8088",
+        )
+        val sleepPoll = lc.onBridgePoll(nativeRunning = true, statusView = sleepingView)
+        assertTrue(lc.engineActive)
+        assertFalse(sleepPoll.releaseWakeLocks)
+        assertEquals("Sleeping | 192.0.2.10:8088", sleepPoll.notificationTitle)
+        assertTrue(lc.onWakeLockRenewalTick().renewCpuWakeLock)
+
+        // Explicit stop disables wake-lock renewal immediately.
+        lc.onStopRequested(stopStartId = 20)
+        assertFalse(lc.onWakeLockRenewalTick().renewCpuWakeLock)
+
+        // Restart, then native self-exit also disables wake-lock renewal.
+        lc.onActionStart(startId = 21, hasConfig = true, targetLabel = "192.0.2.10:8088")
+        lc.onEngineStartResult(started = true)
+        assertTrue(lc.onWakeLockRenewalTick().renewCpuWakeLock)
+        val exitView = WorkerStatusMapper.parseStatusJson(
+            """{"status":"STOPPED","connection_state":"stopped","connected":false}""",
+            "192.0.2.10:8088",
+        )
+        lc.onBridgePoll(nativeRunning = false, statusView = exitView)
+        assertFalse(lc.onWakeLockRenewalTick().renewCpuWakeLock)
+
+        // Failed start also disables wake-lock renewal.
+        lc.onActionStart(startId = 22, hasConfig = true, targetLabel = "192.0.2.10:8088")
+        lc.onEngineStartResult(started = false, failureReason = "Refused")
+        assertFalse(lc.onWakeLockRenewalTick().renewCpuWakeLock)
+    }
 }
