@@ -175,6 +175,7 @@ mod tests {
 
     #[tokio::test]
     async fn bug142_tool_doctor_accepts_valid_boundary_values() {
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
         let state = McpState::new("127.0.0.1:0".to_string(), None);
         let res = tool_doctor(
             &state,

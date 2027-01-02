@@ -5,9 +5,11 @@ TEST-29: `workspace tests (windows-latest)` twice lost its hosted runner at the 
 no log survived to say which test was running. This wrapper:
 
   * runs the command with its output (stdout and stderr merged, as a CI log shows them) copied
-    line by line to this process's stdout and to `--log`, so a later step can print the tail;
+    to this process's stdout and to `--log`, so a later step can print the tail;
   * prints `[heartbeat <UTC time> +<minutes> min] still running; last output line: <line>` every
     `--interval` seconds while the command runs;
+  * after the command exits, drains the pipe for at most `--post-exit-drain` seconds (default 10 s)
+    so a leftover descendant holding the pipe open cannot hang the CI step (TEST-138);
   * exits with the command's exit code.
 
 It changes nothing about the command: same arguments, same environment, same working directory.
@@ -26,6 +28,25 @@ import subprocess
 import sys
 import threading
 import time
+
+if os.name == "nt":
+    import ctypes
+    import ctypes.wintypes
+    import msvcrt
+
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.PeekNamedPipe.argtypes = [
+        ctypes.wintypes.HANDLE,
+        ctypes.wintypes.LPVOID,
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(ctypes.wintypes.DWORD),
+        ctypes.POINTER(ctypes.wintypes.DWORD),
+        ctypes.POINTER(ctypes.wintypes.DWORD),
+    ]
+    _KERNEL32.PeekNamedPipe.restype = ctypes.wintypes.BOOL
+    _WIN_PIPE_EOF_ERRORS = (109, 232, 233)  # ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED
+else:
+    import select
 
 
 def _is_link_or_reparse(st):
@@ -109,14 +130,67 @@ def _open_log_file_checked(raw_path):
         raise
 
 
+def _read_pipe_nonblocking(fd, wait_secs):
+    """Read available bytes from pipe `fd` without ever blocking past `wait_secs`.
+
+    Returns:
+      ("data", bytes) when bytes were read,
+      ("eof", b"") when all write ends of the pipe are closed,
+      ("empty", b"") when no bytes arrived within `wait_secs` while the pipe stays open.
+    """
+    if os.name == "nt":
+        handle = msvcrt.get_osfhandle(fd)
+        deadline = time.monotonic() + max(0.0, wait_secs)
+        while True:
+            avail = ctypes.wintypes.DWORD(0)
+            ok = _KERNEL32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+            if not ok:
+                err = ctypes.get_last_error()
+                if err in _WIN_PIPE_EOF_ERRORS:
+                    return ("eof", b"")
+                raise OSError(f"PeekNamedPipe failed (Win32 error {err})")
+            if avail.value > 0:
+                chunk = os.read(fd, min(int(avail.value), 65536))
+                return ("data", chunk) if chunk else ("eof", b"")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return ("empty", b"")
+            time.sleep(min(0.01, remaining))
+    else:
+        deadline = time.monotonic() + max(0.0, wait_secs)
+        while True:
+            timeout = max(0.0, deadline - time.monotonic())
+            try:
+                ready, _, _ = select.select([fd], [], [], timeout)
+            except InterruptedError:
+                continue
+            if not ready:
+                return ("empty", b"")
+            try:
+                chunk = os.read(fd, 65536)
+            except InterruptedError:
+                continue
+            return ("data", chunk) if chunk else ("eof", b"")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--log", required=True, help="file that receives a copy of the output")
     parser.add_argument("--interval", type=float, default=60.0, help="seconds between heartbeats")
+    parser.add_argument(
+        "--post-exit-drain",
+        type=float,
+        default=10.0,
+        help="seconds to keep draining stdout after the command exits if a leftover child holds the pipe",
+    )
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- <command> [args...]")
     args = parser.parse_args(argv)
     if not math.isfinite(args.interval) or args.interval <= 0.0:
         parser.error(f"--interval must be a finite positive number, got {args.interval!r}")
+    if not math.isfinite(args.post_exit_drain) or args.post_exit_drain < 0.0:
+        parser.error(
+            f"--post-exit-drain must be a finite non-negative number, got {args.post_exit_drain!r}"
+        )
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("no command given (put it after --)")
@@ -148,24 +222,85 @@ def main(argv=None):
         except OSError as e:
             print(f"ci_heartbeat: cannot start {command[0]!r}: {e}", file=sys.stderr)
             return 127
+
         beat = threading.Thread(target=heartbeat, daemon=True)
         beat.start()
+        pending = bytearray()
+        ended_with_newline = True
+        exit_code = None
+        exit_deadline = None
+        leftover_pipe_open = False
         try:
-            for raw in proc.stdout:
-                with lock:
-                    out.write(raw)
-                    out.flush()
-                    log.write(raw)
-                    log.flush()
-                    text = raw.decode("utf-8", "replace").strip()
-                    if text:
-                        last_line[0] = text[:200]
-            code = proc.wait()
+            fd = proc.stdout.fileno() if proc.stdout is not None else None
+            while fd is not None:
+                if exit_code is None:
+                    wait_secs = 0.05
+                else:
+                    wait_secs = min(0.05, max(0.0, exit_deadline - time.monotonic()))
+                state, chunk = _read_pipe_nonblocking(fd, wait_secs)
+                if state == "data":
+                    with lock:
+                        out.write(chunk)
+                        out.flush()
+                        log.write(chunk)
+                        log.flush()
+                        ended_with_newline = chunk.endswith(b"\n")
+                        pending.extend(chunk)
+                        while True:
+                            nl = pending.find(b"\n")
+                            if nl < 0:
+                                if len(pending) > 4096:
+                                    del pending[:-4096]
+                                break
+                            raw_line = bytes(pending[:nl])
+                            del pending[: nl + 1]
+                            text = raw_line.decode("utf-8", "replace").strip()
+                            if text:
+                                last_line[0] = text[:200]
+                    continue
+                if state == "eof":
+                    break
+                if exit_code is None:
+                    polled = proc.poll()
+                    if polled is not None:
+                        exit_code = polled
+                        exit_deadline = time.monotonic() + args.post_exit_drain
+                elif time.monotonic() >= exit_deadline:
+                    # One final immediate probe before declaring the pipe held open.
+                    final_state, final_chunk = _read_pipe_nonblocking(fd, 0.0)
+                    if final_state == "data":
+                        with lock:
+                            out.write(final_chunk)
+                            out.flush()
+                            log.write(final_chunk)
+                            log.flush()
+                            ended_with_newline = final_chunk.endswith(b"\n")
+                        continue
+                    if final_state == "eof":
+                        break
+                    leftover_pipe_open = True
+                    break
+
+            if exit_code is None:
+                exit_code = proc.wait()
         finally:
             done.set()
             beat.join(timeout=2.0)
+            if leftover_pipe_open:
+                prefix = "" if ended_with_newline else "\n"
+                warn = (
+                    f"{prefix}ci_heartbeat: warning: a leftover process still holds the output pipe open "
+                    f"after {args.post_exit_drain:g}s; returning command exit code {exit_code}\n"
+                ).encode("utf-8", "replace")
+                out.write(warn)
+                out.flush()
+                log.write(warn)
+                log.flush()
             if proc.stdout is not None:
-                proc.stdout.close()
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
             if proc.poll() is None:
                 proc.terminate()
                 try:
@@ -173,9 +308,9 @@ def main(argv=None):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-    if code < 0:  # killed by a signal (Unix)
-        return 128 - code
-    return code
+    if exit_code < 0:  # killed by a signal (Unix)
+        return 128 - exit_code
+    return exit_code
 
 
 if __name__ == "__main__":
