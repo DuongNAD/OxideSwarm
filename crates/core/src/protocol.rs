@@ -28,7 +28,7 @@ pub use codec::{
     MessageReader, MessageTransport, MessageWriter, AEAD_RECORD_OVERHEAD,
 };
 #[cfg(any(test, feature = "test-extensions"))]
-pub use codec::{deserialize_message_as_v11, serialize_v11_client_message};
+pub use codec::{deserialize_message_as_v12, serialize_v12_client_message};
 
 /// Maximum allowable frame size in bytes (64 MB).
 pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
@@ -55,10 +55,18 @@ pub const WIRE_FORMAT_AUTH: u8 = 0x03;
 pub const WIRE_FORMAT_ENCRYPTED: u8 = 0x04;
 
 /// Current wire protocol version.
-pub const PROTOCOL_VERSION_CURRENT: u32 = 12;
+pub const PROTOCOL_VERSION_CURRENT: u32 = 13;
 /// Minimum wire protocol version compatible with this build. One version back while the window
 /// of design 0083 is open (`CURRENT - 1`); equal to `CURRENT` when a wire change closes it.
-pub const PROTOCOL_VERSION_MIN_COMPATIBLE: u32 = 11;
+pub const PROTOCOL_VERSION_MIN_COMPATIBLE: u32 = 12;
+/// Protocol version that introduced `ClientResponse::ClusterStatus::cancelled_tasks` (design 0098).
+pub const PROTOCOL_VERSION_CANCELLED_TASKS_SINCE: u32 = 11;
+/// Protocol version that introduced `TaskResult::cached` and live task output streaming
+/// (`SubscribeTaskOutput`, `TaskOutputChunk`, `TaskOutputEnd`; design 0100, design 0109,
+/// design 0123). Always compare against this named constant rather than
+/// [`PROTOCOL_VERSION_CURRENT`] so protocol-12 (`v0.5.1`) peers keep live output and `cached`
+/// under protocol 13+ masters (design 0131 D1).
+pub const PROTOCOL_VERSION_LIVE_OUTPUT_SINCE: u32 = 12;
 /// Protocol version assumed when a JSON peer omits `protocol_version`.
 pub const LEGACY_UNVERSIONED_PROTOCOL_VERSION: u32 = 2;
 
@@ -923,15 +931,19 @@ pub enum ClientResponse {
 impl ClientResponse {
     /// Returns the response payload adapted for a peer speaking protocol `version`.
     ///
-    /// In Protocol 12 (design 0123, CACHE-1 design 0100, AX-3 design 0109), `TaskResult` gained
-    /// `cached: bool` and live output streaming added `TaskOutputChunk` / `TaskOutputEnd`.
-    /// For `version < PROTOCOL_VERSION_CURRENT` (`< 12`), protocol-12-only live output streaming
-    /// responses degrade to an explicit protocol-12 error and `TaskCompleted` folds
-    /// `cached = false` (while `serialize_client_response_for_peer` omits `cached` on the wire).
-    /// For `version < 11` (outside the 11..=12 window), `ClusterStatus` also folds
+    /// Protocol 12 (`v0.5.0`/`v0.5.1`, design 0123, CACHE-1 design 0100, AX-3 design 0109)
+    /// introduced `TaskResult::cached` and live output streaming (`TaskOutputChunk`,
+    /// `TaskOutputEnd`). Protocol 13 (design 0131 D1) adds new variants at the end of enums without
+    /// changing any existing message or struct, so `version >= PROTOCOL_VERSION_LIVE_OUTPUT_SINCE`
+    /// (`>= 12`, including `v0.5.1` peers inside the `12..=13` window) keeps `cached` and live
+    /// output streaming intact.
+    ///
+    /// For `version < PROTOCOL_VERSION_LIVE_OUTPUT_SINCE` (`< 12`), live output streaming degrades
+    /// to an explicit protocol-12 error and `TaskCompleted` folds `cached = false`. For
+    /// `version < PROTOCOL_VERSION_CANCELLED_TASKS_SINCE` (`< 11`), `ClusterStatus` also folds
     /// `cancelled_tasks` into `failed_tasks`.
     pub fn for_peer(&self, version: u32) -> Self {
-        if version >= PROTOCOL_VERSION_CURRENT {
+        if version >= PROTOCOL_VERSION_LIVE_OUTPUT_SINCE {
             return self.clone();
         }
         match self {
@@ -957,7 +969,7 @@ impl ClientResponse {
                 max_active_bytes,
                 store_error,
                 cancelled_tasks,
-            } if version < PROTOCOL_VERSION_MIN_COMPATIBLE => Self::ClusterStatus {
+            } if version < PROTOCOL_VERSION_CANCELLED_TASKS_SINCE => Self::ClusterStatus {
                 total_tasks: *total_tasks,
                 pending_tasks: *pending_tasks,
                 running_tasks: *running_tasks,

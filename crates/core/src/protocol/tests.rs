@@ -994,9 +994,9 @@ fn test_result_ack_reason_format_parse_and_rejections() {
 }
 
 #[test]
-fn test_deserialize_message_as_v11_and_legacy_client_response_errors() {
-    // v11 decoder rejects accepted RegisterAck stamped with protocol_version != 11.
-    let ack_v12 = MasterMessage::RegisterAck {
+fn test_deserialize_message_as_v12_and_legacy_client_response_errors() {
+    // v12 decoder rejects accepted RegisterAck stamped with protocol_version != 12.
+    let ack_v13 = MasterMessage::RegisterAck {
         accepted: true,
         worker_id: Uuid::new_v4(),
         heartbeat_interval_secs: 5,
@@ -1004,47 +1004,47 @@ fn test_deserialize_message_as_v11_and_legacy_client_response_errors() {
         protocol_version: PROTOCOL_VERSION_CURRENT,
         features: ProtocolCapabilities::all_supported(),
     };
-    let ack_json = serialize_message(&ack_v12, WireCodec::Json).unwrap();
-    match deserialize_message_as_v11::<MasterMessage>(&ack_json) {
+    let ack_json = serialize_message(&ack_v13, WireCodec::Json).unwrap();
+    match deserialize_message_as_v12::<MasterMessage>(&ack_json) {
         Err(ProtocolError::IncompatibleVersion {
             peer_version,
             current_version,
             min_compatible_version,
         }) => {
             assert_eq!(peer_version, PROTOCOL_VERSION_CURRENT);
-            assert_eq!(current_version, 11);
-            assert_eq!(min_compatible_version, 11);
+            assert_eq!(current_version, 12);
+            assert_eq!(min_compatible_version, 12);
         }
         other => {
-            panic!("expected IncompatibleVersion for v12 RegisterAck on v11 peer, got {other:?}")
+            panic!("expected IncompatibleVersion for v13 RegisterAck on v12 peer, got {other:?}")
         }
     }
 
-    // v11 decoder rejects JSON non-error ClientResponse stamped != 11, invalid tag, and empty bytes.
+    // v12 decoder rejects JSON non-error ClientResponse stamped != 12, invalid tag, and empty bytes.
     let resp = ClientResponse::TaskSubmitted {
         task_id: TaskId::new(),
     };
-    let resp_json_v12 = serialize_message(&resp, WireCodec::Json).unwrap();
+    let resp_json_v13 = serialize_message(&resp, WireCodec::Json).unwrap();
     assert!(matches!(
-        deserialize_message_as_v11::<ClientResponse>(&resp_json_v12),
+        deserialize_message_as_v12::<ClientResponse>(&resp_json_v13),
         Err(ProtocolError::IncompatibleVersion {
             peer_version: PROTOCOL_VERSION_CURRENT,
-            current_version: 11,
-            min_compatible_version: 11,
+            current_version: 12,
+            min_compatible_version: 12,
         })
     ));
-    let resp_json_v11 = serialize_client_response_with_version(&resp, 11, WireCodec::Json).unwrap();
-    let (decoded_v11, codec_v11) =
-        deserialize_message_as_v11::<ClientResponse>(&resp_json_v11).unwrap();
-    assert_eq!(codec_v11, WireCodec::Json);
-    assert_eq!(decoded_v11, resp);
+    let resp_json_v12 = serialize_client_response_with_version(&resp, 12, WireCodec::Json).unwrap();
+    let (decoded_v12, codec_v12) =
+        deserialize_message_as_v12::<ClientResponse>(&resp_json_v12).unwrap();
+    assert_eq!(codec_v12, WireCodec::Json);
+    assert_eq!(decoded_v12, resp);
 
     assert!(matches!(
-        deserialize_message_as_v11::<ClientResponse>(&[0xFF, 0x00]),
+        deserialize_message_as_v12::<ClientResponse>(&[0xFF, 0x00]),
         Err(ProtocolError::InvalidFormatTag(0xFF))
     ));
     assert!(matches!(
-        deserialize_message_as_v11::<ClientResponse>(&[]),
+        deserialize_message_as_v12::<ClientResponse>(&[]),
         Err(ProtocolError::UnexpectedEof)
     ));
 
@@ -1568,7 +1568,7 @@ fn test_protocol_constants_capabilities_and_variant_name() {
 fn test_default_codec_and_v11_bincode_and_error_roundtrips() {
     assert_eq!(default_codec().max_frame_length(), MAX_FRAME_SIZE);
 
-    let ack_v12 = MasterMessage::RegisterAck {
+    let ack_v13 = MasterMessage::RegisterAck {
         accepted: true,
         worker_id: Uuid::new_v4(),
         heartbeat_interval_secs: 5,
@@ -1576,63 +1576,63 @@ fn test_default_codec_and_v11_bincode_and_error_roundtrips() {
         protocol_version: PROTOCOL_VERSION_CURRENT,
         features: ProtocolCapabilities::all_supported(),
     };
-    let bincode_v11 = serialize_message_for_peer(&ack_v12, WireCodec::Bincode, 11).unwrap();
-    let (decoded_ack, codec) = deserialize_message_as_v11::<MasterMessage>(&bincode_v11).unwrap();
+    let bincode_v12 = serialize_message_for_peer(&ack_v13, WireCodec::Bincode, 12).unwrap();
+    let (decoded_ack, codec) = deserialize_message_as_v12::<MasterMessage>(&bincode_v12).unwrap();
     assert_eq!(codec, WireCodec::Bincode);
     assert!(matches!(
         decoded_ack,
         MasterMessage::RegisterAck {
             accepted: true,
-            protocol_version: 11,
+            protocol_version: 12,
             ..
         }
     ));
 
-    let bincode_v12 =
-        serialize_message_for_peer(&ack_v12, WireCodec::Bincode, PROTOCOL_VERSION_CURRENT).unwrap();
+    let bincode_v13 =
+        serialize_message_for_peer(&ack_v13, WireCodec::Bincode, PROTOCOL_VERSION_CURRENT).unwrap();
     assert!(matches!(
-        deserialize_message_as_v11::<MasterMessage>(&bincode_v12),
+        deserialize_message_as_v12::<MasterMessage>(&bincode_v13),
         Err(ProtocolError::IncompatibleVersion {
             peer_version: PROTOCOL_VERSION_CURRENT,
             ..
         })
     ));
 
-    // v11 Bincode AssignTask roundtrips cleanly through serialize_message_for_peer(..., 11).
+    // v12 Bincode AssignTask roundtrips cleanly through serialize_message_for_peer(..., 12).
     let assign = MasterMessage::AssignTask {
         task: Task::new(
-            crate::task::TaskSpec::new_command("echo", vec!["v11".to_string()]),
+            crate::task::TaskSpec::new_command("echo", vec!["v12".to_string()]),
             crate::task::TaskRequirements::generic(1, 60),
         ),
     };
-    let assign_v11_bin = serialize_message_for_peer(&assign, WireCodec::Bincode, 11).unwrap();
+    let assign_v12_bin = serialize_message_for_peer(&assign, WireCodec::Bincode, 12).unwrap();
     let (decoded_assign, assign_codec) =
-        deserialize_message_as_v11::<MasterMessage>(&assign_v11_bin).unwrap();
+        deserialize_message_as_v12::<MasterMessage>(&assign_v12_bin).unwrap();
     assert_eq!(assign_codec, WireCodec::Bincode);
     assert_eq!(decoded_assign, assign);
 
-    // ClientResponse::Error stamped v12 must still be accepted by v11 peers (both codecs).
+    // ClientResponse::Error stamped v13 must still be accepted by v12 peers (both codecs).
     let err_resp = ClientResponse::Error {
         message: "server error".into(),
     };
     for wire in [WireCodec::Bincode, WireCodec::Json] {
         let frame = serialize_message(&err_resp, wire).unwrap();
-        let (decoded, got_codec) = deserialize_message_as_v11::<ClientResponse>(&frame).unwrap();
+        let (decoded, got_codec) = deserialize_message_as_v12::<ClientResponse>(&frame).unwrap();
         assert_eq!(got_codec, wire);
         assert_eq!(decoded, err_resp);
     }
 
-    // Non-Error ClientResponse adapted for v11 decodes cleanly on v11 peers in both codecs.
+    // Non-Error ClientResponse adapted for v12 decodes cleanly on v12 peers in both codecs.
     let ok_resp = ClientResponse::TaskSubmitted {
         task_id: TaskId::new(),
     };
-    let ok_v11_bin = serialize_message_for_peer(&ok_resp, WireCodec::Bincode, 11).unwrap();
+    let ok_v12_bin = serialize_message_for_peer(&ok_resp, WireCodec::Bincode, 12).unwrap();
     let (decoded_ok, got_codec) =
-        deserialize_message_as_v11::<ClientResponse>(&ok_v11_bin).unwrap();
+        deserialize_message_as_v12::<ClientResponse>(&ok_v12_bin).unwrap();
     assert_eq!(got_codec, WireCodec::Bincode);
     assert_eq!(decoded_ok, ok_resp);
 
-    // Messages outside MasterMessage/ClientResponse pass through deserialize_message_as_v11.
+    // Messages outside MasterMessage/ClientResponse pass through deserialize_message_as_v12.
     let hb = WorkerMessage::Heartbeat {
         worker_id: Uuid::new_v4(),
         active_tasks: 0,
@@ -1641,7 +1641,7 @@ fn test_default_codec_and_v11_bincode_and_error_roundtrips() {
         timestamp: 1,
     };
     let hb_frame = serialize_message(&hb, WireCodec::Bincode).unwrap();
-    let (decoded_hb, hb_codec) = deserialize_message_as_v11::<WorkerMessage>(&hb_frame).unwrap();
+    let (decoded_hb, hb_codec) = deserialize_message_as_v12::<WorkerMessage>(&hb_frame).unwrap();
     assert_eq!(hb_codec, WireCodec::Bincode);
     assert_eq!(decoded_hb, hb);
 }
@@ -1789,12 +1789,12 @@ async fn test_transport_reader_writer_accessors_peek_buffers_and_prefill() {
 
     writer.set_codec(WireCodec::Json);
     assert_eq!(writer.codec(), WireCodec::Json);
-    writer.set_peer_version(11);
-    assert_eq!(writer.peer_version(), 11);
+    writer.set_peer_version(12);
+    assert_eq!(writer.peer_version(), 12);
 
-    let v11_status =
-        serialize_v11_client_message(&ClientMessage::ClusterStatus, WireCodec::Json).unwrap();
-    writer.send_raw_frame(v11_status).await.unwrap();
+    let v12_status =
+        serialize_v12_client_message(&ClientMessage::ClusterStatus, WireCodec::Json).unwrap();
+    writer.send_raw_frame(v12_status).await.unwrap();
     let (got_msg, got_codec) = reader
         .recv_msg_with_codec::<ClientMessage>()
         .await
@@ -1803,7 +1803,7 @@ async fn test_transport_reader_writer_accessors_peek_buffers_and_prefill() {
     assert_eq!(got_msg, ClientMessage::ClusterStatus);
     assert_eq!(got_codec, WireCodec::Json);
     assert_eq!(reader.last_detected_codec(), Some(WireCodec::Json));
-    assert_eq!(reader.last_peer_version(), Some(11));
+    assert_eq!(reader.last_peer_version(), Some(12));
 
     writer
         .send_raw_frame(Bytes::from_static(b"raw-frame-xyz"))
@@ -1983,8 +1983,8 @@ async fn test_max_frame_size_exact_boundaries_and_overflow() {
 }
 
 #[test]
-fn ma3_protocol_codec_v11_and_trailing_byte_error_paths() {
-    // 1. Empty slice -> ProtocolError::Json on deserialize_message and UnexpectedEof on v11 ClientResponse.
+fn ma3_protocol_codec_v12_and_trailing_byte_error_paths() {
+    // 1. Empty slice -> ProtocolError::Json on deserialize_message and UnexpectedEof on v12 ClientResponse.
     assert!(matches!(
         deserialize_message::<MasterMessage>(&[]),
         Err(ProtocolError::Json(_))
@@ -1998,7 +1998,7 @@ fn ma3_protocol_codec_v11_and_trailing_byte_error_paths() {
         Err(ProtocolError::Json(_))
     ));
     assert!(matches!(
-        deserialize_message_as_v11::<ClientResponse>(&[]),
+        deserialize_message_as_v12::<ClientResponse>(&[]),
         Err(ProtocolError::UnexpectedEof)
     ));
 
@@ -2017,7 +2017,7 @@ fn ma3_protocol_codec_v11_and_trailing_byte_error_paths() {
             Err(ProtocolError::InvalidFormatTag(t)) if t == tag
         ));
         assert!(matches!(
-            deserialize_message_as_v11::<ClientResponse>(&[tag, 0x00]),
+            deserialize_message_as_v12::<ClientResponse>(&[tag, 0x00]),
             Err(ProtocolError::InvalidFormatTag(t)) if t == tag
         ));
     }
@@ -2049,7 +2049,7 @@ fn ma3_protocol_codec_v11_and_trailing_byte_error_paths() {
         Err(ProtocolError::Bincode(_))
     ));
 
-    // 4. v11 MasterMessage::RegisterAck with accepted=true & current protocol_version -> IncompatibleVersion.
+    // 4. v12 MasterMessage::RegisterAck with accepted=true & current protocol_version -> IncompatibleVersion.
     let reg_current = serialize_message(
         &MasterMessage::RegisterAck {
             accepted: true,
@@ -2063,11 +2063,11 @@ fn ma3_protocol_codec_v11_and_trailing_byte_error_paths() {
     )
     .unwrap();
     assert!(matches!(
-        deserialize_message_as_v11::<MasterMessage>(&reg_current),
+        deserialize_message_as_v12::<MasterMessage>(&reg_current),
         Err(ProtocolError::IncompatibleVersion {
             peer_version,
-            current_version: 11,
-            min_compatible_version: 11,
+            current_version: 12,
+            min_compatible_version: 12,
         }) if peer_version == PROTOCOL_VERSION_CURRENT
     ));
 

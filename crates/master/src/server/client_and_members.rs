@@ -668,7 +668,7 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                 follow,
             } => {
                 if let Some(version) = transport.last_peer_version() {
-                    let min_live = rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT;
+                    let min_live = rusty_grid_core::protocol::PROTOCOL_VERSION_LIVE_OUTPUT_SINCE;
                     if version < min_live {
                         send_client_response(
                             &mut transport,

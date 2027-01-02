@@ -8,7 +8,9 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use rusty_grid_core::protocol::{master_features, ProtocolCapabilities, WorkerMessage};
+use rusty_grid_core::protocol::{
+    master_features, ProtocolCapabilities, WorkerMessage, PROTOCOL_VERSION_LIVE_OUTPUT_SINCE,
+};
 use rusty_grid_core::task::{CheckpointData, Task, TaskId, TaskResult, TaskStatus};
 
 use crate::blob_client::{fetch_task_inputs, upload_task_outputs};
@@ -775,7 +777,7 @@ impl WorkerClient {
                 .then_some(cp_tx);
             let live_output_enabled = task.has_live_output()
                 && negotiated.contains(ProtocolCapabilities::LIVE_OUTPUT)
-                && negotiated_version >= rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT;
+                && negotiated_version >= PROTOCOL_VERSION_LIVE_OUTPUT_SINCE;
             let (live_out_tx, mut live_out_rx) =
                 mpsc::channel::<WorkerMessage>(crate::runner::LIVE_QUEUE_CAPACITY);
             let live_output_tx = live_output_enabled.then_some(live_out_tx);

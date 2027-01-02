@@ -728,7 +728,7 @@ fn v5_submit_task_frame(wait: bool) -> Vec<u8> {
 
 #[test]
 fn test_protocol_6_hello_round_trips_in_both_codecs_and_is_appended_last() {
-    assert_eq!(PROTOCOL_VERSION_CURRENT, 12);
+    assert_eq!(PROTOCOL_VERSION_CURRENT, 13);
     assert_eq!(
         PROTOCOL_VERSION_MIN_COMPATIBLE,
         PROTOCOL_VERSION_CURRENT - 1
@@ -1234,11 +1234,11 @@ fn test_extension_json_form_is_hex_and_extensions_may_be_omitted() {
     assert!(back.extensions.is_empty() && back.requirements.extensions.is_empty());
 }
 
-/// A v9 client's `SubmitTask` is below `PROTOCOL_VERSION_MIN_COMPATIBLE` (11) in protocol 12
-/// and is refused cleanly as `IncompatibleVersion(9)` via [`LegacyV9BinaryClientMessage`]. A v11
-/// `SubmitTask` shares the protocol 12 layout and decodes with stamp 11.
+/// A v9 client's `SubmitTask` is below `PROTOCOL_VERSION_MIN_COMPATIBLE` (12) in protocol 13
+/// and is refused cleanly as `IncompatibleVersion(9)` via [`LegacyV9BinaryClientMessage`]. A v12
+/// `SubmitTask` shares the protocol 13 layout and decodes with stamp 12.
 #[test]
-fn decode_v9_submit_task_is_refused_and_v11_is_accepted() {
+fn decode_v9_submit_task_is_refused_and_v12_is_accepted() {
     let task = sample_workspace_task();
     for wait in [false, true] {
         let frame = v9_submit_task_frame(&task, 9, wait);
@@ -1262,22 +1262,22 @@ fn decode_v9_submit_task_is_refused_and_v11_is_accepted() {
             other => panic!("expected InboundMessage IncompatibleVersion(9), got {other:?}"),
         }
 
-        // A v11 `SubmitTask` carries extensions and is decoded directly with stamp 11.
-        let v11_task = sample_extensions_task();
-        let v11_msg = ClientMessage::SubmitTask {
-            task: v11_task.clone(),
+        // A v12 `SubmitTask` carries extensions and is decoded directly with stamp 12.
+        let v12_task = sample_extensions_task();
+        let v12_msg = ClientMessage::SubmitTask {
+            task: v12_task.clone(),
             wait,
         };
-        let encoded = serialize_v11_client_message(&v11_msg, WireCodec::Bincode).unwrap();
+        let encoded = serialize_v12_client_message(&v12_msg, WireCodec::Bincode).unwrap();
         let (msg, codec, stamp) =
             deserialize_message_with_version::<ClientMessage>(&encoded).unwrap();
         assert_eq!(codec, WireCodec::Bincode);
-        assert_eq!(stamp, Some(11));
-        assert_eq!(msg, v11_msg);
+        assert_eq!(stamp, Some(12));
+        assert_eq!(msg, v12_msg);
         let (inbound, _, stamp) =
             deserialize_message_with_version::<InboundMessage>(&encoded).unwrap();
-        assert_eq!(stamp, Some(11));
-        assert_eq!(inbound, InboundMessage::Client(v11_msg));
+        assert_eq!(stamp, Some(12));
+        assert_eq!(inbound, InboundMessage::Client(v12_msg));
     }
 }
 
@@ -1320,11 +1320,20 @@ fn submit_task_frames_contradicting_their_stamp_are_refused() {
         task: task.clone(),
         wait: false,
     };
-    let ok_v11 = serialize_client_message_with_version(&msg, 11, WireCodec::Bincode).unwrap();
-    assert!(deserialize_message::<ClientMessage>(&ok_v11).is_ok());
     let ok_v12 = serialize_client_message_with_version(&msg, 12, WireCodec::Bincode).unwrap();
     assert!(deserialize_message::<ClientMessage>(&ok_v12).is_ok());
-    for lying_stamp in [11u32, 12u32] {
+    let ok_v13 = serialize_client_message_with_version(&msg, 13, WireCodec::Bincode).unwrap();
+    assert!(deserialize_message::<ClientMessage>(&ok_v13).is_ok());
+    let refused_v11 = serialize_client_message_with_version(&msg, 11, WireCodec::Bincode).unwrap();
+    assert!(matches!(
+        deserialize_message::<ClientMessage>(&refused_v11),
+        Err(ProtocolError::IncompatibleVersion {
+            peer_version: 11,
+            current_version: 13,
+            min_compatible_version: 12,
+        })
+    ));
+    for lying_stamp in [12u32, 13u32] {
         let v9_lying = v9_submit_task_frame(&task, lying_stamp, false);
         assert!(matches!(
             deserialize_message::<ClientMessage>(&v9_lying),
@@ -1334,9 +1343,9 @@ fn submit_task_frames_contradicting_their_stamp_are_refused() {
 }
 
 /// A v9 JSON client's `SubmitTask` (without `extensions`) is refused as `IncompatibleVersion(9)`,
-/// while a v11 JSON client's `SubmitTask` is accepted with stamp 11.
+/// while a v12 JSON client's `SubmitTask` is accepted with stamp 12.
 #[test]
-fn v9_json_submit_task_is_refused_and_v11_is_accepted() {
+fn v9_json_submit_task_is_refused_and_v12_is_accepted() {
     let task = sample_workspace_task();
     let mut task_val = serde_json::to_value(&task).unwrap();
     task_val.as_object_mut().unwrap().remove("extensions");
@@ -1359,7 +1368,7 @@ fn v9_json_submit_task_is_refused_and_v11_is_accepted() {
         other => panic!("expected IncompatibleVersion(9), got {other:?}"),
     }
 
-    let v11_frame = serialize_v11_client_message(
+    let v12_frame = serialize_v12_client_message(
         &ClientMessage::SubmitTask {
             task: task.clone(),
             wait: true,
@@ -1368,9 +1377,9 @@ fn v9_json_submit_task_is_refused_and_v11_is_accepted() {
     )
     .unwrap();
     let (msg, codec, stamp) =
-        deserialize_message_with_version::<ClientMessage>(&v11_frame).unwrap();
+        deserialize_message_with_version::<ClientMessage>(&v12_frame).unwrap();
     assert_eq!(codec, WireCodec::Json);
-    assert_eq!(stamp, Some(11));
+    assert_eq!(stamp, Some(12));
     assert_eq!(msg, ClientMessage::SubmitTask { task, wait: true });
 }
 
@@ -1445,8 +1454,8 @@ fn test_protocol_11_cluster_status_cancelled_tasks_round_trips_in_both_codecs() 
 }
 
 #[test]
-fn test_protocol_12_cluster_status_for_v11_peer_preserves_cancelled_and_refuses_v10() {
-    let resp = ClientResponse::ClusterStatus {
+fn test_protocol_13_cluster_status_live_output_and_cached_preserved_for_v12_peer() {
+    let status = ClientResponse::ClusterStatus {
         total_tasks: 4,
         pending_tasks: 0,
         running_tasks: 0,
@@ -1458,39 +1467,66 @@ fn test_protocol_12_cluster_status_for_v11_peer_preserves_cancelled_and_refuses_
         max_active_bytes: 1024,
         store_error: None,
     };
+    let mut cached_res = TaskResult::success(Uuid::new_v4(), TaskId::new(), "hit", 1, false);
+    cached_res.cached = true;
+    let cached_completed = ClientResponse::TaskCompleted {
+        task_id: cached_res.task_id,
+        result: cached_res,
+    };
+    let chunk = ClientResponse::TaskOutputChunk {
+        task_id: TaskId::new(),
+        stream: OutputStream::Stdout,
+        seq: 1,
+        attempt: 1,
+        dropped_bytes: 0,
+        bytes: crate::task::Bytes(bytes::Bytes::from_static(b"hello live")),
+    };
+    let end = ClientResponse::TaskOutputEnd {
+        task_id: TaskId::new(),
+        dropped_bytes: 0,
+        terminal_status: Some(crate::task::TaskStatus::Completed),
+    };
 
     for codec in [WireCodec::Bincode, WireCodec::Json] {
-        let frame = serialize_message_for_peer(&resp, codec, 11).unwrap();
-        if codec == WireCodec::Json {
-            let val: serde_json::Value = serde_json::from_slice(&frame[1..]).unwrap();
-            assert_eq!(val["failed_tasks"], 1);
-            assert_eq!(val["cancelled_tasks"], 1);
-            assert_eq!(val["protocol_version"], 11);
-        }
-        let (v11_decoded, detected) = deserialize_message_as_v11::<ClientResponse>(&frame).unwrap();
-        assert_eq!(detected, codec);
-        assert_eq!(v11_decoded, resp.for_peer(11));
-        match v11_decoded {
-            ClientResponse::ClusterStatus {
-                failed_tasks,
-                cancelled_tasks,
-                ..
-            } => {
-                assert_eq!(failed_tasks, 1, "{codec:?}: v11 preserves failed count");
-                assert_eq!(
-                    cancelled_tasks, 1,
-                    "{codec:?}: v11 preserves cancelled count"
-                );
+        // Design 0131 D1 trap guard: v12 (`v0.5.1`) peers must keep `cancelled_tasks`,
+        // `TaskResult::cached`, `TaskOutputChunk`, and `TaskOutputEnd` intact, stamped `12`.
+        for resp in [&status, &cached_completed, &chunk, &end] {
+            assert_eq!(
+                resp.for_peer(12),
+                *resp,
+                "for_peer(12) must not degrade v12"
+            );
+            let frame = serialize_message_for_peer(resp, codec, 12).unwrap();
+            if codec == WireCodec::Json {
+                let val: serde_json::Value = serde_json::from_slice(&frame[1..]).unwrap();
+                assert_eq!(val["protocol_version"], 12);
             }
-            other => panic!("expected ClusterStatus, got {other:?}"),
+            let (v12_decoded, detected) =
+                deserialize_message_as_v12::<ClientResponse>(&frame).unwrap();
+            assert_eq!(detected, codec);
+            assert_eq!(
+                v12_decoded, *resp,
+                "{codec:?}: v12 must receive {resp:?} intact"
+            );
+            // A v13 client refuses the stamp-12 frame cleanly as IncompatibleVersion(12).
+            assert!(matches!(
+                deserialize_message::<ClientResponse>(&frame),
+                Err(ProtocolError::IncompatibleVersion {
+                    peer_version: 12,
+                    current_version: 13,
+                    min_compatible_version: 12,
+                })
+            ));
         }
-        // A v12 client refuses the stamp-11 frame cleanly as IncompatibleVersion(11).
+
+        // Verify v11 (`v0.4.11`) is outside 12..=13 and refused cleanly.
+        let v11_frame = serialize_message_for_peer(&status, codec, 11).unwrap();
         assert!(matches!(
-            deserialize_message::<ClientResponse>(&frame),
+            deserialize_message::<ClientResponse>(&v11_frame),
             Err(ProtocolError::IncompatibleVersion {
                 peer_version: 11,
-                current_version: 12,
-                min_compatible_version: 11,
+                current_version: 13,
+                min_compatible_version: 12,
             })
         ));
     }

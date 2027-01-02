@@ -1,8 +1,8 @@
-//! Cross-version tests of the compatibility window (design 0083 D7, design 0123).
+//! Cross-version tests of the compatibility window (design 0083 D7, design 0131 D1).
 //!
 //! `tests/data/wire_layout_previous.txt` is the `wire_layout.txt` of the latest release that speaks
-//! `PROTOCOL_VERSION_CURRENT - 1` (`v0.4.9`, protocol 11), copied verbatim. It is the oracle:
-//! the bytes a v11 peer really sent and really read, so no encoder written here can drift from
+//! `PROTOCOL_VERSION_CURRENT - 1` (`v0.5.1`, protocol 12), copied verbatim. It is the oracle:
+//! the bytes a v12 peer really sent and really read, so no encoder written here can drift from
 //! them. Both the previous file and the current file record the trailing four-byte stamp of
 //! `ClientMessage` and `ClientResponse` as `0`.
 
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::protocol::{
-    deserialize_message, deserialize_message_as_v11, deserialize_message_with_version,
+    deserialize_message, deserialize_message_as_v12, deserialize_message_with_version,
     serialize_message_for_peer, ClientMessage, ClientResponse, MasterMessage, WireCodec,
     WorkerMessage, PROTOCOL_VERSION_CURRENT, PROTOCOL_VERSION_MIN_COMPATIBLE, WIRE_FORMAT_BINCODE,
 };
@@ -22,53 +22,19 @@ use crate::wire_layout_tests::{
 };
 
 /// The version the previous file records.
-const PREVIOUS: u32 = 11;
+const PREVIOUS: u32 = 12;
 
 /// Entries of the current layout that differ from the previous release's, with the reason. A
 /// new entry that changes without being listed fails the test, and so does a listed one that no
 /// longer differs (design 0083 D7.3).
-const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[
-    (
-        "ClientMessage::SubscribeTaskOutput",
-        "added in protocol 12 for live output streaming (AX-3, design 0109)",
-    ),
-    (
-        "ClientResponse::Hello",
-        "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (11 in protocol 12 vs 10 in protocol 11); wire layout is unchanged",
-    ),
-    (
-        "ClientResponse::TaskCompleted",
-        "TaskResult gained `cached: bool` in protocol 12 (CACHE-1, design 0100)",
-    ),
-    (
-        "ClientResponse::TaskOutputChunk",
-        "added in protocol 12 for live output streaming (AX-3, design 0109)",
-    ),
-    (
-        "ClientResponse::TaskOutputEnd",
-        "added in protocol 12 for live output streaming (AX-3, design 0109)",
-    ),
-    (
-        "Extension::00001",
-        "registered `action-cache` master-scope task extension in protocol 12 (CACHE-1, design 0100)",
-    ),
-    (
-        "Extension::00003",
-        "added non-critical `live-output` task extension in protocol 12 (AX-3, design 0109)",
-    ),
-    (
-        "WorkerMessage::TaskOutputChunk",
-        "added in protocol 12 for live output streaming (AX-3, design 0109)",
-    ),
-];
+const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[(
+    "ClientResponse::Hello",
+    "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (12 in protocol 13 vs 11 in protocol 12); wire layout is unchanged",
+)];
 
-/// Message variants introduced in protocol 12 that did not exist in the frozen v11 layout.
-const ADDED_IN_CURRENT: &[&str] = &[
-    "WorkerMessage::TaskOutputChunk",
-    "ClientMessage::SubscribeTaskOutput",
-    "ClientResponse::TaskOutputChunk",
-    "ClientResponse::TaskOutputEnd",
-];
+/// Message variants introduced in protocol 13 that did not exist in the frozen v12 layout.
+/// Protocol 13 base (P13-A, design 0131 D1) introduces no new messages yet.
+const ADDED_IN_CURRENT: &[&str] = &[];
 
 fn previous_text() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PREVIOUS_WIRE_LAYOUT_FILE);
@@ -195,8 +161,8 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
         }
         assert_eq!(to_hex(&frame[1..]), expected, "{key}");
 
-        // The frozen v11 reader reads it back with the echoed peer version.
-        let (read, _) = deserialize_message_as_v11::<MasterMessage>(&frame).unwrap();
+        // The frozen v12 reader reads it back with the echoed peer version.
+        let (read, _) = deserialize_message_as_v12::<MasterMessage>(&frame).unwrap();
         let mut want = msg.clone();
         match &mut want {
             MasterMessage::RegisterAck {
@@ -229,15 +195,15 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
                 !previous.contains_key(&key),
                 "{key} is listed in ADDED_IN_CURRENT but exists in the previous file"
             );
-            // Protocol-12-only responses must downgrade to a v11-readable `ClientResponse::Error`.
+            // Protocol-13-only responses must never reach a v12 peer (downgrade to Error).
             let frame = serialize_message_for_peer(&resp, WireCodec::Bincode, PREVIOUS).unwrap();
-            let (read, _) = deserialize_message_as_v11::<ClientResponse>(&frame)
-                .unwrap_or_else(|e| panic!("{key}: the v11 reader: {e}"));
+            let (read, _) = deserialize_message_as_v12::<ClientResponse>(&frame)
+                .unwrap_or_else(|e| panic!("{key}: the v12 reader: {e}"));
             assert!(
                 matches!(read, ClientResponse::Error { .. }),
-                "{key}: expected v11 downgrade to Error, got {read:?}"
+                "{key}: expected v12 downgrade to Error, got {read:?}"
             );
-            assert_eq!(read, resp.for_peer(PREVIOUS), "{key}: the v11 reader");
+            assert_eq!(read, resp.for_peer(PREVIOUS), "{key}: the v12 reader");
             continue;
         }
         let recorded = previous
@@ -249,7 +215,7 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
         );
         let frame = serialize_message_for_peer(&resp, WireCodec::Bincode, PREVIOUS).unwrap();
         let stamp_hex = if matches!(resp, ClientResponse::Error { .. }) {
-            // `Error` keeps stamping the current version, which a v11 peer reads without a check.
+            // `Error` keeps stamping the current version, which a v12 peer reads without a check.
             to_hex(&PROTOCOL_VERSION_CURRENT.to_le_bytes())
         } else {
             to_hex(&PREVIOUS.to_le_bytes())
@@ -258,11 +224,11 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
             min_compatible_version,
         } = &resp
         {
-            // v0.4.9's canonical `Hello` carried `min_compatible_version = 10`; protocol 12's master
-            // reports its own `min_compatible_version = 11` in the unchanged field slot.
+            // v0.5.1's canonical `Hello` carried `min_compatible_version = 11`; protocol 13's master
+            // reports its own `min_compatible_version = 12` in the unchanged field slot.
             let prev_body = without_stamp(recorded);
-            let old_min = to_hex(&10u32.to_le_bytes());
-            assert!(prev_body.ends_with(&old_min), "{key}: v0.4.9 Hello min");
+            let old_min = to_hex(&11u32.to_le_bytes());
+            assert!(prev_body.ends_with(&old_min), "{key}: v0.5.1 Hello min");
             format!(
                 "{}{}",
                 &prev_body[..prev_body.len() - 8],
@@ -274,9 +240,9 @@ fn master_to_peer_current_samples_encode_as_the_previous_bytes() {
         let expected = format!("{body}{stamp_hex}");
         assert_eq!(to_hex(&frame[1..]), expected, "{key}");
 
-        let (read, _) = deserialize_message_as_v11::<ClientResponse>(&frame)
-            .unwrap_or_else(|e| panic!("{key}: the v11 reader: {e}"));
-        assert_eq!(read, resp.for_peer(PREVIOUS), "{key}: the v11 reader");
+        let (read, _) = deserialize_message_as_v12::<ClientResponse>(&frame)
+            .unwrap_or_else(|e| panic!("{key}: the v12 reader: {e}"));
+        assert_eq!(read, resp.for_peer(PREVIOUS), "{key}: the v12 reader");
         checked += 1;
     }
     assert!(checked > 25, "only {checked} previous entries were encoded");
@@ -341,25 +307,25 @@ fn only_the_listed_entries_differ_from_the_previous_release() {
 #[test]
 fn window_rule_and_previous_file_rule() {
     let previous = previous_text();
-    let closed_current = "# protocol_version: 10\n".to_string();
+    let closed_current = "# protocol_version: 11\n".to_string();
 
     // Window open (MIN = CURRENT - 1) with the previous file: fine.
-    verify_previous_layout_file(12, 11, Some(&previous)).unwrap();
+    verify_previous_layout_file(13, 12, Some(&previous)).unwrap();
     // Window open without a previous file: refused, and the message says what to copy.
-    let err = verify_previous_layout_file(12, 11, None).unwrap_err();
+    let err = verify_previous_layout_file(13, 12, None).unwrap_err();
     assert!(err.contains("git show"), "{err}");
     // Window closed with a previous file left over: refused.
-    let err = verify_previous_layout_file(12, 12, Some(&previous)).unwrap_err();
+    let err = verify_previous_layout_file(13, 13, Some(&previous)).unwrap_err();
     assert!(err.contains("must be deleted"), "{err}");
     // Window closed without one: fine.
-    verify_previous_layout_file(12, 12, None).unwrap();
+    verify_previous_layout_file(13, 13, None).unwrap();
     // A previous file for the wrong version: refused.
-    assert!(verify_previous_layout_file(12, 11, Some(&closed_current)).is_err());
+    assert!(verify_previous_layout_file(13, 12, Some(&closed_current)).is_err());
     // More than one version back: refused.
-    assert!(verify_window_range(12, 10).is_err());
-    assert!(verify_previous_layout_file(12, 10, Some(&previous)).is_err());
+    assert!(verify_window_range(13, 11).is_err());
+    assert!(verify_previous_layout_file(13, 11, Some(&previous)).is_err());
     // MIN above CURRENT: refused.
-    assert!(verify_window_range(12, 13).is_err());
+    assert!(verify_window_range(13, 14).is_err());
 }
 
 /// Defense in depth (design 0083, M1): a task with a critical `Worker`/`Both` extension is
