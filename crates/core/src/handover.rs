@@ -72,8 +72,6 @@ pub const MOVING_REFUSAL_TEXT: &str = "The master is moving, trying again. [oxs-
 /// handover (design 0127 D2).
 pub const HANDOVER_PAIR_DOMAIN_PREFIX: &str = "oxs-handover-";
 
-<<<<<<< HEAD
-=======
 /// File name of the persisted signpost seen-workers table inside `--state-dir` (design 0127 D7).
 pub const HANDOVER_SEEN_FILE: &str = "handover_seen.json";
 
@@ -85,8 +83,6 @@ pub const MAX_HANDOVER_SEEN_WORKERS: usize = 4096;
 
 /// Maximum byte size accepted when reading `handover_seen.json`.
 pub const MAX_HANDOVER_SEEN_BYTES: u64 = 512 * 1024;
-
->>>>>>> bee6ab9316781a782e32b578df4b718dd4a40cbf
 #[cfg(not(windows))]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

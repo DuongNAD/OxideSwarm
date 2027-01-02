@@ -399,6 +399,7 @@ pub(crate) async fn maybe_run_master_handover_guard(
     server_config: &ServerConfig,
     secret: Option<&ClusterSecret>,
     auth_mode: AuthMode,
+    shutdown_signals: &mut crate::cli_app::ShutdownSignals,
 ) -> Option<ExitCode> {
     let dir = state_dir?;
     let state = match HandoverState::load(dir) {
@@ -419,60 +420,108 @@ pub(crate) async fn maybe_run_master_handover_guard(
             );
             Some(ExitCode::FAILURE)
         }
-        HandoverRole::Moved => {
-            // D5 crash-recovery window between commit steps (2) and (3): if the process crashed
-            // after writing `handover.json = moved` and before writing the `0xFFFF_FFFF` blocking
-            // header into `snapshot.bin`, finish writing and syncing the blocking header now.
-            match ensure_blocking_snapshot_header(dir, state.epoch) {
-                Ok(true) => {
-                    info!(
-                        state_dir = %dir.display(),
-                        epoch = state.epoch,
-                        "Completed D5 handover recovery: wrote blocking 0xFFFF_FFFF header into snapshot.bin"
-                    );
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    eprintln!(
-                        "Refusing to start handover signpost: could not write blocking snapshot.bin header: {e}"
-                    );
-                    return Some(ExitCode::FAILURE);
+        HandoverRole::Moved => Some(
+            run_moved_signpost_with_signals(
+                dir,
+                &state,
+                server_config,
+                secret,
+                auth_mode,
+                shutdown_signals,
+            )
+            .await,
+        ),
+    }
+}
+
+/// Runs the HAND-3 TCP-only [`SignpostServer`] on `server_config.bind_addr` for a committed
+/// `role: moved` state directory until a shutdown signal arrives.
+///
+/// Retries `AddrInUse` briefly (up to 10 s) so an in-process handover transition from a live
+/// master into the signpost succeeds cleanly even while `handover give` is still closing its
+/// temporary `[oxs-moved]` listener on the same port.
+pub(crate) async fn run_moved_signpost_with_signals(
+    dir: &Path,
+    state: &HandoverState,
+    server_config: &ServerConfig,
+    secret: Option<&ClusterSecret>,
+    auth_mode: AuthMode,
+    shutdown_signals: &mut crate::cli_app::ShutdownSignals,
+) -> ExitCode {
+    // D5 crash-recovery window between commit steps (2) and (3): if the process crashed after
+    // writing `handover.json = moved` and before writing the `0xFFFF_FFFF` blocking header into
+    // `snapshot.bin`, finish writing and syncing the blocking header now.
+    match ensure_blocking_snapshot_header(dir, state.epoch) {
+        Ok(true) => {
+            info!(
+                state_dir = %dir.display(),
+                epoch = state.epoch,
+                "Completed D5 handover recovery: wrote blocking 0xFFFF_FFFF header into snapshot.bin"
+            );
+        }
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!(
+                "Refusing to start handover signpost: could not write blocking snapshot.bin header: {e}"
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    let mut signpost_cfg = match SignpostConfig::from_moved_state_dir(
+        server_config.bind_addr,
+        dir,
+        secret.cloned(),
+        auth_mode,
+    ) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("Failed to initialize handover signpost: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    signpost_cfg.port_file = server_config.port_file.clone();
+    signpost_cfg.wire_codec = server_config.wire_codec;
+    signpost_cfg.max_connections = server_config.max_connections;
+    signpost_cfg.max_pending_handshakes = server_config.max_pending_handshakes;
+
+    let handle = match spawn_signpost_retrying_addr_in_use(signpost_cfg, shutdown_signals).await {
+        Some(Ok(h)) => h,
+        Some(Err(e)) => {
+            eprintln!("Failed to start handover signpost: {e}");
+            return ExitCode::FAILURE;
+        }
+        None => return ExitCode::SUCCESS,
+    };
+    println!(
+        "This master moved to {} (epoch {}). Running handover signpost on {} (P2P, discovery, and queue disabled).",
+        state.moved_to.join(", "),
+        state.epoch,
+        handle.local_addr()
+    );
+    println!("Run `oxideswarm handover retire` on this machine once all peers have moved.");
+    shutdown_signals.wait().await;
+    handle.stop().await;
+    ExitCode::SUCCESS
+}
+
+async fn spawn_signpost_retrying_addr_in_use(
+    cfg: SignpostConfig,
+    shutdown_signals: &mut crate::cli_app::ShutdownSignals,
+) -> Option<rusty_grid_core::GridResult<rusty_grid_master::SignpostHandle>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match SignpostServer::spawn(cfg.clone()).await {
+            Ok(h) => return Some(Ok(h)),
+            Err(rusty_grid_core::GridError::Io(ref io_err))
+                if io_err.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+            {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_signals.wait() => return None,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 }
             }
-            let mut signpost_cfg = match SignpostConfig::from_moved_state_dir(
-                server_config.bind_addr,
-                dir,
-                secret.cloned(),
-                auth_mode,
-            ) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    eprintln!("Failed to initialize handover signpost: {e}");
-                    return Some(ExitCode::FAILURE);
-                }
-            };
-            signpost_cfg.port_file = server_config.port_file.clone();
-            signpost_cfg.wire_codec = server_config.wire_codec;
-            signpost_cfg.max_connections = server_config.max_connections;
-            signpost_cfg.max_pending_handshakes = server_config.max_pending_handshakes;
-
-            let handle = match SignpostServer::spawn(signpost_cfg).await {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("Failed to start handover signpost: {e}");
-                    return Some(ExitCode::FAILURE);
-                }
-            };
-            println!(
-                "This master moved to {} (epoch {}). Running handover signpost on {} (P2P, discovery, and queue disabled).",
-                state.moved_to.join(", "),
-                state.epoch,
-                handle.local_addr()
-            );
-            println!("Run `oxideswarm handover retire` on this machine once all peers have moved.");
-            crate::cli_app::wait_for_worker_shutdown_signal().await;
-            handle.stop().await;
-            Some(ExitCode::SUCCESS)
+            Err(e) => return Some(Err(e)),
         }
     }
 }

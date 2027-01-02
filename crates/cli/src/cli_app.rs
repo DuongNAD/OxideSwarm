@@ -44,6 +44,7 @@ mod tasks;
 mod worker;
 mod workspaces;
 
+pub(crate) use master::run_master_in_process;
 pub use shard::{run_shard, ShardArgs};
 pub(crate) use submit::normalize_workspace_cwd;
 pub use submit::{build_task_spec, run_submit, validate_glb_header};
@@ -221,7 +222,7 @@ pub enum Commands {
     Handover(crate::handover::HandoverArgs),
 }
 
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Debug, Clone, Default)]
 pub struct MasterArgs {
     #[arg(
         long,
@@ -1865,7 +1866,7 @@ pub(super) async fn wait_for_worker_shutdown_signal() {
 /// process is still starting (a service manager stopping a master right after it started) is
 /// kept and handled by [`ShutdownSignals::wait`] instead of killing the process with the default
 /// action before it can shut down cleanly.
-pub(super) struct ShutdownSignals {
+pub(crate) struct ShutdownSignals {
     #[cfg(unix)]
     interrupt: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
@@ -1882,7 +1883,7 @@ pub(super) struct ShutdownSignals {
 
 impl ShutdownSignals {
     /// Installs the handlers now (needs a Tokio runtime).
-    pub(super) fn install() -> Self {
+    pub(crate) fn install() -> Self {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
@@ -1908,7 +1909,7 @@ impl ShutdownSignals {
     }
 
     /// Resolves on the first stop signal, including one that arrived before this call.
-    pub(super) async fn wait(mut self) {
+    pub(crate) async fn wait(&mut self) {
         #[cfg(unix)]
         {
             tokio::select! {

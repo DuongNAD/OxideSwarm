@@ -10,7 +10,8 @@ use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::error::{GridError, GridResult};
 use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::handover::{
-    incoming_state_dir_path, now_unix_secs, HandoverNotice, HandoverRole, HandoverState,
+    incoming_state_dir_path, now_unix_secs, validate_target_addr, HandoverNotice, HandoverRole,
+    HandoverState,
 };
 use rusty_grid_core::noise_auth::{default_node_key_path, NodeKeypair, PublicKey};
 use rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT;
@@ -28,7 +29,8 @@ use crate::wordlist::PairCode;
 use super::bundle::{
     apply_master_settings_to_config, available_disk_bytes, cold_result_path,
     member_store_from_bytes, prepare_members_for_taker, probe_cluster_endpoint,
-    read_optional_regular, write_private_durable, TempAuthListener, TempListenerMode,
+    raw_bytes_blake3_hex, read_optional_regular, secret_bytes_blake3_hex, write_private_durable,
+    TempAuthListener, TempListenerMode,
 };
 use super::channel::{
     connect_encrypted_data_channel, create_private_dir, discover_giver_control_addr,
@@ -51,6 +53,13 @@ struct StagedExtraMeta {
     p2p_key_bytes: Option<Vec<u8>>,
     cluster_secret_bytes: Option<Vec<u8>>,
     master_settings: Option<HandoverMasterSettings>,
+    /// Old master's grid `host:port` persisted so `handover take --finish` can probe it first
+    /// (confirming `"moved, epoch N"` automatically or refusing while active / `"moving"`).
+    #[serde(default)]
+    old_master_probe_addr: Option<String>,
+    /// Proved grid bind address used by step 5 so `take --finish` starts the master on it.
+    #[serde(default)]
+    listen_addr: Option<String>,
 }
 
 impl Drop for StagedExtraMeta {
@@ -77,6 +86,9 @@ pub struct TakeOptions {
     pub host: Option<String>,
     /// Grid listen address the new master will serve on (used in step 5 verification).
     pub listen_addr: SocketAddr,
+    /// Optional explicit `HOST:PORT` to advertise to the giver for step-5 verification instead of
+    /// deriving it from `listen_addr` / local socket IP.
+    pub advertise_addr: Option<String>,
     /// Allow replacing an existing master state directory (renames old dir, never deletes).
     pub replace: bool,
     /// Optional explicit bind IP for UDP discovery.
@@ -99,11 +111,15 @@ pub struct TakeOutcome {
     pub epoch: u64,
     pub state_dir: PathBuf,
     pub replaced_backup: Option<PathBuf>,
+    /// Home-level cluster key files (`cluster.secret`, `master_key.bin`) renamed aside on `--replace`.
+    pub replaced_key_backups: Vec<PathBuf>,
+    /// Concrete local bind address proved in step 5 (or persisted for `--finish`), used to start
+    /// the new master in the same process.
+    pub proved_listen_addr: SocketAddr,
     #[allow(dead_code)]
     pub verified_addrs: Vec<String>,
     #[allow(dead_code)]
     pub recovered_via_old_port_poll: bool,
-    #[allow(dead_code)]
     pub master_settings: Option<HandoverMasterSettings>,
 }
 
@@ -152,7 +168,16 @@ where
     }
 
     let local_ctrl_ip = normalize_ip(ctrl_stream.local_addr().map_err(GridError::Io)?.ip());
-    let advertised = build_taker_advertised_addrs(opts.listen_addr, local_ctrl_ip);
+    let advertised = if let Some(ref explicit) = opts.advertise_addr {
+        validate_target_addr(explicit).map_err(|e| GridError::Config(e.to_string()))?;
+        vec![explicit.clone()]
+    } else {
+        build_taker_advertised_addrs(opts.listen_addr, local_ctrl_ip)
+    };
+    let (existing_secret_blake3, existing_p2p_key_blake3) = compute_existing_taker_key_hashes(
+        opts.secret_file_path.as_deref(),
+        opts.p2p_key_path.as_deref(),
+    )?;
     let free_disk = opts
         .free_disk_override
         .unwrap_or_else(|| available_disk_bytes(&opts.state_dir));
@@ -165,6 +190,9 @@ where
         hostname: sysinfo::System::host_name().unwrap_or_else(|_| "new-master".to_string()),
         node_public_key_hex: Some(node_key.public_key().to_hex()),
         advertised_addrs: advertised,
+        existing_secret_blake3,
+        existing_p2p_key_blake3,
+        replace: opts.replace,
     };
 
     // Step 1 & 2: SPAKE2 + receive single 32-byte handover secret after giver confirms `[y/N]`.
@@ -316,7 +344,26 @@ async fn run_taker_data_steps(
     .map_err(TakerStepError::CleanupIncoming)?;
 
     let bound_addr = verify_listener.addr();
-    let verify_addrs = build_taker_advertised_addrs(bound_addr, local_data_ip);
+    // Persist staged home-level keys, settings, old-master probe address, and concrete listen
+    // address now so `handover take --finish` has everything needed even if step 6/7 disconnects.
+    let staged_meta = StagedExtraMeta {
+        epoch: bundle.epoch,
+        p2p_key_bytes: bundle.p2p_key_bytes.clone(),
+        cluster_secret_bytes: bundle.cluster_secret_bytes.clone(),
+        master_settings: bundle.master_settings.clone(),
+        old_master_probe_addr: old_master_probe_addr.map(str::to_string),
+        listen_addr: Some(bound_addr.to_string()),
+    };
+    let meta_bytes = serde_json::to_vec(&staged_meta)
+        .map_err(|e| TakerStepError::CleanupIncoming(GridError::from(e)))?;
+    write_private_durable(&incoming_dir.join(STAGED_META_FILE), &meta_bytes)
+        .map_err(|e| TakerStepError::CleanupIncoming(GridError::Io(e)))?;
+
+    let verify_addrs = if let Some(ref explicit) = opts.advertise_addr {
+        vec![explicit.clone()]
+    } else {
+        build_taker_advertised_addrs(bound_addr, local_data_ip)
+    };
 
     if opts.fault.is_some_and(|f| f.matches(5, FaultSide::Taker)) {
         verify_listener.stop().await;
@@ -409,7 +456,7 @@ async fn run_taker_data_steps(
 
     verify_listener.stop().await;
 
-    let (replaced_backup, master_settings) = promote_incoming_dir_to_active(
+    let promoted = promote_incoming_dir_to_active(
         incoming_dir,
         &opts.state_dir,
         next_epoch,
@@ -423,20 +470,28 @@ async fn run_taker_data_steps(
     Ok(TakeOutcome {
         epoch: next_epoch,
         state_dir: opts.state_dir.clone(),
-        replaced_backup,
+        replaced_backup: promoted.replaced_backup,
+        replaced_key_backups: promoted.replaced_key_backups,
+        proved_listen_addr: bound_addr,
         verified_addrs: verify_addrs,
         recovered_via_old_port_poll: recovered_via_poll,
-        master_settings,
+        master_settings: promoted.master_settings,
     })
 }
 
 /// Promotes an interrupted `<state_dir>.incoming-<epoch>` (or in-place `role: incoming` directory)
-/// on operator confirmation (`oxideswarm handover take --finish`, design 0127 D3).
-pub(crate) fn run_take_finish<Confirm>(
+/// (`oxideswarm handover take --finish`, design 0127 D3).
+///
+/// Probes the persisted `old_master_probe_addr` first when present:
+/// - `"moved, epoch N"` -> proceeds without asking.
+/// - Running active master or `"moving"` -> refuses (never starts a second master).
+/// - Unreachable (or no address recorded) -> asks the operator `[y/N]` before promoting.
+pub(crate) async fn run_take_finish<Confirm>(
     state_dir: &Path,
     replace: bool,
     p2p_key_path: Option<&Path>,
     secret_file_path: Option<&Path>,
+    node_key_path: Option<&Path>,
     config_path: Option<&Path>,
     mut confirm: Confirm,
 ) -> GridResult<TakeOutcome>
@@ -444,19 +499,80 @@ where
     Confirm: FnMut(&str) -> GridResult<bool>,
 {
     let (incoming_dir, epoch) = find_incoming_handover_dir(state_dir)?;
-    let prompt = format!(
-        "Finish staged handover at {} (epoch {epoch})?\n  \
-         Only continue if the old machine showed 'committed', or it will never run as a master again.\n  \
-         Continue? [y/N] ",
-        incoming_dir.display()
-    );
-    if !confirm(&prompt)? {
-        return Err(GridError::Config(
-            "handover take --finish cancelled by operator".into(),
-        ));
+    let meta = read_staged_extra_meta_strict(&incoming_dir)?;
+
+    let mut recovered_via_poll = false;
+    let mut needs_confirm = true;
+    if let Some(old_addr) = meta
+        .as_ref()
+        .and_then(|m| m.old_master_probe_addr.as_deref())
+    {
+        let master_noise_pub = NodeKeypair::load_file(&incoming_dir.join("master_noise.key"))
+            .ok()
+            .map(|kp| *kp.public_key());
+        let node_key = load_taker_node_key_if_present(node_key_path);
+        let cluster_secret = meta
+            .as_ref()
+            .and_then(|m| m.cluster_secret_bytes.as_deref())
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .and_then(|s| ClusterSecret::from_hex(s.trim()).ok());
+
+        match probe_cluster_endpoint(
+            old_addr,
+            master_noise_pub.as_ref(),
+            node_key.as_ref(),
+            cluster_secret.as_ref(),
+            Duration::from_secs(3),
+        )
+        .await
+        {
+            Ok(Some(HandoverNotice::Moved(notice))) if notice.epoch == epoch => {
+                recovered_via_poll = true;
+                needs_confirm = false;
+            }
+            Ok(Some(HandoverNotice::Moved(notice))) => {
+                return Err(GridError::Config(format!(
+                    "old master at {old_addr} reports moved at epoch {}, which does not match staged epoch {epoch}; refusing --finish",
+                    notice.epoch
+                )));
+            }
+            Ok(Some(HandoverNotice::Moving)) => {
+                return Err(GridError::Config(format!(
+                    "old master at {old_addr} is still mid-handover (`moving`); refusing --finish to prevent two masters"
+                )));
+            }
+            Ok(None) => {
+                return Err(GridError::Config(format!(
+                    "old master at {old_addr} is still running as an active master; refusing --finish to prevent split-brain (two masters). Run `oxideswarm handover cancel` to discard the staged state."
+                )));
+            }
+            Err(_) => {
+                // Old master is unreachable: fall through to operator confirmation.
+            }
+        }
     }
 
-    let (replaced_backup, master_settings) = promote_incoming_dir_to_active(
+    if needs_confirm {
+        let prompt = format!(
+            "Finish staged handover at {} (epoch {epoch})?\n  \
+             Only continue if the old machine showed 'committed', or it will never run as a master again.\n  \
+             Continue? [y/N] ",
+            incoming_dir.display()
+        );
+        if !confirm(&prompt)? {
+            return Err(GridError::Config(
+                "handover take --finish cancelled by operator".into(),
+            ));
+        }
+    }
+
+    let persisted_listen = meta
+        .as_ref()
+        .and_then(|m| m.listen_addr.as_deref())
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .unwrap_or_else(|| "0.0.0.0:8088".parse().expect("valid default socket addr"));
+
+    let promoted = promote_incoming_dir_to_active(
         &incoming_dir,
         state_dir,
         epoch,
@@ -469,10 +585,12 @@ where
     Ok(TakeOutcome {
         epoch,
         state_dir: state_dir.to_path_buf(),
-        replaced_backup,
+        replaced_backup: promoted.replaced_backup,
+        replaced_key_backups: promoted.replaced_key_backups,
+        proved_listen_addr: persisted_listen,
         verified_addrs: Vec::new(),
-        recovered_via_old_port_poll: false,
-        master_settings,
+        recovered_via_old_port_poll: recovered_via_poll,
+        master_settings: promoted.master_settings,
     })
 }
 
@@ -554,6 +672,49 @@ fn check_taker_target_state_dir(state_dir: &Path, replace: bool) -> GridResult<(
         )));
     }
     Ok(())
+}
+
+fn load_taker_node_key_if_present(explicit: Option<&Path>) -> Option<NodeKeypair> {
+    if let Some(p) = explicit {
+        return NodeKeypair::load_file(p).ok();
+    }
+    default_node_key_path().and_then(|p| NodeKeypair::load_file(&p).ok())
+}
+
+fn compute_existing_taker_key_hashes(
+    secret_file_path: Option<&Path>,
+    p2p_key_path: Option<&Path>,
+) -> GridResult<(Option<String>, Option<String>)> {
+    let secret_dst = secret_file_path
+        .map(Path::to_path_buf)
+        .or_else(ClusterSecret::default_path);
+    let p2p_dst = p2p_key_path
+        .map(Path::to_path_buf)
+        .or_else(rusty_grid_master::server::default_master_key_file);
+
+    let secret_hash = match secret_dst.as_deref() {
+        Some(p) => read_optional_regular(p, 64 * 1024)?.map(|b| secret_bytes_blake3_hex(&b)),
+        None => None,
+    };
+    let p2p_hash = match p2p_dst.as_deref() {
+        Some(p) => read_optional_regular(p, 64 * 1024)?.map(|b| raw_bytes_blake3_hex(&b)),
+        None => None,
+    };
+    Ok((secret_hash, p2p_hash))
+}
+
+fn read_staged_extra_meta_strict(dir: &Path) -> GridResult<Option<StagedExtraMeta>> {
+    let meta_path = dir.join(STAGED_META_FILE);
+    let Some(raw) = read_optional_regular(&meta_path, 16 * 1024 * 1024)? else {
+        return Ok(None);
+    };
+    let meta = serde_json::from_slice::<StagedExtraMeta>(&raw).map_err(|e| {
+        GridError::Storage(format!(
+            "cannot parse staged handover metadata {}: {e} (file kept intact)",
+            meta_path.display()
+        ))
+    })?;
+    Ok(Some(meta))
 }
 
 fn load_or_create_taker_node_key(explicit: Option<&Path>) -> GridResult<NodeKeypair> {
@@ -650,17 +811,6 @@ fn stage_bundle_into_incoming(
         None => None,
     };
 
-    // Persist extra home-level identity & settings inside incoming_dir until promotion.
-    let meta = StagedExtraMeta {
-        epoch: bundle.epoch,
-        p2p_key_bytes: bundle.p2p_key_bytes.clone(),
-        cluster_secret_bytes: bundle.cluster_secret_bytes.clone(),
-        master_settings: bundle.master_settings.clone(),
-    };
-    let meta_bytes = serde_json::to_vec(&meta)?;
-    write_private_durable(&incoming_dir.join(STAGED_META_FILE), &meta_bytes)
-        .map_err(GridError::Io)?;
-
     let members = member_store_from_bytes(
         prepared_members.as_deref(),
         Some(*taker_node_key.public_key()),
@@ -713,6 +863,65 @@ async fn poll_old_master_for_commit(
     }
 }
 
+struct PromoteResult {
+    replaced_backup: Option<PathBuf>,
+    replaced_key_backups: Vec<PathBuf>,
+    master_settings: Option<HandoverMasterSettings>,
+}
+
+fn check_home_key_install_allowed(
+    dst: &Path,
+    incoming_bytes: &[u8],
+    is_secret: bool,
+    replace: bool,
+) -> GridResult<()> {
+    let Some(existing) = read_optional_regular(dst, 64 * 1024)? else {
+        return Ok(());
+    };
+    let same = if is_secret {
+        secret_bytes_blake3_hex(&existing) == secret_bytes_blake3_hex(incoming_bytes)
+    } else {
+        existing == incoming_bytes
+    };
+    if same || replace {
+        return Ok(());
+    }
+    Err(GridError::Config(format!(
+        "{} already holds a key from another cluster; pass --replace to rename it aside (it is never overwritten or deleted)",
+        dst.display()
+    )))
+}
+
+fn install_home_key_file(
+    dst: &Path,
+    incoming_bytes: &[u8],
+    is_secret: bool,
+    replace: bool,
+) -> GridResult<Option<PathBuf>> {
+    let mut backup = None;
+    if let Some(existing) = read_optional_regular(dst, 64 * 1024)? {
+        let same = if is_secret {
+            secret_bytes_blake3_hex(&existing) == secret_bytes_blake3_hex(incoming_bytes)
+        } else {
+            existing == incoming_bytes
+        };
+        if same {
+            return Ok(None);
+        }
+        if !replace {
+            return Err(GridError::Config(format!(
+                "{} already holds a key from another cluster; pass --replace to rename it aside (it is never overwritten or deleted)",
+                dst.display()
+            )));
+        }
+        let renamed = build_replaced_backup_path(dst)?;
+        fs::rename(dst, &renamed).map_err(GridError::Io)?;
+        backup = Some(renamed);
+    }
+    write_private_durable(dst, incoming_bytes).map_err(GridError::Io)?;
+    Ok(backup)
+}
+
 fn promote_incoming_dir_to_active(
     incoming_dir: &Path,
     state_dir: &Path,
@@ -721,7 +930,32 @@ fn promote_incoming_dir_to_active(
     p2p_key_path: Option<&Path>,
     secret_file_path: Option<&Path>,
     config_path: Option<&Path>,
-) -> GridResult<(Option<PathBuf>, Option<HandoverMasterSettings>)> {
+) -> GridResult<PromoteResult> {
+    // Parse staged metadata and validate all target paths BEFORE mutating anything on disk so
+    // corrupt metadata or another cluster's key file leaves `incoming_dir` and `STAGED_META_FILE`
+    // completely intact.
+    let meta = read_staged_extra_meta_strict(incoming_dir)?;
+
+    let resolved_p2p_dst = p2p_key_path
+        .map(Path::to_path_buf)
+        .or_else(rusty_grid_master::server::default_master_key_file);
+    let resolved_secret_dst = secret_file_path
+        .map(Path::to_path_buf)
+        .or_else(ClusterSecret::default_path);
+
+    if let Some(ref m) = meta {
+        if let (Some(bytes), Some(dst)) = (m.p2p_key_bytes.as_deref(), resolved_p2p_dst.as_deref())
+        {
+            check_home_key_install_allowed(dst, bytes, false, replace)?;
+        }
+        if let (Some(bytes), Some(dst)) = (
+            m.cluster_secret_bytes.as_deref(),
+            resolved_secret_dst.as_deref(),
+        ) {
+            check_home_key_install_allowed(dst, bytes, true, replace)?;
+        }
+    }
+
     let mut replaced_backup = None;
     if incoming_dir != state_dir {
         if state_dir.exists() {
@@ -741,40 +975,45 @@ fn promote_incoming_dir_to_active(
         fs::rename(incoming_dir, state_dir).map_err(GridError::Io)?;
     }
 
-    // Install home-level identity files (`master_key.bin`, `cluster.secret`) from staged meta.
+    // Install home-level identity files (`master_key.bin`, `cluster.secret`) safely (no-op on
+    // identical bytes, rename aside on `--replace`, never overwrite another cluster's keys).
+    let mut replaced_key_backups = Vec::new();
     let mut master_settings = None;
-    let meta_path = state_dir.join(STAGED_META_FILE);
-    if let Some(raw) = read_optional_regular(&meta_path, 16 * 1024 * 1024)? {
-        if let Ok(meta) = serde_json::from_slice::<StagedExtraMeta>(&raw) {
-            if let (Some(bytes), Some(dst)) = (
-                meta.p2p_key_bytes.as_deref(),
-                p2p_key_path
-                    .map(Path::to_path_buf)
-                    .or_else(rusty_grid_master::server::default_master_key_file),
-            ) {
-                write_private_durable(&dst, bytes).map_err(GridError::Io)?;
-            }
-            if let (Some(bytes), Some(dst)) = (
-                meta.cluster_secret_bytes.as_deref(),
-                secret_file_path
-                    .map(Path::to_path_buf)
-                    .or_else(ClusterSecret::default_path),
-            ) {
-                write_private_durable(&dst, bytes).map_err(GridError::Io)?;
-            }
-            master_settings = meta.master_settings.clone();
-            if let (Some(ref settings), Some(cfg_path)) = (&master_settings, config_path) {
-                apply_master_settings_to_config(cfg_path, settings)?;
+    if let Some(ref m) = meta {
+        if let (Some(bytes), Some(dst)) = (m.p2p_key_bytes.as_deref(), resolved_p2p_dst.as_deref())
+        {
+            if let Some(b) = install_home_key_file(dst, bytes, false, replace)? {
+                replaced_key_backups.push(b);
             }
         }
-        let _ = fs::remove_file(&meta_path);
+        if let (Some(bytes), Some(dst)) = (
+            m.cluster_secret_bytes.as_deref(),
+            resolved_secret_dst.as_deref(),
+        ) {
+            if let Some(b) = install_home_key_file(dst, bytes, true, replace)? {
+                replaced_key_backups.push(b);
+            }
+        }
+        master_settings = m.master_settings.clone();
+        if let (Some(ref settings), Some(cfg_path)) = (&master_settings, config_path) {
+            apply_master_settings_to_config(cfg_path, settings)?;
+        }
     }
 
     HandoverState::active(epoch, now_unix_secs())
         .save(state_dir)
         .map_err(|e| GridError::Storage(format!("cannot commit active handover.json: {e}")))?;
 
-    Ok((replaced_backup, master_settings))
+    let meta_path = state_dir.join(STAGED_META_FILE);
+    if meta_path.exists() {
+        let _ = fs::remove_file(&meta_path);
+    }
+
+    Ok(PromoteResult {
+        replaced_backup,
+        replaced_key_backups,
+        master_settings,
+    })
 }
 
 fn build_replaced_backup_path(state_dir: &Path) -> GridResult<PathBuf> {

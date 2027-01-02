@@ -532,28 +532,61 @@ fn build_udp_targets(bind_host: IpAddr, udp_port: u16) -> Vec<SocketAddr> {
 }
 
 /// Accepts the giver's data-plane TCP connection and establishes `cluster_auth` (`0x04` AEAD).
+///
+/// Retries until `timeout` expires if a stray connection (such as a port scan) sends malformed
+/// bytes, disconnects early, or fails the one-time handover secret handshake.
 pub(crate) async fn accept_encrypted_data_channel(
     listener: &TcpListener,
     secret: &ClusterSecret,
     timeout: Duration,
 ) -> GridResult<MessageTransport<TcpStream>> {
-    let (stream, _) = tokio::time::timeout(timeout, listener.accept())
-        .await
-        .map_err(|_| GridError::Timeout {
-            operation: "accept handover data connection".into(),
-            duration_secs: timeout.as_secs(),
-        })?
-        .map_err(GridError::Io)?;
-    let _ = rusty_grid_core::transport::configure_tcp_stream(&stream);
-    let mut transport = MessageTransport::with_codec(stream, WireCodec::Bincode);
-    let session_key = tokio::time::timeout(timeout, server_handshake(&mut transport, secret))
-        .await
-        .map_err(|_| GridError::Timeout {
-            operation: "handover data-channel server handshake".into(),
-            duration_secs: timeout.as_secs(),
-        })??;
-    transport.enable_encryption(&session_key, EndpointRole::Server);
-    Ok(transport)
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(GridError::Timeout {
+                operation: "accept handover data connection".into(),
+                duration_secs: timeout.as_secs(),
+            });
+        }
+        let (stream, peer) = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| GridError::Timeout {
+                operation: "accept handover data connection".into(),
+                duration_secs: timeout.as_secs(),
+            })?
+            .map_err(GridError::Io)?;
+        let _ = rusty_grid_core::transport::configure_tcp_stream(&stream);
+        let mut transport = MessageTransport::with_codec(stream, WireCodec::Bincode);
+        let hs_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(5));
+        if hs_timeout.is_zero() {
+            return Err(GridError::Timeout {
+                operation: "handover data-channel server handshake".into(),
+                duration_secs: timeout.as_secs(),
+            });
+        }
+        match tokio::time::timeout(hs_timeout, server_handshake(&mut transport, secret)).await {
+            Ok(Ok(session_key)) => {
+                transport.enable_encryption(&session_key, EndpointRole::Server);
+                return Ok(transport);
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    %peer,
+                    error = %e,
+                    "Ignoring failed handshake on handover data port; continuing to wait for taker"
+                );
+            }
+            Err(_) => {
+                tracing::debug!(
+                    %peer,
+                    "Ignoring stalled connection on handover data port; continuing to wait for taker"
+                );
+            }
+        }
+    }
 }
 
 /// Dials the giver's data-plane TCP listener and establishes `cluster_auth` (`0x04` AEAD),

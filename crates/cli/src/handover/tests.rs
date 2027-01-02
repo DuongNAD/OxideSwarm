@@ -36,7 +36,9 @@ use crate::wordlist::PairCode;
 use super::bundle::{
     cold_result_path, prepare_members_for_taker, write_private_durable, HANDOVER_SEEN_FILE,
 };
-use super::channel::create_private_dir;
+use super::channel::{
+    accept_encrypted_data_channel, connect_encrypted_data_channel, create_private_dir,
+};
 use super::give::{run_give_with_hooks, GiveOptions};
 use super::protocol::{FaultInjection, FaultSide, HANDOVER_BURN_MESSAGE};
 use super::take::{run_take_finish, run_take_with_hooks, TakeOptions};
@@ -532,6 +534,7 @@ async fn run_pair_for_test(
             config_path: Some(fx.taker_config.clone()),
             host: Some(ctrl_addr.to_string()),
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            advertise_addr: None,
             replace: false,
             bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             udp_port_override: Some(0),
@@ -779,9 +782,11 @@ async fn handover_fault_table_steps_1_to_7() {
                     false,
                     Some(&fx.taker_p2p_key),
                     Some(&fx.taker_secret_file),
+                    Some(&fx.taker_node_key),
                     Some(&fx.taker_config),
                     |_| Ok(true),
                 )
+                .await
                 .unwrap_or_else(|e| panic!("[{label}] --finish failed: {e}"));
                 assert_eq!(finished.epoch, 1, "[{label}]");
             } else {
@@ -977,6 +982,7 @@ async fn handover_happy_path_live_master_stop_settings_and_round_trip() {
                 config_path: None,
                 host: Some(addr.to_string()),
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
+                advertise_addr: None,
                 replace: false,
                 bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                 udp_port_override: Some(0),
@@ -1087,6 +1093,7 @@ async fn handover_non_goals_replace_renames_old_dir_and_never_deletes() {
             config_path: None,
             host: Some("127.0.0.1:9".into()),
             listen_addr: "127.0.0.1:0".parse().unwrap(),
+            advertise_addr: None,
             replace: false,
             bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             udp_port_override: Some(0),
@@ -1147,6 +1154,7 @@ async fn handover_non_goals_replace_renames_old_dir_and_never_deletes() {
                 config_path: Some(fx.taker_config.clone()),
                 host: Some(addr.to_string()),
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
+                advertise_addr: None,
                 replace: true,
                 bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                 udp_port_override: Some(0),
@@ -1320,6 +1328,7 @@ async fn handover_d2_wrong_code_burns_on_first_guess() {
                 config_path: None,
                 host: Some(addr.to_string()),
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
+                advertise_addr: None,
                 replace: false,
                 bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                 udp_port_override: Some(0),
@@ -1370,4 +1379,328 @@ async fn handover_succeeds_when_old_master_local_host_key_is_revoked() {
     );
     assert_eq!(take_res.unwrap().epoch, 1);
     assert_full_cluster_intact(&fx.taker_state, &fx, "revoked-local-host");
+}
+
+#[tokio::test]
+async fn handover_never_overwrites_other_cluster_keys_without_replace_and_allows_same_cluster() {
+    // 1. Different cluster.secret on taker MUST be refused in step 2 without `--replace`.
+    {
+        let fx = make_fixture();
+        let other_secret = ClusterSecret::generate().unwrap();
+        let other_hex = other_secret.to_hex();
+        other_secret.save_file(&fx.taker_secret_file, true).unwrap();
+
+        let (rg, rt) = run_pair_for_test(&fx, None, None, Duration::ZERO).await;
+        let g_err = rg.unwrap_err().to_string();
+        assert!(
+            g_err.contains("different cluster.secret"),
+            "expected step-2 secret refusal, got: {g_err}"
+        );
+        assert!(rt.is_err());
+        // Other cluster's secret must be untouched!
+        assert_eq!(
+            ClusterSecret::load_file(&fx.taker_secret_file)
+                .unwrap()
+                .to_hex(),
+            other_hex
+        );
+        assert!(!fx.taker_state.exists());
+        assert_full_cluster_intact(&fx.giver_state, &fx, "refused-diff-secret");
+    }
+
+    // 2. Identical cluster.secret + master_key.bin (existing worker/peer of SAME cluster) MUST
+    //    succeed WITHOUT `--replace` and produce no backup files!
+    {
+        let fx = make_fixture();
+        let same_secret = ClusterSecret::from_hex(&fx.cluster_secret_hex).unwrap();
+        same_secret.save_file(&fx.taker_secret_file, true).unwrap();
+        write_private_durable(&fx.taker_p2p_key, &fx.p2p_key_bytes).unwrap();
+
+        let (rg, rt) = run_pair_for_test(&fx, None, None, Duration::ZERO).await;
+        assert!(rg.unwrap().committed);
+        let take_ok = rt.unwrap();
+        assert!(take_ok.replaced_key_backups.is_empty());
+        assert_full_cluster_intact(&fx.taker_state, &fx, "same-cluster-keys");
+    }
+
+    // 3. Different cluster.secret AND master_key.bin WITH `--replace` renames both aside (never
+    //    overwrites or deletes them) and installs the moved cluster's keys.
+    {
+        let fx = make_fixture();
+        let other_secret = ClusterSecret::generate().unwrap();
+        let other_hex = other_secret.to_hex();
+        other_secret.save_file(&fx.taker_secret_file, true).unwrap();
+        let other_p2p = vec![0x99u8; 32];
+        write_private_durable(&fx.taker_p2p_key, &other_p2p).unwrap();
+
+        let code = PairCode::generate().unwrap();
+        let (a_tx, a_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+        let a_tx = Mutex::new(Some(a_tx));
+        let secret_opts = SecretOpts {
+            value: None,
+            file: Some(fx.giver_secret_file.clone()),
+        };
+        let g = run_give_with_hooks(
+            GiveOptions {
+                state_dir: fx.giver_state.clone(),
+                blob_dir: Some(fx.giver_state.join("blobs")),
+                p2p_key_file: Some(fx.giver_p2p_key.clone()),
+                node_key_path: Some(fx.giver_node_key.clone()),
+                secret_file_path: Some(fx.giver_secret_file.clone()),
+                old_master_listen: None,
+                stop_timeout: Duration::from_secs(5),
+                control_accept_timeout: Duration::from_secs(5),
+                data_step_timeout: Duration::from_secs(5),
+                code_override: Some(code),
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                post_commit_grace: Duration::ZERO,
+                fault: None,
+            },
+            Some(&fx.config_file),
+            &secret_opts,
+            move |_, addr| {
+                if let Some(tx) = a_tx.lock().unwrap().take() {
+                    let _ = tx.send(addr);
+                }
+            },
+            |_| Ok(true),
+            || {},
+        );
+        let t = async {
+            let addr = a_rx.await.unwrap();
+            run_take_with_hooks(
+                &code,
+                TakeOptions {
+                    state_dir: fx.taker_state.clone(),
+                    p2p_key_path: Some(fx.taker_p2p_key.clone()),
+                    secret_file_path: Some(fx.taker_secret_file.clone()),
+                    node_key_path: Some(fx.taker_node_key.clone()),
+                    config_path: Some(fx.taker_config.clone()),
+                    host: Some(addr.to_string()),
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    advertise_addr: None,
+                    replace: true,
+                    bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    udp_port_override: Some(0),
+                    free_disk_override: None,
+                    commit_poll_timeout: Duration::from_millis(200),
+                    commit_poll_interval: Duration::from_millis(50),
+                    fault: None,
+                },
+                |_| {},
+            )
+            .await
+        };
+        let (rg, rt) = tokio::join!(g, t);
+        assert!(rg.unwrap().committed);
+        let take_ok = rt.unwrap();
+        assert_eq!(take_ok.replaced_key_backups.len(), 2);
+        let backed_up_p2p = take_ok
+            .replaced_key_backups
+            .iter()
+            .find(|p| p.to_string_lossy().contains("master_key.bin.replaced-"))
+            .expect("master_key backup");
+        let backed_up_secret = take_ok
+            .replaced_key_backups
+            .iter()
+            .find(|p| p.to_string_lossy().contains("cluster.secret.replaced-"))
+            .expect("cluster.secret backup");
+        assert_eq!(fs::read(backed_up_p2p).unwrap(), other_p2p);
+        assert_eq!(
+            ClusterSecret::load_file(backed_up_secret).unwrap().to_hex(),
+            other_hex
+        );
+        assert_eq!(fs::read(&fx.taker_p2p_key).unwrap(), fx.p2p_key_bytes);
+        assert_eq!(
+            ClusterSecret::load_file(&fx.taker_secret_file)
+                .unwrap()
+                .to_hex(),
+            fx.cluster_secret_hex
+        );
+    }
+}
+
+#[tokio::test]
+async fn handover_take_finish_probes_old_port_first_and_keeps_corrupt_staged_meta() {
+    use rusty_grid_master::{SignpostConfig, SignpostMode, SignpostServer};
+
+    let fx = make_fixture();
+    // Create an interrupted staged handover at step 7 (taker died after giver committed), WITH
+    // `old_master_probe_addr` pointing at a loopback port we control.
+    let old_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let old_addr = old_probe.local_addr().unwrap();
+    drop(old_probe);
+
+    let (rg, rt) = run_pair_for_test(
+        &fx,
+        Some(FaultInjection {
+            step: 7,
+            side: FaultSide::Taker,
+        }),
+        Some(old_addr),
+        Duration::ZERO,
+    )
+    .await;
+    assert!(rg.unwrap().committed);
+    assert!(rt.is_err());
+
+    let incoming_dir = rusty_grid_core::handover::incoming_state_dir_path(&fx.taker_state, 1)
+        .expect("incoming dir");
+    let meta_path = incoming_dir.join("handover.staged_meta.json");
+    assert!(meta_path.is_file());
+
+    // 1. Corrupt `handover.staged_meta.json` MUST return Err and leave the file intact!
+    let orig_meta = fs::read(&meta_path).unwrap();
+    fs::write(&meta_path, b"{not-valid-json").unwrap();
+    let corrupt_err = run_take_finish(
+        &fx.taker_state,
+        false,
+        Some(&fx.taker_p2p_key),
+        Some(&fx.taker_secret_file),
+        Some(&fx.taker_node_key),
+        Some(&fx.taker_config),
+        |_| Ok(true),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        corrupt_err
+            .to_string()
+            .contains("cannot parse staged handover metadata"),
+        "err={corrupt_err}"
+    );
+    assert!(
+        meta_path.is_file(),
+        "corrupt staged_meta.json must be kept intact"
+    );
+    assert!(!fx.taker_state.exists());
+    // Restore valid metadata.
+    fs::write(&meta_path, &orig_meta).unwrap();
+
+    // 2a. When old port is STILL running an active master, `--finish` MUST refuse without asking!
+    {
+        let active_dir = fx._root.path().join("still-active-master");
+        create_private_dir(&active_dir).unwrap();
+        let active_secret = ClusterSecret::from_hex(&fx.cluster_secret_hex).unwrap();
+        let active_master = MasterServer::spawn_with_config(
+            ServerConfig::new(old_addr)
+                .with_state_dir(&active_dir)
+                .with_cluster_secret(active_secret)
+                .with_auth_mode(rusty_grid_master::server::AuthMode::Secret)
+                .with_discovery(false)
+                .with_web_ui(false),
+            SchedulerConfig::default(),
+            ReaperConfig::default(),
+        )
+        .await
+        .unwrap();
+        let active_err = run_take_finish(
+            &fx.taker_state,
+            false,
+            Some(&fx.taker_p2p_key),
+            Some(&fx.taker_secret_file),
+            Some(&fx.taker_node_key),
+            Some(&fx.taker_config),
+            |_| panic!("confirm must not be called when old master is still running"),
+        )
+        .await
+        .unwrap_err();
+        active_master
+            .shutdown_and_wait(Duration::from_secs(5))
+            .await;
+        assert!(
+            active_err.to_string().contains("still running"),
+            "err={active_err}"
+        );
+        assert!(!fx.taker_state.exists());
+    }
+
+    // 2b. When old port answers `[oxs-moving v1]`, `--finish` MUST refuse without asking!
+    let secret = ClusterSecret::from_hex(&fx.cluster_secret_hex).unwrap();
+    let master_kp = NodeKeypair::load_file(&fx.giver_state.join("master_noise.key")).unwrap();
+    let moving_signpost = SignpostServer::spawn(
+        SignpostConfig::new(old_addr, SignpostMode::Moving)
+            .with_cluster_secret(secret.clone())
+            .with_master_noise_key(master_kp.clone())
+            .with_members(std::sync::Arc::new(
+                rusty_grid_master::server::MemberStore::load_from_dir(Some(&fx.giver_state))
+                    .unwrap(),
+            )),
+    )
+    .await
+    .unwrap();
+    let moving_err = run_take_finish(
+        &fx.taker_state,
+        false,
+        Some(&fx.taker_p2p_key),
+        Some(&fx.taker_secret_file),
+        Some(&fx.taker_node_key),
+        Some(&fx.taker_config),
+        |_| panic!("confirm must not be called when old master answers moving"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        moving_err.to_string().contains("moving"),
+        "err={moving_err}"
+    );
+    assert!(!fx.taker_state.exists());
+
+    // 3. When old port answers `[oxs-moved v1 epoch=1 ...]`, `--finish` proceeds WITHOUT asking!
+    moving_signpost
+        .set_mode(SignpostMode::Moved {
+            epoch: 1,
+            moved_to: vec!["127.0.0.1:18088".into()],
+        })
+        .unwrap();
+    let finished = run_take_finish(
+        &fx.taker_state,
+        false,
+        Some(&fx.taker_p2p_key),
+        Some(&fx.taker_secret_file),
+        Some(&fx.taker_node_key),
+        Some(&fx.taker_config),
+        |_| panic!("confirm must NOT be asked when old port proves moved at epoch 1"),
+    )
+    .await
+    .unwrap();
+    moving_signpost.stop().await;
+    assert_eq!(finished.epoch, 1);
+    assert!(finished.recovered_via_old_port_poll);
+    assert_full_cluster_intact(&fx.taker_state, &fx, "finish-proved-by-signpost");
+}
+
+#[tokio::test]
+async fn handover_data_channel_survives_stray_port_scan_before_real_taker() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let secret = ClusterSecret::generate().unwrap();
+
+    let server_sec = secret.clone();
+    let server_task = tokio::spawn(async move {
+        accept_encrypted_data_channel(&listener, &server_sec, Duration::from_secs(5)).await
+    });
+
+    // Stray port-scan #1: connects and sends garbage bytes, then closes.
+    let mut junk = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _ = junk.write_all(b"GET / HTTP/1.1\r\n\r\n").await;
+    drop(junk);
+
+    // Stray port-scan #2: connects and immediately EOFs.
+    let eof_conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    drop(eof_conn);
+
+    // Real taker connects right afterward with the valid handover secret.
+    let (client_tx, _) = connect_encrypted_data_channel(addr, &secret, Duration::from_secs(5))
+        .await
+        .expect("real taker connects cleanly after stray scans");
+    let server_tx = server_task
+        .await
+        .unwrap()
+        .expect("giver accepts real taker after ignoring stray scans");
+    drop(client_tx);
+    drop(server_tx);
 }

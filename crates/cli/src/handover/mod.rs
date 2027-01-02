@@ -20,8 +20,8 @@ use rusty_grid_core::handover::{HandoverRole, HandoverState, HANDOVER_REQUEST_FI
 use rusty_grid_master::action_cache::ACTION_CACHE_FILE;
 use rusty_grid_master::cold_results::COLD_RESULTS_DIR;
 
-use crate::cli_app::resolve_state_dir_value;
-use crate::config::{resolve_string, ConfigFile};
+use crate::cli_app::{resolve_state_dir_value, run_master_in_process, MasterArgs};
+use crate::config::{load_config_file, resolve_string, ConfigFile, MasterFileConfig};
 use crate::connect::DEFAULT_MASTER_ADDR;
 use crate::join::parse_yes_no_confirmation;
 use crate::secret_cmd::SecretOpts;
@@ -138,7 +138,20 @@ pub struct HandoverTakeArgs {
 
     #[arg(
         long,
-        help = "Allow taking over into a directory that already holds another master (renames the old directory aside, never deletes)"
+        value_name = "HOST:PORT",
+        help = "Explicit reachable host:port to advertise to the old master for step-5 verification (defaults to --listen / local IP)"
+    )]
+    pub advertise_addr: Option<String>,
+
+    #[arg(
+        long,
+        help = "Activate the handover without starting the new master process (prints the start command instead)"
+    )]
+    pub no_start: bool,
+
+    #[arg(
+        long,
+        help = "Allow taking over into a directory or cluster keys that already belong to another master (renames existing files aside, never deletes)"
     )]
     pub replace: bool,
 
@@ -192,9 +205,12 @@ pub async fn run_handover(
     config_file: Option<ConfigFile>,
     secret_opts: SecretOpts,
 ) -> ExitCode {
+    if let HandoverCommand::Take(t) = args.command {
+        return run_take_cli_and_maybe_start(t, config_file, secret_opts).await;
+    }
     let res = match args.command {
         HandoverCommand::Give(g) => run_give_cli(g, config_file.as_ref(), &secret_opts).await,
-        HandoverCommand::Take(t) => run_take_cli(t, config_file.as_ref(), &secret_opts).await,
+        HandoverCommand::Take(_) => unreachable!(),
         HandoverCommand::Status(s) => run_status_cli(s, config_file.as_ref()),
         HandoverCommand::Cancel(c) => run_cancel_cli(c, config_file.as_ref()),
         HandoverCommand::Retire(r) => run_retire_cli(r, config_file.as_ref(), &secret_opts),
@@ -249,6 +265,7 @@ async fn run_give_cli(
     let old_master_listen = listen_str.parse::<SocketAddr>().ok();
     let advertise_host = args.host.clone();
 
+    let state_dir_for_hint = state_dir.clone();
     let opts = GiveOptions {
         state_dir,
         blob_dir: args.blob_dir,
@@ -279,7 +296,9 @@ async fn run_give_cli(
         },
         prompt_yes_no_stdin,
         || {
-            eprintln!("Handover aborted before commit; the old master state is unchanged and may be started again.");
+            eprintln!(
+                "Handover aborted before commit; the old master process is resuming automatically."
+            );
         },
     )
     .await?;
@@ -296,6 +315,17 @@ async fn run_give_cli(
             pause_ms,
             outcome.moved_to.join(", ")
         );
+        if outcome.master_was_running {
+            println!(
+                "The running master on this machine is transitioning into the handover signpost."
+            );
+        } else {
+            println!(
+                "Old master was not running; start the signpost on this machine with: oxideswarm master --state-dir {} --listen {}",
+                state_dir_for_hint.display(),
+                listen_str
+            );
+        }
         println!(
             "Note: until you run `oxideswarm handover retire`, both machines still hold the cluster keys."
         );
@@ -303,36 +333,212 @@ async fn run_give_cli(
     Ok(())
 }
 
+async fn run_take_cli_and_maybe_start(
+    args: HandoverTakeArgs,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+) -> ExitCode {
+    let config_path = config_file
+        .as_ref()
+        .and_then(|c| c.source_path.0.clone())
+        .or_else(|| crate::config::default_oxideswarm_dir().map(|d| d.join("rusty-grid.toml")));
+    let no_start = args.no_start;
+    let p2p_key_file = args.p2p_key_file.clone();
+    let explicit_listen = args.listen.clone();
+
+    let outcome = match run_take_cli(
+        args,
+        config_file.as_ref(),
+        &secret_opts,
+        config_path.clone(),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(ref backup) = outcome.replaced_backup {
+        println!(
+            "Previous state directory renamed aside to {}",
+            backup.display()
+        );
+    }
+    for key_backup in &outcome.replaced_key_backups {
+        println!(
+            "Previous cluster key renamed aside to {}",
+            key_backup.display()
+        );
+    }
+
+    let start_listen = explicit_listen
+        .as_deref()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|sa| sa.port() != 0)
+        .unwrap_or(outcome.proved_listen_addr);
+
+    if no_start {
+        println!(
+            "Handover complete (epoch {}) at {}. Start the new master with `oxideswarm master --state-dir {} --listen {}`.",
+            outcome.epoch,
+            outcome.state_dir.display(),
+            outcome.state_dir.display(),
+            start_listen
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    println!(
+        "Handover complete (epoch {}) at {}. Starting the new master on {}...",
+        outcome.epoch,
+        outcome.state_dir.display(),
+        start_listen
+    );
+
+    let reloaded_config = reload_or_merge_taker_config(
+        config_path.as_deref(),
+        config_file,
+        outcome.master_settings.as_ref(),
+    );
+    let master_args = MasterArgs {
+        listen: Some(start_listen.to_string()),
+        state_dir: Some(outcome.state_dir),
+        p2p_key_file,
+        ..MasterArgs::default()
+    };
+    run_master_in_process(master_args, reloaded_config, secret_opts).await
+}
+
+fn reload_or_merge_taker_config(
+    config_path: Option<&Path>,
+    fallback: Option<ConfigFile>,
+    settings: Option<&protocol::HandoverMasterSettings>,
+) -> Option<ConfigFile> {
+    if let Some(path) = config_path {
+        if path.is_file() {
+            if let Ok(Some(loaded)) = load_config_file(Some(path)) {
+                return Some(loaded);
+            }
+        }
+    }
+    let Some(s) = settings else {
+        return fallback;
+    };
+    let mut cfg = fallback.unwrap_or_default();
+    let m = cfg.master.get_or_insert_with(MasterFileConfig::default);
+    if m.heartbeat_timeout_secs.is_none() {
+        m.heartbeat_timeout_secs = s.heartbeat_timeout_secs;
+    }
+    if m.reaper_interval_secs.is_none() {
+        m.reaper_interval_secs = s.reaper_interval_secs;
+    }
+    if m.heartbeat_interval_secs.is_none() {
+        m.heartbeat_interval_secs = s.heartbeat_interval_secs;
+    }
+    if m.max_queue_size.is_none() {
+        m.max_queue_size = s.max_queue_size;
+    }
+    if m.default_retry_max.is_none() {
+        m.default_retry_max = s.default_retry_max;
+    }
+    if m.scheduler_policy.is_none() {
+        m.scheduler_policy = s.scheduler_policy.clone();
+    }
+    if m.max_host_cpu_pct.is_none() {
+        m.max_host_cpu_pct = s.max_host_cpu_pct;
+    }
+    if m.preserve_gpu.is_none() {
+        m.preserve_gpu = s.preserve_gpu;
+    }
+    if m.fail_unfulfillable_tasks.is_none() {
+        m.fail_unfulfillable_tasks = s.fail_unfulfillable_tasks;
+    }
+    if m.speed_hold_factor.is_none() {
+        m.speed_hold_factor = s.speed_hold_factor;
+    }
+    if m.p2p.is_none() {
+        m.p2p = s.p2p;
+    }
+    if m.relay_url.is_none() {
+        m.relay_url = s.relay_url.clone();
+    }
+    if m.wire_codec.is_none() {
+        m.wire_codec = s.wire_codec.clone();
+    }
+    if m.dashboard_port.is_none() {
+        m.dashboard_port = s.dashboard_port;
+    }
+    if m.discovery_port.is_none() {
+        m.discovery_port = s.discovery_port;
+    }
+    if m.max_retained_tasks.is_none() {
+        m.max_retained_tasks = s.max_retained_tasks;
+    }
+    if m.max_retained_mb.is_none() {
+        m.max_retained_mb = s.max_retained_mb;
+    }
+    if m.max_active_mb.is_none() {
+        m.max_active_mb = s.max_active_mb;
+    }
+    if m.max_live_output_mb.is_none() {
+        m.max_live_output_mb = s.max_live_output_mb;
+    }
+    if m.mapreduce_parallelism.is_none() {
+        m.mapreduce_parallelism = s.mapreduce_parallelism;
+    }
+    if m.max_connections.is_none() {
+        m.max_connections = s.max_connections;
+    }
+    if m.max_pending_handshakes.is_none() {
+        m.max_pending_handshakes = s.max_pending_handshakes;
+    }
+    if m.blob_store_mb.is_none() {
+        m.blob_store_mb = s.blob_store_mb;
+    }
+    if m.action_cache_mb.is_none() {
+        m.action_cache_mb = s.action_cache_mb;
+    }
+    if m.session_resume_hold_secs.is_none() {
+        m.session_resume_hold_secs = s.session_resume_hold_secs;
+    }
+    if m.insecure.is_none() {
+        m.insecure = s.insecure;
+    }
+    if m.auth.is_none() {
+        m.auth = s.auth.clone();
+    }
+    if m.max_batch_size.is_none() {
+        m.max_batch_size = s.max_batch_size;
+    }
+    Some(cfg)
+}
+
 async fn run_take_cli(
     args: HandoverTakeArgs,
     config_file: Option<&ConfigFile>,
     secret_opts: &SecretOpts,
-) -> GridResult<()> {
+    config_path: Option<PathBuf>,
+) -> GridResult<take::TakeOutcome> {
     let state_dir = require_state_dir(args.state_dir, config_file)?;
-    let config_path = config_file
-        .and_then(|c| c.source_path.0.clone())
-        .or_else(|| crate::config::default_oxideswarm_dir().map(|d| d.join("rusty-grid.toml")));
     if args.finish {
         if args.code.is_some() {
             return Err(GridError::Config(
                 "do not pass a code together with --finish".into(),
             ));
         }
-        let outcome = run_take_finish(
+        return run_take_finish(
             &state_dir,
             args.replace,
             args.p2p_key_file.as_deref(),
             secret_opts.file.as_deref(),
+            None,
             config_path.as_deref(),
             prompt_yes_no_stdin,
-        )?;
-        println!(
-            "Handover finished (epoch {}) at {}. Start the new master with `oxideswarm master --state-dir {}`.",
-            outcome.epoch,
-            outcome.state_dir.display(),
-            outcome.state_dir.display()
-        );
-        return Ok(());
+        )
+        .await;
     }
 
     let raw_code = args.code.ok_or_else(|| {
@@ -360,6 +566,7 @@ async fn run_take_cli(
         config_path,
         host: args.host,
         listen_addr,
+        advertise_addr: args.advertise_addr,
         replace: args.replace,
         bind_ip_override: None,
         udp_port_override: None,
@@ -369,25 +576,11 @@ async fn run_take_cli(
         fault: None,
     };
 
-    let outcome = run_take_with_hooks(&code, opts, |digits| {
+    run_take_with_hooks(&code, opts, |digits| {
         println!("Check: {digits}");
         println!("Confirm on the old machine to begin transfer...");
     })
-    .await?;
-
-    if let Some(ref backup) = outcome.replaced_backup {
-        println!(
-            "Previous state directory renamed aside to {}",
-            backup.display()
-        );
-    }
-    println!(
-        "Handover complete (epoch {}) at {}. Start the new master with `oxideswarm master --state-dir {}`.",
-        outcome.epoch,
-        outcome.state_dir.display(),
-        outcome.state_dir.display()
-    );
-    Ok(())
+    .await
 }
 
 /// Structured status output for `oxideswarm handover status` (design 0127 D7).

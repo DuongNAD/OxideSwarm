@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::error::{GridError, GridResult};
 use rusty_grid_core::handover::{
-    now_unix_secs, validate_target_addr, HandoverRole, HandoverState, HANDOVER_REQUEST_FILE,
+    ensure_blocking_snapshot_header, now_unix_secs, validate_target_addr, HandoverRole,
+    HandoverState, HANDOVER_REQUEST_FILE,
 };
 use rusty_grid_core::noise_auth::{NodeKeypair, PublicKey, RedactedString};
 use rusty_grid_master::server::members::AuthMode;
@@ -26,7 +27,8 @@ use crate::wordlist::PairCode;
 
 use super::bundle::{
     build_handover_bundle, check_taker_not_revoked_on_giver, format_human_bytes,
-    member_store_from_bytes, probe_cluster_endpoint, read_optional_regular, resolve_master_paths,
+    member_store_from_bytes, probe_cluster_endpoint, raw_bytes_blake3_hex, read_optional_regular,
+    resolve_giver_secret_bytes, resolve_master_paths, secret_bytes_blake3_hex,
     summarize_for_prompt, write_private_durable, HandoverSummary, ResolvedMasterPaths,
     TempAuthListener, TempListenerMode,
 };
@@ -83,6 +85,9 @@ pub struct GiveOutcome {
     /// Elapsed time between stopping the old master and finishing commit (printed in reports,
     /// never asserted in tests per design 0127 Test Plan).
     pub master_pause: Option<Duration>,
+    /// `true` when `give` stopped a live running `oxideswarm master` process (which transitions
+    /// automatically into the handover signpost on commit or resumes on rollback).
+    pub master_was_running: bool,
 }
 
 /// Formats the exact D2 confirmation prompt shown on the giving machine.
@@ -204,8 +209,10 @@ where
     drop(ctrl_listener);
     drop(udp_sock);
 
-    // Step 2: check compatibility, free disk, revoked_keys, and interactive `[y/N]`.
-    if let Err(reason) = validate_taker_compat_and_disk(&hello, &summary, &paths.members_path) {
+    // Step 2: check compatibility, free disk, revoked_keys, cluster-key conflicts, and `[y/N]`.
+    if let Err(reason) =
+        validate_taker_compat_and_disk(&hello, &summary, &paths, config_file, secret_opts)
+    {
         let _ = send_giver_control_reply(
             &mut ctrl_stream,
             &keys,
@@ -242,6 +249,7 @@ where
             epoch: current_state.epoch,
             moved_to: Vec::new(),
             master_pause: None,
+            master_was_running: false,
         });
     }
 
@@ -396,14 +404,37 @@ where
 
     let moved_state = HandoverState::moved(next_epoch, verified_addrs.clone(), now_unix_secs())
         .map_err(|e| GridError::Config(e.to_string()))?;
-    if let Err(e) = store.commit_handover_moved(next_epoch, &moved_state) {
-        if let Some(l) = temp_listener {
-            l.stop().await;
+    if let Err(commit_err) = store.commit_handover_moved(next_epoch, &moved_state) {
+        let already_moved = HandoverState::load(&paths.state_dir)
+            .is_ok_and(|st| st.role == HandoverRole::Moved && st.epoch == next_epoch);
+        if already_moved {
+            // Barrier 2 (`handover.json = moved`) already committed! Repair Barrier 3 best-effort
+            // and continue step 7 as committed so the taker activates cleanly.
+            tracing::warn!(
+                epoch = next_epoch,
+                error = %commit_err,
+                "commit_handover_moved failed after handover.json committed; repairing blocking snapshot header and continuing"
+            );
+            let _ = ensure_blocking_snapshot_header(&paths.state_dir, next_epoch);
+        } else {
+            // Commit point was NOT reached: notify taker immediately so it cleans up without
+            // waiting 15 s, then tear down the temporary listener so the old master can resume.
+            let _ = send_data_msg(
+                &mut data_tx,
+                &DataMessage::Abort {
+                    reason: commit_err.to_string(),
+                },
+                Duration::from_secs(2),
+            )
+            .await;
+            if let Some(l) = temp_listener {
+                l.stop().await;
+            }
+            if master_was_running {
+                on_rollback_restart();
+            }
+            return Err(commit_err);
         }
-        if master_was_running {
-            on_rollback_restart();
-        }
-        return Err(e);
     }
     let pause = stopped_at.elapsed();
 
@@ -421,6 +452,7 @@ where
             || f.matches(7, FaultSide::Giver)
             || f.matches(7, FaultSide::Connection)
     });
+    let mut taker_acked = false;
     if !drop_committed {
         let _ = send_data_msg(
             &mut data_tx,
@@ -428,11 +460,18 @@ where
             HANDOVER_DATA_STEP_TIMEOUT,
         )
         .await;
-        let _ = recv_data_msg(&mut data_tx, Duration::from_secs(5)).await;
+        taker_acked = matches!(
+            recv_data_msg(&mut data_tx, Duration::from_secs(5)).await,
+            Ok(DataMessage::AckCommitted)
+        );
     }
     drop(data_tx);
 
-    if !opts.post_commit_grace.is_zero() {
+    // Only keep the temporary `[oxs-moved]` listener alive for `post_commit_grace` when the taker
+    // did not acknowledge `"committed"` (so its step-7 fallback poll can hit us). When the taker
+    // already acknowledged, release the port immediately so the live old master transitions straight
+    // into the HAND-3 signpost without delay.
+    if !taker_acked && !opts.post_commit_grace.is_zero() {
         tokio::time::sleep(opts.post_commit_grace).await;
     }
     if let Some(l) = temp_listener {
@@ -445,6 +484,7 @@ where
         epoch: next_epoch,
         moved_to: verified_addrs,
         master_pause: Some(pause),
+        master_was_running,
     })
 }
 
@@ -545,7 +585,9 @@ async fn accept_authenticated_taker(
 fn validate_taker_compat_and_disk(
     hello: &TakerHello,
     summary: &HandoverSummary,
-    members_path: &Path,
+    paths: &ResolvedMasterPaths,
+    config_file: Option<&ConfigFile>,
+    secret_opts: &SecretOpts,
 ) -> Result<(), String> {
     if hello.store_format_version < STORE_FORMAT_VERSION
         || hello.min_store_format_version > STORE_FORMAT_VERSION
@@ -565,8 +607,44 @@ fn validate_taker_compat_and_disk(
             format_human_bytes(needed)
         ));
     }
-    check_taker_not_revoked_on_giver(members_path, hello.node_public_key_hex.as_deref())
-        .map_err(|e| e.to_string())
+    check_taker_not_revoked_on_giver(&paths.members_path, hello.node_public_key_hex.as_deref())
+        .map_err(|e| e.to_string())?;
+    check_taker_cluster_key_conflicts(hello, paths, config_file, secret_opts)
+}
+
+fn check_taker_cluster_key_conflicts(
+    hello: &TakerHello,
+    paths: &ResolvedMasterPaths,
+    config_file: Option<&ConfigFile>,
+    secret_opts: &SecretOpts,
+) -> Result<(), String> {
+    if hello.replace {
+        return Ok(());
+    }
+    if let Some(ref taker_secret_hash) = hello.existing_secret_blake3 {
+        if let Ok(Some(giver_secret)) = resolve_giver_secret_bytes(paths, config_file, secret_opts)
+        {
+            if secret_bytes_blake3_hex(&giver_secret) != *taker_secret_hash {
+                return Err(
+                    "target machine already has a different cluster.secret belonging to another cluster; pass --replace on the taker to rename it aside (it is never overwritten or deleted)"
+                        .into(),
+                );
+            }
+        }
+    }
+    if let Some(ref taker_p2p_hash) = hello.existing_p2p_key_blake3 {
+        if let Some(p2p_path) = paths.p2p_key_path.as_deref() {
+            if let Ok(Some(giver_p2p)) = read_optional_regular(p2p_path, 64 * 1024) {
+                if raw_bytes_blake3_hex(&giver_p2p) != *taker_p2p_hash {
+                    return Err(
+                        "target machine already has a different master_key.bin belonging to another cluster; pass --replace on the taker to rename it aside (it is never overwritten or deleted)"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Requests a running master to stop cleanly via `<state_dir>/handover.request` (D4) and acquires
@@ -586,7 +664,7 @@ async fn stop_master_and_open_store(
 
     let deadline = Instant::now() + stop_timeout;
     loop {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
         match TaskStore::open(state_dir) {
             Ok((store, rec)) => {
                 let _ = fs::remove_file(&req_path);

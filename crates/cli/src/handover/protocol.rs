@@ -80,6 +80,17 @@ pub struct TakerHello {
     pub node_public_key_hex: Option<String>,
     /// Reachable `host:port` target addresses the taker plans to serve the cluster on.
     pub advertised_addrs: Vec<String>,
+    /// BLAKE3 fingerprint of an existing `cluster.secret` on the taker (if any), so the giver can
+    /// refuse replacing a different cluster's secret in step 2 unless `--replace` was passed.
+    #[serde(default)]
+    pub existing_secret_blake3: Option<String>,
+    /// BLAKE3 fingerprint of an existing `master_key.bin` on the taker (if any), so the giver can
+    /// refuse replacing a different cluster's P2P key in step 2 unless `--replace` was passed.
+    #[serde(default)]
+    pub existing_p2p_key_blake3: Option<String>,
+    /// Whether the taker explicitly passed `--replace` to rename aside conflicting cluster files.
+    #[serde(default)]
+    pub replace: bool,
 }
 
 /// Giver's single reply over the SPAKE2-AEAD channel after step 2 checks and user `[y/N]` (D2).

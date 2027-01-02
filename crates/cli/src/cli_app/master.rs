@@ -216,6 +216,23 @@ pub(super) fn build_master_scheduler_config(
     })
 }
 
+/// Runs the master directly in the current process (used by `handover take` after commit so the
+/// new master starts on the proved address without spawning a second command, design 0127 D3/D7).
+pub(crate) async fn run_master_in_process(
+    args: MasterArgs,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+) -> ExitCode {
+    Box::pin(run_master_inner(
+        args,
+        config_file,
+        secret_opts,
+        #[cfg(feature = "otel")]
+        None,
+    ))
+    .await
+}
+
 /// Runs the master. The body's future is large (the server, the auth context and the P2P
 /// endpoint), so it is boxed: a caller on a default 2 MiB thread stack, such as a
 /// `#[tokio::test]`, would otherwise overflow it in a debug build.
@@ -259,7 +276,7 @@ async fn run_master_inner(
 ) -> ExitCode {
     // Installed first, so a stop that arrives during start-up is handled as a clean shutdown
     // once the master is up instead of killing it with the default action.
-    let shutdown_signals = super::ShutdownSignals::install();
+    let mut shutdown_signals = super::ShutdownSignals::install();
     let master_cfg = config_file.as_ref().and_then(|c| c.master.clone());
 
     let rendezvous_url =
@@ -614,6 +631,7 @@ async fn run_master_inner(
         cfg_args.0,
         cfg_args.1,
         cfg_args.2,
+        &mut shutdown_signals,
     )
     .await
     {
@@ -797,21 +815,159 @@ async fn run_master_inner(
         Duration::from_secs(heartbeat_timeout),
     );
 
-    info!(
-        bind_addr = %server_config.bind_addr,
-        enable_p2p = enable_p2p,
-        "Starting RustyGrid Master"
-    );
+    let exit_code = run_master_lifecycle_loop(
+        server_config,
+        sched_config,
+        reaper_config,
+        state_dir.as_deref(),
+        secret_outcome.secret(),
+        auth_mode,
+        enable_p2p,
+        p2p_ticket_file.as_deref(),
+        &mut shutdown_signals,
+    )
+    .await;
+    #[cfg(feature = "otel")]
+    if let Some(otel) = otel_handle {
+        otel.shutdown().await;
+    }
+    exit_code
+}
 
-    let handle =
-        match MasterServer::spawn_with_config(server_config, sched_config, reaper_config).await {
-            Ok(h) => h,
-            Err(e) => {
+enum MasterStopReason {
+    Signal,
+    HandoverRequest,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_master_lifecycle_loop(
+    mut server_config: ServerConfig,
+    sched_config: SchedulerConfig,
+    reaper_config: ReaperConfig,
+    state_dir: Option<&std::path::Path>,
+    secret: Option<&ClusterSecret>,
+    auth_mode: rusty_grid_master::server::AuthMode,
+    enable_p2p: bool,
+    p2p_ticket_file: Option<&str>,
+    shutdown_signals: &mut super::ShutdownSignals,
+) -> ExitCode {
+    let mut is_resume = false;
+    loop {
+        info!(
+            bind_addr = %server_config.bind_addr,
+            enable_p2p = enable_p2p,
+            is_resume = is_resume,
+            "Starting RustyGrid Master"
+        );
+        let handle = match spawn_master_with_resume_retry(
+            &server_config,
+            &sched_config,
+            &reaper_config,
+            is_resume,
+            shutdown_signals,
+        )
+        .await
+        {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => {
                 eprintln!("Failed to start master server: {e}");
                 return ExitCode::FAILURE;
             }
+            None => return ExitCode::SUCCESS,
         };
+        // Pin the concrete bound port so a post-handover signpost or rollback resume rebinds the
+        // exact address workers already know (essential when `--listen ...:0` was used).
+        server_config.bind_addr = handle.server_addr();
+        print_master_startup_banner(&handle, secret.is_some(), enable_p2p, p2p_ticket_file).await;
 
+        let reason = await_master_shutdown(shutdown_signals, &handle).await;
+        match reason {
+            MasterStopReason::Signal => return ExitCode::SUCCESS,
+            MasterStopReason::HandoverRequest => {
+                let Some(dir) = state_dir else {
+                    return ExitCode::SUCCESS;
+                };
+                if !wait_for_handover_giver_lock_cycle(dir, shutdown_signals).await {
+                    return ExitCode::SUCCESS;
+                }
+                let state = match rusty_grid_core::handover::HandoverState::load(dir) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Failed to read handover.json after handover stop: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match state.role {
+                    rusty_grid_core::handover::HandoverRole::Moved => {
+                        return crate::handover_follow::run_moved_signpost_with_signals(
+                            dir,
+                            &state,
+                            &server_config,
+                            secret,
+                            auth_mode,
+                            shutdown_signals,
+                        )
+                        .await;
+                    }
+                    rusty_grid_core::handover::HandoverRole::Active => {
+                        println!(
+                            "Handover did not commit; resuming RustyGrid Master on {}...",
+                            server_config.bind_addr
+                        );
+                        is_resume = true;
+                    }
+                    rusty_grid_core::handover::HandoverRole::Incoming => {
+                        eprintln!(
+                            "Refusing to resume master on '{}': handover state is incoming.",
+                            dir.display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn spawn_master_with_resume_retry(
+    server_config: &ServerConfig,
+    sched_config: &SchedulerConfig,
+    reaper_config: &ReaperConfig,
+    retry_addr_in_use: bool,
+    shutdown_signals: &mut super::ShutdownSignals,
+) -> Option<rusty_grid_core::GridResult<rusty_grid_master::MasterHandle>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match MasterServer::spawn_with_config(
+            server_config.clone(),
+            sched_config.clone(),
+            reaper_config.clone(),
+        )
+        .await
+        {
+            Ok(h) => return Some(Ok(h)),
+            Err(rusty_grid_core::GridError::Io(ref io_err))
+                if retry_addr_in_use
+                    && io_err.kind() == std::io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_signals.wait() => return None,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+            Err(e) => return Some(Err(e)),
+        }
+    }
+}
+
+async fn print_master_startup_banner(
+    handle: &rusty_grid_master::MasterHandle,
+    has_secret: bool,
+    enable_p2p: bool,
+    p2p_ticket_file: Option<&str>,
+) {
     println!("RustyGrid Master started on {}", handle.server_addr());
     if let Some(pub_key) = handle.master_noise_public_key() {
         println!(
@@ -822,11 +978,7 @@ async fn run_master_inner(
     }
     if let Some(dash_addr) = handle.dashboard_addr() {
         println!("Embedded Dashboard available at http://{}", dash_addr);
-        for line in dashboard_banner(
-            dash_addr,
-            handle.dashboard_dev_bypass(),
-            secret_outcome.secret().is_some(),
-        ) {
+        for line in dashboard_banner(dash_addr, handle.dashboard_dev_bypass(), has_secret) {
             println!("{line}");
         }
         if !dash_addr.ip().to_canonical().is_loopback() {
@@ -837,39 +989,95 @@ async fn run_master_inner(
             );
         }
     }
-
     if enable_p2p {
-        if let Some(ref tf) = p2p_ticket_file {
+        if let Some(tf) = p2p_ticket_file {
             tokio::time::sleep(Duration::from_millis(50)).await;
             if let Ok(ticket) = tokio::fs::read_to_string(tf).await {
                 println!("P2P Connection Ticket: {}", ticket.trim());
             }
         }
     }
-
-    // Await termination signal (SIGINT/SIGTERM) or a local `handover.request` (design 0127 D4),
-    // then wait for clean server/P2P/store teardown so `store.lock` is released before exit.
-    await_master_shutdown(shutdown_signals, &handle).await;
-    #[cfg(feature = "otel")]
-    if let Some(otel) = otel_handle {
-        otel.shutdown().await;
-    }
-    ExitCode::SUCCESS
 }
 
 async fn await_master_shutdown(
-    shutdown_signals: super::ShutdownSignals,
+    shutdown_signals: &mut super::ShutdownSignals,
     handle: &rusty_grid_master::MasterHandle,
-) {
-    tokio::select! {
+) -> MasterStopReason {
+    let reason = tokio::select! {
         _ = shutdown_signals.wait() => {
             println!("\nRustyGrid Master shutting down...");
+            MasterStopReason::Signal
         }
         _ = handle.wait_for_shutdown_request() => {
             println!("\nRustyGrid Master stopping cleanly for handover...");
+            MasterStopReason::HandoverRequest
+        }
+    };
+    let _ = handle.shutdown_and_wait(Duration::from_secs(5)).await;
+    reason
+}
+
+/// Waits for `handover give` to take and release `store.lock` after this master stepped aside
+/// (design 0127 D4). Returns `false` if a termination signal arrived while waiting.
+async fn wait_for_handover_giver_lock_cycle(
+    state_dir: &std::path::Path,
+    shutdown_signals: &mut super::ShutdownSignals,
+) -> bool {
+    let acquire_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut saw_giver_lock = false;
+
+    // Phase 1: wait for `give` to acquire `store.lock` (or finish committing `role: moved` faster
+    // than one poll tick). If nobody claims `store.lock` within 15 s, resume the master.
+    while tokio::time::Instant::now() < acquire_deadline {
+        if try_probe_store_lock_held(state_dir) {
+            saw_giver_lock = true;
+            break;
+        }
+        if rusty_grid_core::handover::HandoverState::load(state_dir)
+            .is_ok_and(|s| s.role == rusty_grid_core::handover::HandoverRole::Moved)
+        {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown_signals.wait() => return false,
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
         }
     }
-    let _ = handle.shutdown_and_wait(Duration::from_secs(5)).await;
+
+    // Phase 2: once `give` holds `store.lock`, wait until it releases it (commit or rollback).
+    if saw_giver_lock {
+        let release_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        while tokio::time::Instant::now() < release_deadline {
+            if !try_probe_store_lock_held(state_dir) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_signals.wait() => return false,
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    }
+    true
+}
+
+/// Non-blocking probe returning `true` iff `<state_dir>/store.lock` is currently exclusively
+/// locked by another process (such as `oxideswarm handover give`).
+fn try_probe_store_lock_held(state_dir: &std::path::Path) -> bool {
+    let lock_path = state_dir.join("store.lock");
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
 }
 
 /// Applies `--web-ui-addr` to the master's configuration.

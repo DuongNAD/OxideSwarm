@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use rusty_grid_core::blob::BlobId;
 use rusty_grid_core::cluster_auth::{
     client_handshake, peek_hello_version, recv_auth_frame, send_reject,
     server_handshake_from_hello, ClusterSecret, AUTH_VERSION, AUTH_VERSION_V3, REJECT_AUTH_FAILED,
@@ -18,6 +19,7 @@ use rusty_grid_core::error::{GridError, GridResult};
 use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::handover::{
     format_moved_refusal, format_moving_refusal, parse_handover_notice, HandoverNotice,
+    HandoverSeenWorkers, HANDOVER_SEEN_FILE as CORE_HANDOVER_SEEN_FILE,
 };
 use rusty_grid_core::noise_auth::{
     default_node_key_path, master_noise_key_path, v3_client_handshake,
@@ -39,9 +41,9 @@ use rusty_grid_master::store::{
     blob_object_path, collect_referenced_blobs_and_cold_results, SnapshotImage,
 };
 use rusty_grid_master::TaskState;
-use serde::Deserialize;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use zeroize::Zeroize;
 
 use crate::config::{ConfigFile, SecretSection};
 use crate::secret_cmd::SecretOpts;
@@ -52,8 +54,7 @@ use super::protocol::{
 };
 
 /// File written by HAND-3's signpost listing known worker IDs that asked for the new address (D7).
-pub const HANDOVER_SEEN_FILE: &str = "handover_seen.json";
-const MAX_HANDOVER_SEEN_BYTES: u64 = 1024 * 1024;
+pub const HANDOVER_SEEN_FILE: &str = CORE_HANDOVER_SEEN_FILE;
 
 /// Resolved paths for one master instance, reusing the exact resolvers of `oxideswarm master` (D1).
 #[derive(Debug, Clone)]
@@ -268,6 +269,45 @@ pub(crate) fn read_optional_regular(path: &Path, max_bytes: usize) -> GridResult
     Ok(Some(buf))
 }
 
+/// Computes a BLAKE3 hex fingerprint of a `cluster.secret` file, normalizing valid hex secrets so
+/// trailing newline or case differences across OSes compare equal for the same cluster.
+pub(crate) fn secret_bytes_blake3_hex(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if let Ok(secret) = ClusterSecret::from_hex(text.trim()) {
+            let mut hex = secret.to_hex();
+            let digest = BlobId::of(hex.as_bytes()).to_hex();
+            hex.zeroize();
+            return digest;
+        }
+    }
+    BlobId::of(bytes).to_hex()
+}
+
+/// Computes a BLAKE3 hex fingerprint of raw key bytes (such as `master_key.bin`).
+pub(crate) fn raw_bytes_blake3_hex(bytes: &[u8]) -> String {
+    BlobId::of(bytes).to_hex()
+}
+
+/// Resolves the giver's `cluster.secret` file bytes (or configured secret) using the exact same
+/// precedence as `build_handover_bundle`.
+pub(crate) fn resolve_giver_secret_bytes(
+    paths: &ResolvedMasterPaths,
+    config_file: Option<&ConfigFile>,
+    secret_opts: &SecretOpts,
+) -> GridResult<Option<Vec<u8>>> {
+    let from_file = match paths.secret_file_path.as_deref() {
+        Some(p) => read_optional_regular(p, 64 * 1024)?,
+        None => None,
+    };
+    Ok(from_file.or_else(|| {
+        secret_opts
+            .resolve(config_file, SecretSection::Master)
+            .ok()
+            .flatten()
+            .map(|s| format!("{}\n", s.to_hex()).into_bytes())
+    }))
+}
+
 /// Builds the complete step-4 [`HandoverBundle`] from the compacted snapshot and master paths (D1).
 pub(crate) fn build_handover_bundle(
     paths: &ResolvedMasterPaths,
@@ -301,17 +341,7 @@ pub(crate) fn build_handover_bundle(
     };
 
     // Include `cluster.secret` when one is configured/present (D1).
-    let cluster_secret_bytes = match paths.secret_file_path.as_deref() {
-        Some(p) => read_optional_regular(p, 64 * 1024)?,
-        None => None,
-    }
-    .or_else(|| {
-        secret_opts
-            .resolve(config_file, SecretSection::Master)
-            .ok()
-            .flatten()
-            .map(|s| format!("{}\n", s.to_hex()).into_bytes())
-    });
+    let cluster_secret_bytes = resolve_giver_secret_bytes(paths, config_file, secret_opts)?;
 
     let master_settings = config_file
         .and_then(|c| c.master.as_ref())
@@ -750,8 +780,10 @@ async fn handle_temp_auth_conn(
 }
 
 /// Dials `addr` and proves cluster identity via OXS-AUTH v3 (when `master_noise_pub` + `node_key`
-/// are available) or OXS-AUTH v2 (`cluster_secret`), returning any parsed [`HandoverNotice`] from
-/// the server's reply (used by giver step 5 AND taker step 7 `"moved"` fallback polling).
+/// are available) or OXS-AUTH v2 (`cluster_secret`), falling back from v3 to v2 when the peer is
+/// reachable but rejects v3 (for example `--auth secret`, or a brand-new taker whose `node.key` is
+/// not yet in the old master's `members.json`). Returns any parsed [`HandoverNotice`] from the
+/// server's reply (used by giver step 5, taker step 7 polling, and `take --finish`).
 pub(crate) async fn probe_cluster_endpoint(
     addr: &str,
     master_noise_pub: Option<&PublicKey>,
@@ -759,6 +791,44 @@ pub(crate) async fn probe_cluster_endpoint(
     cluster_secret: Option<&ClusterSecret>,
     timeout: Duration,
 ) -> GridResult<Option<HandoverNotice>> {
+    match (master_noise_pub, node_key, cluster_secret) {
+        (Some(mpk), Some(nkp), Some(sec)) => {
+            match probe_cluster_endpoint_v3(addr, mpk, nkp, timeout).await {
+                Ok(notice) => Ok(notice),
+                Err(ProbeFailure::Connect(e)) => Err(e),
+                Err(ProbeFailure::AuthOrProtocol(_)) => {
+                    probe_cluster_endpoint_v2(addr, sec, timeout).await
+                }
+            }
+        }
+        (Some(mpk), Some(nkp), None) => probe_cluster_endpoint_v3(addr, mpk, nkp, timeout)
+            .await
+            .map_err(ProbeFailure::into_error),
+        (_, _, Some(sec)) => probe_cluster_endpoint_v2(addr, sec, timeout).await,
+        _ => Err(GridError::AuthRequired(
+            "cluster has neither master_noise.key nor cluster.secret for handover verification"
+                .into(),
+        )),
+    }
+}
+
+enum ProbeFailure {
+    Connect(GridError),
+    AuthOrProtocol(GridError),
+}
+
+impl ProbeFailure {
+    fn into_error(self) -> GridError {
+        match self {
+            Self::Connect(e) | Self::AuthOrProtocol(e) => e,
+        }
+    }
+}
+
+async fn connect_probe_transport(
+    addr: &str,
+    timeout: Duration,
+) -> GridResult<MessageTransport<TcpStream>> {
     let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
         .await
         .map_err(|_| GridError::Timeout {
@@ -767,34 +837,14 @@ pub(crate) async fn probe_cluster_endpoint(
         })?
         .map_err(GridError::Io)?;
     let _ = rusty_grid_core::transport::configure_tcp_stream(&stream);
-    let mut transport = MessageTransport::with_codec(stream, WireCodec::Bincode);
+    Ok(MessageTransport::with_codec(stream, WireCodec::Bincode))
+}
 
-    if let (Some(mpk), Some(nkp)) = (master_noise_pub, node_key) {
-        let key = tokio::time::timeout(
-            timeout,
-            v3_client_handshake(&mut transport, nkp, mpk, HandshakePurpose::Member),
-        )
-        .await
-        .map_err(|_| GridError::Timeout {
-            operation: format!("v3 identity check on {addr}"),
-            duration_secs: timeout.as_secs(),
-        })??;
-        transport.enable_encryption(&key, EndpointRole::Client);
-    } else if let Some(sec) = cluster_secret {
-        let key = tokio::time::timeout(timeout, client_handshake(&mut transport, sec))
-            .await
-            .map_err(|_| GridError::Timeout {
-                operation: format!("v2 identity check on {addr}"),
-                duration_secs: timeout.as_secs(),
-            })??;
-        transport.enable_encryption(&key, EndpointRole::Client);
-    } else {
-        return Err(GridError::AuthRequired(
-            "cluster has neither master_noise.key nor cluster.secret for handover verification"
-                .into(),
-        ));
-    }
-
+async fn exchange_cluster_status_notice(
+    transport: &mut MessageTransport<TcpStream>,
+    addr: &str,
+    timeout: Duration,
+) -> GridResult<Option<HandoverNotice>> {
     tokio::time::timeout(timeout, transport.send_msg(&ClientMessage::ClusterStatus))
         .await
         .map_err(|_| GridError::Timeout {
@@ -819,6 +869,54 @@ pub(crate) async fn probe_cluster_endpoint(
     }
 }
 
+async fn probe_cluster_endpoint_v3(
+    addr: &str,
+    master_noise_pub: &PublicKey,
+    node_key: &NodeKeypair,
+    timeout: Duration,
+) -> Result<Option<HandoverNotice>, ProbeFailure> {
+    let mut transport = connect_probe_transport(addr, timeout)
+        .await
+        .map_err(ProbeFailure::Connect)?;
+    let key = tokio::time::timeout(
+        timeout,
+        v3_client_handshake(
+            &mut transport,
+            node_key,
+            master_noise_pub,
+            HandshakePurpose::Member,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        ProbeFailure::AuthOrProtocol(GridError::Timeout {
+            operation: format!("v3 identity check on {addr}"),
+            duration_secs: timeout.as_secs(),
+        })
+    })?
+    .map_err(ProbeFailure::AuthOrProtocol)?;
+    transport.enable_encryption(&key, EndpointRole::Client);
+    exchange_cluster_status_notice(&mut transport, addr, timeout)
+        .await
+        .map_err(ProbeFailure::AuthOrProtocol)
+}
+
+async fn probe_cluster_endpoint_v2(
+    addr: &str,
+    cluster_secret: &ClusterSecret,
+    timeout: Duration,
+) -> GridResult<Option<HandoverNotice>> {
+    let mut transport = connect_probe_transport(addr, timeout).await?;
+    let key = tokio::time::timeout(timeout, client_handshake(&mut transport, cluster_secret))
+        .await
+        .map_err(|_| GridError::Timeout {
+            operation: format!("v2 identity check on {addr}"),
+            duration_secs: timeout.as_secs(),
+        })??;
+    transport.enable_encryption(&key, EndpointRole::Client);
+    exchange_cluster_status_notice(&mut transport, addr, timeout).await
+}
+
 /// One seen worker record parsed from `<state_dir>/handover_seen.json` (design 0127 D7).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SeenWorkerRecord {
@@ -826,85 +924,20 @@ pub struct SeenWorkerRecord {
     pub last_seen: Option<u64>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum HandoverSeenFile {
-    /// Exact schema written by HAND-3 (`rusty_grid_core::handover::HandoverSeenWorkers`):
-    /// `{"version": 1, "seen_workers": {"<worker-uuid>": <last_seen_unix_secs>}}`.
-    SeenWorkersMap {
-        seen_workers: std::collections::BTreeMap<String, u64>,
-    },
-    WorkerMap {
-        workers: std::collections::BTreeMap<String, u64>,
-    },
-    SeenList {
-        seen: Vec<SeenWorkerEntry>,
-    },
-    WorkerIdList {
-        worker_ids: Vec<String>,
-    },
-    RawList(Vec<SeenWorkerEntry>),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SeenWorkerEntry {
-    Id(String),
-    Obj {
-        worker_id: String,
-        #[serde(default)]
-        last_seen: Option<u64>,
-        #[serde(default)]
-        at: Option<u64>,
-    },
-}
-
-/// Reads `<state_dir>/handover_seen.json` safely (bounded, refusing symlinks/reparse points) for
-/// `oxideswarm handover status` on a signpost machine (design 0127 D7).
+/// Reads `<state_dir>/handover_seen.json` via HAND-3's [`HandoverSeenWorkers`] loader (design
+/// 0127 D7).
 pub(crate) fn read_handover_seen_workers(state_dir: &Path) -> Vec<SeenWorkerRecord> {
-    let path = state_dir.join(HANDOVER_SEEN_FILE);
-    let Ok(Some(bytes)) = read_optional_regular(&path, MAX_HANDOVER_SEEN_BYTES as usize) else {
+    let Ok(table) = HandoverSeenWorkers::load(state_dir) else {
         return Vec::new();
     };
-    let Ok(parsed) = serde_json::from_slice::<HandoverSeenFile>(&bytes) else {
-        return Vec::new();
-    };
-    match parsed {
-        HandoverSeenFile::SeenWorkersMap { seen_workers }
-        | HandoverSeenFile::WorkerMap {
-            workers: seen_workers,
-        } => seen_workers
-            .into_iter()
-            .map(|(worker_id, ts)| SeenWorkerRecord {
-                worker_id,
-                last_seen: Some(ts),
-            })
-            .collect(),
-        HandoverSeenFile::WorkerIdList { worker_ids } => worker_ids
-            .into_iter()
-            .map(|worker_id| SeenWorkerRecord {
-                worker_id,
-                last_seen: None,
-            })
-            .collect(),
-        HandoverSeenFile::SeenList { seen } | HandoverSeenFile::RawList(seen) => seen
-            .into_iter()
-            .map(|e| match e {
-                SeenWorkerEntry::Id(worker_id) => SeenWorkerRecord {
-                    worker_id,
-                    last_seen: None,
-                },
-                SeenWorkerEntry::Obj {
-                    worker_id,
-                    last_seen,
-                    at,
-                } => SeenWorkerRecord {
-                    worker_id,
-                    last_seen: last_seen.or(at),
-                },
-            })
-            .collect(),
-    }
+    table
+        .seen_workers
+        .into_iter()
+        .map(|(worker_id, ts)| SeenWorkerRecord {
+            worker_id: worker_id.to_string(),
+            last_seen: Some(ts),
+        })
+        .collect()
 }
 
 /// Helper to build a minimal `MemberStore` from raw `members.json` bytes for temporary listeners.
