@@ -4424,6 +4424,157 @@ class Test139ProbeDetailAndKeptLogsTests(unittest.TestCase):
         _run_case(should_pass=True)
         _run_case(should_pass=False)
 
+    def test_masking_and_privacy_scanner_cover_ipv6_hostnames_mdns_paths_and_auth_tokens(self) -> None:
+        raw_samples = [
+            "peer=[fe80::1234:5678%en0]:55123 link=[fe80::1234:5678%12]:55123",
+            "bare=fe80::1234:5678 alt=2001:db8::1 ula=fd00::1",
+            "worker=worker-DESKTOP-3EPV830 slot=DESKTOP-3EPV830_0",
+            "mdns=Duongs-MacBook-Pro.local:8088 other=DESKTOP-IT8UKCD.local",
+            "win=E:/ox-tmp/foo.txt home=C:/Users/Admin/work/file.bin",
+            "http://127.0.0.1:8080/api/status?token=superSecretQueryTok99&foo=1&token=secondTok88",
+            "X-API-Key: mySecretApiKey12345 Authorization: Bearer myBearerTok98765",
+            "invite=OXS1-INVITE:AbCdEfGhIjKlMnOpQrStUvWxYz",
+        ]
+        # 1. Raw unmasked samples MUST trigger assert_record_private before masking.
+        for sample in raw_samples:
+            with self.assertRaises(ValueError, msg="raw sample should fail privacy scan: %s" % sample):
+                endurance.assert_record_private(sample, forbidden=["DESKTOP-3EPV830"])
+
+        # 2. Masked samples MUST scrub every secret/address/path/host while keeping loopback, timestamps, and http:// URLs intact.
+        combined = "\n".join(raw_samples) + "\n2027-01-02T13:49:08Z ok [::1]:8088 ::1 http://127.0.0.1:8080/ok"
+        masked = endurance.redact_text(combined, extra_secrets=["DESKTOP-3EPV830"])
+        for leaked in (
+            "fe80::1234:5678",
+            "%en0",
+            "%12",
+            "2001:db8::1",
+            "fd00::1",
+            "DESKTOP-3EPV830",
+            "Duongs-MacBook-Pro.local",
+            "DESKTOP-IT8UKCD.local",
+            "E:/ox-tmp/foo.txt",
+            "C:/Users/Admin",
+            "superSecretQueryTok99",
+            "secondTok88",
+            "mySecretApiKey12345",
+            "myBearerTok98765",
+            "OXS1-INVITE:",
+        ):
+            self.assertNotIn(leaked, masked)
+        self.assertIn("2027-01-02T13:49:08Z", masked)
+        self.assertIn("[::1]:8088", masked)
+        self.assertIn(" ::1 ", masked)
+        self.assertIn("http://127.0.0.1:8080/api/status?token=<redacted>&foo=1&token=<redacted>", masked)
+        self.assertIn("http://127.0.0.1:8080/ok", masked)
+        self.assertIn("X-API-Key: <redacted>", masked)
+        self.assertIn("Bearer <redacted>", masked)
+        self.assertIn("<host>:<port>", masked)
+        self.assertIn("<host>", masked)
+        endurance.assert_record_private(masked, forbidden=["DESKTOP-3EPV830"])
+
+    def test_quarantined_master_log_excluded_from_kept_and_returns_exit_code_2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src_log = os.path.join(td, "master-0.log")
+            with open(src_log, "w", encoding="utf-8") as f:
+                f.write("INFO still-has-leak\n")
+            target = os.path.join(td, "out", "soak-q.json")
+            quarantined_paths: list = []
+
+            # Simulate a surviving privacy hit after masking so write_masked_master_logs quarantines the file.
+            fake_hit = [{"field": "master-0:1", "reason": "simulated surviving token"}]
+            with mock.patch.object(endurance, "_scan_string_privacy", return_value=fake_hit):
+                clean_written = endurance.write_masked_master_logs(
+                    target,
+                    [("master-0", src_log)],
+                    forbidden=[],
+                    quarantined_out=quarantined_paths,
+                )
+
+            self.assertEqual(clean_written, [])
+            self.assertEqual(len(quarantined_paths), 1)
+            self.assertIn(".quarantine.", os.path.basename(quarantined_paths[0]))
+            self.assertTrue(os.path.isfile(quarantined_paths[0]))
+            self.assertFalse(os.path.exists(os.path.join(td, "out", "soak-q.master-0.log")))
+
+            # Verify cmd_soak returns exit code 2 whenever soak_res records quarantined_master_logs.
+            fake_soak_res = {
+                "passed": False,
+                "actual_duration_s": 1.0,
+                "fault_plan": [],
+                "faults_executed": [],
+                "fault_errors": [],
+                "master_audit": {},
+                "compactions": [],
+                "pass_checks": {"4_probe_p99": {"passed": False}},
+                "probe_summary": {"count": 0, "ok_count": 0, "samples": []},
+                "resource_summary": {},
+                "samples": [],
+                "quarantined_master_logs": [os.path.basename(quarantined_paths[0])],
+            }
+            fake_args = types.SimpleNamespace(
+                bin=sys.executable,
+                worker_python=sys.executable,
+                seed=1,
+                duration="60s",
+                fault_scale=1.0,
+                load_scale=1.0,
+                sample_interval=None,
+                probe_interval=None,
+                workers=1,
+                slots=1,
+                workspaces=False,
+                max_queue_size=None,
+                blob_store_mb=256,
+                blob_cache_mb=128,
+                session_resume_hold_secs=None,
+                rate_mbps=None,
+                delay_ms=0.0,
+                rtt_ms=None,
+                link="loopback",
+                label="",
+                work_dir=td,
+                keep_workdir=False,
+                out=target,
+                no_write=True,
+                master_only=False,
+                expect_workers=None,
+                control_listen=None,
+                secret_file=None,
+            )
+            fake_parsed = {
+                "duration_s": 60.0,
+                "fault_scale": 1.0,
+                "load_scale": 1.0,
+                "sample_interval_s": 5.0,
+                "probe_interval_s": 6.0,
+                "workers": 1,
+                "slots": 1,
+                "max_queue_size": 100,
+                "blob_store_mb": 256,
+                "blob_cache_mb": 128,
+                "master_only": False,
+                "link": "loopback",
+                "expect_workers": [],
+            }
+            fake_meta = {
+                "started": datetime.datetime(2027, 1, 2, tzinfo=datetime.timezone.utc),
+                "git": {},
+                "version": "0.5.1",
+                "hw": {},
+                "os_facts": {},
+                "av_realtime": False,
+                "loopback_rtt_ms": 0.1,
+            }
+            with (
+                mock.patch.object(endurance, "validate_soak_args", return_value=fake_parsed),
+                mock.patch.object(endurance, "_prepare_work_root", return_value=(td, {"ok": True})),
+                mock.patch.object(endurance, "_collect_env_metadata", return_value=fake_meta),
+                mock.patch.object(endurance, "run_soak", return_value=fake_soak_res),
+                mock.patch.object(endurance, "_save_or_print_record", return_value=False),
+            ):
+                rc = endurance.cmd_soak(fake_args)
+            self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

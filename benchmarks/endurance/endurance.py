@@ -28,6 +28,7 @@ import ctypes
 import datetime
 import getpass
 import hashlib
+import ipaddress
 import json
 import math
 import ntpath
@@ -79,13 +80,24 @@ UPLOAD_RE = re.compile(
 EXEC_TIME_RE = re.compile(r"Execution Time:\s*(\d+)ms")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
-_DRIVE_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'<>|,;\)\]]+")
+_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[/\\][^\s\"'<>|,;\)\]]+")
 _USER_UNIX_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s\"'<>|,;\)\]]+(?:/[^\s\"'<>|,;\)\]]*)*")
 _IPV4_PORT_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})(:\d+)?\b")
 _P2P_TICKET_JSON_RE = re.compile(r'\{"id":"[0-9a-f]{32,128}","addrs":\[[^\n]*?\]\}')
-_BRACKET_IPV6_RE = re.compile(r"\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\](?::\d+)?")
+_BRACKET_IPV6_RE = re.compile(
+    r"\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:%[A-Za-z0-9_.-]+)?\](?::\d+)?"
+)
+_BARE_IPV6_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_:.])(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:\.\d{1,3}){0,3}(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:.])"
+)
+_MDNS_LOCAL_HOST_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+local(:\d+)?(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
 _BEARER_TOKEN_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
-_OXS_TOKEN_RE = re.compile(r"\boxs1-(?:invite:)?[A-Za-z0-9_.-]{16,}")
+_OXS_TOKEN_RE = re.compile(r"\boxs1-(?:invite:)?[A-Za-z0-9_.-]{16,}", re.IGNORECASE)
+_API_KEY_HEADER_RE = re.compile(r"\b(X-API-Key\s*[:=]\s*)([^\s\"'<>|,;\)\]]+)", re.IGNORECASE)
+_QUERY_TOKEN_RE = re.compile(r"([?&]token=)([^&\s\"'<>|,;\)\]]+)", re.IGNORECASE)
 
 _SAFE_ENV_STRIP_EXACT = {
     "OXIDESWARM_SECRET",
@@ -1574,35 +1586,77 @@ def result_path(
     return path
 
 
-def _sensitive_tokens(extra_secrets: Iterable[str] = ()) -> List[str]:
-    tokens: List[str] = []
-    for cand in (
+def _sensitive_tokens_categorized(extra_secrets: Iterable[str] = ()) -> Tuple[List[str], List[str]]:
+    """Return `(separator_tolerant_tokens, strict_tokens)` for masking and privacy scans.
+
+    Hostnames, paths, and caller-supplied secrets match even when bordered by `-` or `_`
+    (e.g. `worker-DESKTOP-3EPV830`, `DESKTOP-3EPV830_0`). Very short usernames (<= 4 chars)
+    keep `-`/`_` boundaries so common words like `run` or `dev` do not hit JSON field names.
+    """
+    tolerant: List[str] = []
+    strict: List[str] = []
+
+    def _add_path_variants(raw_path: str) -> None:
+        if not raw_path:
+            return
+        variants = [raw_path]
+        try:
+            rp = os.path.realpath(raw_path)
+            if rp and rp != raw_path:
+                variants.append(rp)
+        except OSError:
+            pass
+        for v in variants:
+            tolerant.append(v)
+            tolerant.append(v.replace("\\", "/"))
+            tolerant.append(v.replace("/", "\\"))
+
+    for host in (
         socket.gethostname(),
         platform.node(),
         os.environ.get("COMPUTERNAME", ""),
         os.environ.get("HOSTNAME", ""),
-        os.environ.get("USERNAME", ""),
-        os.environ.get("USER", ""),
-        REPO,
-        os.path.expanduser("~"),
     ):
-        if cand:
-            tokens.append(cand)
-            if "." in cand and not cand.replace(".", "").isdigit():
-                tokens.append(cand.split(".", 1)[0])
+        if host:
+            tolerant.append(host)
+            if "." in host and not host.replace(".", "").isdigit():
+                tolerant.append(host.split(".", 1)[0])
+
+    user_cands = [os.environ.get("USERNAME", ""), os.environ.get("USER", "")]
     try:
-        user = getpass.getuser()
-        if user:
-            tokens.append(user)
+        user_cands.append(getpass.getuser())
     except Exception:
         pass
+    for u in user_cands:
+        if u:
+            strict.append(u)
+
+    _add_path_variants(REPO)
+    _add_path_variants(os.path.expanduser("~"))
+
     for item in extra_secrets:
-        if item:
-            tokens.append(str(item))
-            tokens.append(str(item).replace("\\", "/"))
-            tokens.append(str(item).replace("/", "\\"))
-    dedup = {t for t in tokens if len(t.strip()) >= 3}
-    return sorted(dedup, key=len, reverse=True)
+        if not item:
+            continue
+        s = str(item)
+        tolerant.append(s)
+        tolerant.append(s.replace("\\", "/"))
+        tolerant.append(s.replace("/", "\\"))
+        if os.path.exists(s):
+            _add_path_variants(s)
+
+    tol_dedup = sorted({t for t in tolerant if len(t.strip()) >= 3}, key=len, reverse=True)
+    tol_lower = {t.lower() for t in tol_dedup}
+    strict_dedup = sorted(
+        {t for t in strict if len(t.strip()) >= 3 and t.lower() not in tol_lower},
+        key=len,
+        reverse=True,
+    )
+    return tol_dedup, strict_dedup
+
+
+def _sensitive_tokens(extra_secrets: Iterable[str] = ()) -> List[str]:
+    tol, strict = _sensitive_tokens_categorized(extra_secrets)
+    return sorted(set(tol) | set(strict), key=len, reverse=True)
 
 
 def _replace_non_loopback_ipv4(m: re.Match) -> str:
@@ -1621,24 +1675,56 @@ def _replace_non_loopback_ipv4(m: re.Match) -> str:
     return "<ip>" + (":<port>" if port else "")
 
 
+def _is_non_loopback_ipv6(raw: str) -> bool:
+    """Return True if `raw` (with optional brackets, `:port`, or `%scope`) is a non-loopback IPv6."""
+    text = raw.strip()
+    if text.startswith("["):
+        end = text.find("]")
+        if end < 0:
+            return False
+        text = text[1:end]
+    base = text.split("%", 1)[0]
+    if ":" not in base:
+        return False
+    try:
+        addr = ipaddress.IPv6Address(base)
+    except ValueError:
+        return False
+    return not (addr.is_loopback or addr.is_unspecified)
+
+
 def _replace_non_loopback_ipv6(m: re.Match) -> str:
     txt = m.group(0)
-    if txt.startswith("[::1]"):
+    if not _is_non_loopback_ipv6(txt):
         return txt
     return "<ipv6>"
 
 
-def _whole_token_pattern(token: str) -> re.Pattern:
-    """Compile a case-insensitive whole-token matcher so short tokens do not hit substrings."""
+def _replace_mdns_local_host(m: re.Match) -> str:
+    port = m.group(1) or ""
+    return "<host>" + (":<port>" if port else "")
+
+
+def _whole_token_pattern(token: str, *, allow_separator_neighbors: bool = False) -> re.Pattern:
+    """Compile a case-insensitive boundary matcher so short tokens do not hit substrings."""
     escaped = re.escape(token.strip())
+    if allow_separator_neighbors:
+        return re.compile(r"(?<![A-Za-z0-9])" + escaped + r"(?![A-Za-z0-9])", re.IGNORECASE)
     return re.compile(r"(?<![A-Za-z0-9_-])" + escaped + r"(?![A-Za-z0-9_-])", re.IGNORECASE)
+
+
+def _compile_token_patterns(extra_secrets: Iterable[str] = ()) -> List[re.Pattern]:
+    tol, strict = _sensitive_tokens_categorized(extra_secrets)
+    pats = [_whole_token_pattern(tok, allow_separator_neighbors=True) for tok in tol]
+    pats.extend(_whole_token_pattern(tok, allow_separator_neighbors=False) for tok in strict)
+    return pats
 
 
 def _compile_redactor(
     extra_secrets: Iterable[str] = (),
 ) -> Tuple[List[re.Pattern], Callable[[str], str]]:
     """Build a reusable line redactor sharing the exact masking rules of `redact_text`."""
-    patterns = [_whole_token_pattern(tok) for tok in _sensitive_tokens(extra_secrets)]
+    patterns = _compile_token_patterns(extra_secrets)
 
     def _mask(text: str) -> str:
         if not text:
@@ -1647,7 +1733,11 @@ def _compile_redactor(
         out = _P2P_TICKET_JSON_RE.sub("<p2p-ticket>", out)
         out = _BEARER_TOKEN_RE.sub("Bearer <redacted>", out)
         out = _OXS_TOKEN_RE.sub("<redacted-token>", out)
+        out = _API_KEY_HEADER_RE.sub(r"\1<redacted>", out)
+        out = _QUERY_TOKEN_RE.sub(r"\1<redacted>", out)
         out = _BRACKET_IPV6_RE.sub(_replace_non_loopback_ipv6, out)
+        out = _BARE_IPV6_CANDIDATE_RE.sub(_replace_non_loopback_ipv6, out)
+        out = _MDNS_LOCAL_HOST_RE.sub(_replace_mdns_local_host, out)
         out = _DRIVE_PATH_RE.sub("<path>", out)
         out = _USER_UNIX_PATH_RE.sub("<path>", out)
         for pat in patterns:
@@ -1670,12 +1760,14 @@ def write_masked_master_logs(
     result_file_path: str,
     log_sources: Iterable[Tuple[str, str]],
     forbidden: Iterable[str] = (),
+    quarantined_out: Optional[List[str]] = None,
 ) -> List[str]:
     """Copy master log files beside `result_file_path` with addresses and secrets masked (TEST-139).
 
     Streams line-by-line so large soak logs do not accumulate in memory. Every written line is
     verified against `_scan_string_privacy`; if any hit survives masking, that file is written to
-    a `.quarantine.log` sibling instead so an unmasked log never sits beside a clean result.
+    a `.quarantine.log` sibling, appended to `quarantined_out` (if provided), and excluded from
+    the returned clean log list so an unmasked log never sits in `kept_master_logs`.
     """
     patterns, mask = _compile_redactor(forbidden)
     stem, _ext = os.path.splitext(os.path.abspath(result_file_path))
@@ -1713,7 +1805,8 @@ def write_masked_master_logs(
                     file=sys.stderr,
                     flush=True,
                 )
-                written.append(qpath)
+                if quarantined_out is not None:
+                    quarantined_out.append(qpath)
             else:
                 os.replace(tmp_path, dest_path)
                 written.append(dest_path)
@@ -1785,18 +1878,41 @@ def _scan_string_privacy(
     lower = value.lower()
     if _P2P_TICKET_JSON_RE.search(value):
         hits.append({"field": field_path, "reason": "matched P2P ticket"})
-    for m6 in _BRACKET_IPV6_RE.finditer(value):
-        if not m6.group(0).startswith("[::1]"):
-            hits.append({"field": field_path, "reason": "matched non-loopback IPv6 address"})
+    if _BEARER_TOKEN_RE.search(value):
+        hits.append({"field": field_path, "reason": "matched Bearer credential"})
+    if _OXS_TOKEN_RE.search(value):
+        hits.append({"field": field_path, "reason": "matched oxs1 token"})
+    for m_key in _API_KEY_HEADER_RE.finditer(value):
+        if m_key.group(2) != "<redacted>":
+            hits.append({"field": field_path, "reason": "matched X-API-Key credential"})
             break
+    for m_tok in _QUERY_TOKEN_RE.finditer(value):
+        if m_tok.group(2) != "<redacted>":
+            hits.append({"field": field_path, "reason": "matched query token parameter"})
+            break
+    found_ipv6 = False
+    for m6 in _BRACKET_IPV6_RE.finditer(value):
+        if _is_non_loopback_ipv6(m6.group(0)):
+            hits.append({"field": field_path, "reason": "matched non-loopback IPv6 address"})
+            found_ipv6 = True
+            break
+    if not found_ipv6:
+        for m6 in _BARE_IPV6_CANDIDATE_RE.finditer(value):
+            if _is_non_loopback_ipv6(m6.group(0)):
+                hits.append({"field": field_path, "reason": "matched non-loopback IPv6 address"})
+                break
+    if _MDNS_LOCAL_HOST_RE.search(value):
+        hits.append({"field": field_path, "reason": "matched .local hostname"})
     for pat in token_patterns:
         if pat.search(value):
             hits.append({"field": field_path, "reason": "matched local host/user/path token"})
             break
-    if re.search(r"[a-z]:[/\\]{1,2}(?:users|documents and settings)[/\\]", lower) or re.search(
-        r"/(?:users|home)/[a-z0-9_.-]+", lower
+    if (
+        _DRIVE_PATH_RE.search(value)
+        or re.search(r"[a-z]:[/\\]{1,2}(?:users|documents and settings)[/\\]", lower)
+        or re.search(r"/(?:users|home)/[a-z0-9_.-]+", lower)
     ):
-        hits.append({"field": field_path, "reason": "matched user home path"})
+        hits.append({"field": field_path, "reason": "matched local drive/user path"})
     for m in _IPV4_PORT_RE.finditer(value):
         ip = m.group(1)
         if ip in ("127.0.0.1", "0.0.0.0"):
@@ -1822,7 +1938,7 @@ def find_privacy_hits(
     _patterns: Optional[List[re.Pattern]] = None,
 ) -> List[Dict[str, str]]:
     """Inspect serialized JSON string values for private tokens, home paths, or non-loopback IPs."""
-    pats = _patterns if _patterns is not None else [_whole_token_pattern(t) for t in _sensitive_tokens(forbidden)]
+    pats = _patterns if _patterns is not None else _compile_token_patterns(forbidden)
     hits: List[Dict[str, str]] = []
     if isinstance(obj, dict):
         for k, v in obj.items():
@@ -1840,7 +1956,7 @@ def assert_record_private(record_text: str, forbidden: Iterable[str] = ()) -> No
     try:
         parsed = json.loads(record_text)
     except ValueError:
-        pats = [_whole_token_pattern(t) for t in _sensitive_tokens(forbidden)]
+        pats = _compile_token_patterns(forbidden)
         hits = _scan_string_privacy(record_text, "$", pats)
     else:
         hits = find_privacy_hits(parsed, forbidden=forbidden)
@@ -5974,6 +6090,7 @@ def run_soak(
     leftover_trees: List[Dict[str, Any]] = []
     remote_workers_meta: List[Dict[str, Any]] = []
     kept_master_logs: List[str] = []
+    quarantined_master_logs: List[str] = []
     run_error: Optional[str] = None
     started = False
     aborted_base = False
@@ -6189,13 +6306,18 @@ def run_soak(
         if not pass_eval["all_passed"] and failure_log_base_path:
             log_paths_fn = getattr(cluster, "master_log_paths", None)
             if callable(log_paths_fn):
-                forbidden_for_logs = [work_root] + list(getattr(cluster, "forbidden_secrets", ()) or ())
+                forbidden_for_logs = [work_root, os.path.realpath(work_root)] + list(
+                    getattr(cluster, "forbidden_secrets", ()) or ()
+                )
+                quarantined_paths: List[str] = []
                 written_logs = write_masked_master_logs(
                     failure_log_base_path,
                     log_paths_fn(),
                     forbidden=forbidden_for_logs,
+                    quarantined_out=quarantined_paths,
                 )
                 kept_master_logs = [os.path.basename(p) for p in written_logs]
+                quarantined_master_logs = [os.path.basename(p) for p in quarantined_paths]
     finally:
         if not getattr(args, "keep_workdir", False):
             shutil.rmtree(sc_dir, ignore_errors=True)
@@ -6219,6 +6341,8 @@ def run_soak(
     }
     if kept_master_logs:
         res_out["kept_master_logs"] = kept_master_logs
+    if quarantined_master_logs:
+        res_out["quarantined_master_logs"] = quarantined_master_logs
     if remote_workers_meta:
         res_out["remote_workers"] = remote_workers_meta
     if remote_errors:
@@ -6480,7 +6604,7 @@ def cmd_soak(args: argparse.Namespace) -> int:
     )
     for cname, cval in soak_res["pass_checks"].items():
         print("  %-20s %s" % (cname, "PASS" if cval.get("passed") else "FAIL"), flush=True)
-    if quarantined:
+    if quarantined or bool(soak_res.get("quarantined_master_logs")):
         return 2
     return 0 if record["all_passed"] else 1
 
