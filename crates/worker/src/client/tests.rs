@@ -7061,3 +7061,80 @@ fn sched6_reconnect_dial_delay_caps_at_one_second_while_resume_window_open() {
         "closed resume window attempt 5 must stay within 10s + 20% jitter, got {fifth:?}"
     );
 }
+
+#[test]
+fn p13f_prepare_takeover_uses_live_tcp_peer_for_second_move_and_master_auto() {
+    use rusty_grid_core::noise_auth::RedactedBytes32;
+    use rusty_grid_core::protocol::ProtocolCapabilities;
+    use std::sync::{Arc, Mutex};
+
+    let captured: Arc<Mutex<Vec<crate::TakeoverDirective>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    let make_worker = |startup_master_addr: &str| {
+        let cap = Arc::clone(&cap_clone);
+        let cfg = WorkerConfig::new(startup_master_addr)
+            .with_standby_master(true)
+            .with_standby_takeover_callback(crate::StandbyTakeoverCallback(Arc::new(move |d| {
+                cap.lock().unwrap().push(d);
+            })));
+        let worker = WorkerClient::new(cfg);
+        worker.session_is_v3_member.store(true, Ordering::Release);
+        worker.negotiated_features.store(
+            (ProtocolCapabilities::all_supported() | ProtocolCapabilities::STANDBY_MASTER).bits(),
+            Ordering::Release,
+        );
+        worker
+    };
+
+    // 1. `--master auto`: live TCP peer IP is used instead of the literal word "auto".
+    let w_auto = make_worker("auto");
+    *w_auto.live_master_tcp_peer.write().unwrap() = Some("127.0.0.1:18111".parse().unwrap());
+    w_auto.handle_prepare_takeover(
+        RedactedBytes32([0x11; 32]),
+        19222,
+        1,
+        Some(":18111".into()),
+        None,
+    );
+    {
+        let items = captured.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].giver_data_addr, "127.0.0.1:19222");
+        assert_eq!(
+            items[0].old_master_probe_addr.as_deref(),
+            Some("127.0.0.1:18111")
+        );
+    }
+
+    // 2. Second move while running: startup config still holds old master M (198.51.100.1:8088),
+    //    but live TCP session is connected to master A (198.51.100.2:18222) -> must dial A.
+    let w_second = make_worker("198.51.100.1:8088");
+    *w_second.live_master_tcp_peer.write().unwrap() = Some("198.51.100.2:18222".parse().unwrap());
+    w_second.handle_prepare_takeover(
+        RedactedBytes32([0x22; 32]),
+        19333,
+        2,
+        Some(":18222".into()),
+        Some("198.51.100.1:19333".into()),
+    );
+    {
+        let items = captured.lock().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].giver_data_addr, "198.51.100.2:19333");
+        assert_eq!(
+            items[1].old_master_probe_addr.as_deref(),
+            Some("198.51.100.2:18222")
+        );
+    }
+
+    // 3. P2P / no direct TCP peer: refused and callback not invoked.
+    *w_second.live_master_tcp_peer.write().unwrap() = None;
+    w_second.handle_prepare_takeover(
+        RedactedBytes32([0x33; 32]),
+        19444,
+        3,
+        Some(":18222".into()),
+        None,
+    );
+    assert_eq!(captured.lock().unwrap().len(), 2);
+}

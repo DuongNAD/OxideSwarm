@@ -134,7 +134,20 @@ async fn spawn_cli_handover_give(req: GiveLaunchRequest) -> Result<SpawnedGiver,
         // Detached from the master's console Ctrl-C / job signals so a clean master stop does not
         // interrupt the detached handover helper.
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let mut flags = CREATE_NEW_PROCESS_GROUP;
+        if rusty_grid_core::capabilities::current_process_standby_job_policy()
+            == rusty_grid_core::capabilities::StandbyJobPolicy::AllowedWithBreakaway
+        {
+            flags |= CREATE_BREAKAWAY_FROM_JOB;
+        }
+        cmd.creation_flags(flags);
+    }
+    #[cfg(unix)]
+    {
+        // Isolate `handover give` in its own process group so stopping the master (Ctrl-C / launchd)
+        // does not terminate the detached handover helper while it completes steps 4-7.
+        cmd.process_group(0);
     }
 
     let mut child = cmd
@@ -268,7 +281,7 @@ async fn forward_giver_process(
         tokio::select! {
             _ = wait_explicit_cancel(&mut cancel_opt) => {
                 let _ = child.kill().await;
-                let _ = done_tx.send(Err("handover cancelled before target accepted".into()));
+                let _ = done_tx.send(Err("handover cancelled before PrepareTakeover was queued".into()));
                 return;
             }
             line = reader.next_line() => {
@@ -404,7 +417,9 @@ impl RemoteHandoverCoordinator {
         let mut active_guard = self.active.lock().await;
         let now = Instant::now();
         if let Some(ref existing) = *active_guard {
-            if !existing.confirmed && existing.expires_at <= now {
+            if !existing.confirmed
+                && (existing.expires_at <= now || existing.creator_pubkey == creator_pubkey)
+            {
                 *active_guard = None;
             } else {
                 return Err(
@@ -463,16 +478,17 @@ impl RemoteHandoverCoordinator {
     }
 
     /// Handles `ClientMessage::ConfirmHandover { plan_id }` for an already-authorized owner or
-    /// master-host caller, streaming `ClientResponse::HandoverProgress` until master shutdown or
-    /// pre-commit error.
+    /// master-host caller, spawning a supervisor task that owns the active plan and streaming
+    /// `ClientResponse::HandoverProgress` until master shutdown, pre-commit error, or client
+    /// disconnect.
     pub async fn confirm_and_run<S: AsyncRead + AsyncWrite + Unpin + Send>(
-        &self,
+        self: &Arc<Self>,
         transport: &mut MessageTransport<S>,
         caller_pubkey: PublicKey,
         plan_id: &str,
         registry: &WorkerRegistry,
         members: &MemberStore,
-        mut shutdown_rx: watch::Receiver<bool>,
+        shutdown_rx: watch::Receiver<bool>,
     ) -> GridResult<()> {
         let confirmed = match self
             .claim_confirmed_plan(caller_pubkey, plan_id, registry, members)
@@ -485,20 +501,54 @@ impl RemoteHandoverCoordinator {
             }
         };
 
-        send_client_response(
-            transport,
-            &ClientResponse::HandoverProgress {
-                step: "starting".into(),
-            },
-        )
-        .await?;
+        // The active plan belongs to the background supervisor task, not to this client
+        // connection: even if the phone disconnects immediately after ConfirmHandover (or before
+        // `"starting"` is written), the supervisor still runs `handover give` and clears the
+        // active plan on every pre-shutdown exit path.
+        let (client_tx, mut client_rx) = mpsc::channel::<ClientResponse>(64);
+        let coord = Arc::clone(self);
+        let plan_id_owned = plan_id.to_string();
+        let reg = registry.clone();
+        tokio::spawn(async move {
+            coord
+                .run_confirmed_handover_supervisor(
+                    plan_id_owned,
+                    confirmed,
+                    reg,
+                    shutdown_rx,
+                    client_tx,
+                )
+                .await;
+        });
+
+        while let Some(resp) = client_rx.recv().await {
+            if send_client_response(transport, &resp).await.is_err() {
+                // Client disconnected after confirming: supervisor continues independently and
+                // clears the active plan on any pre-shutdown failure.
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_confirmed_handover_supervisor(
+        self: Arc<Self>,
+        plan_id: String,
+        confirmed: ConfirmedPlan,
+        registry: WorkerRegistry,
+        mut shutdown_rx: watch::Receiver<bool>,
+        client_tx: mpsc::Sender<ClientResponse>,
+    ) {
+        let _ = client_tx.try_send(ClientResponse::HandoverProgress {
+            step: "starting".into(),
+        });
 
         let secret_bytes = match random_bytes::<32>() {
             Ok(b) => RedactedBytes32(b),
             Err(message) => {
-                self.clear_active_plan(plan_id).await;
-                send_client_response(transport, &ClientResponse::Error { message }).await?;
-                return Ok(());
+                self.clear_active_plan(&plan_id).await;
+                let _ = client_tx.try_send(ClientResponse::Error { message });
+                return;
             }
         };
 
@@ -515,9 +565,9 @@ impl RemoteHandoverCoordinator {
         let mut spawned = match self.launcher.spawn_giver(launch_req).await {
             Ok(s) => s,
             Err(message) => {
-                self.clear_active_plan(plan_id).await;
-                send_client_response(transport, &ClientResponse::Error { message }).await?;
-                return Ok(());
+                self.clear_active_plan(&plan_id).await;
+                let _ = client_tx.try_send(ClientResponse::Error { message });
+                return;
             }
         };
 
@@ -542,17 +592,13 @@ impl RemoteHandoverCoordinator {
             if let Some(cancel_tx) = spawned.cancel_tx.take() {
                 let _ = cancel_tx.send(());
             }
-            self.clear_active_plan(plan_id).await;
-            send_client_response(
-                transport,
-                &ClientResponse::Error {
-                    message: format!("failed to notify target standby worker: {e}"),
-                },
-            )
-            .await?;
-            return Ok(());
+            self.clear_active_plan(&plan_id).await;
+            let _ = client_tx.try_send(ClientResponse::Error {
+                message: format!("failed to notify target standby worker: {e}"),
+            });
+            return;
         }
-        // Target accepted PrepareTakeover on its member control lane: disarm cancel_tx so
+        // Queued PrepareTakeover on the target worker's member control lane: disarm cancel_tx so
         // `handover give` survives master shutdown at step 4.
         let _disarm_cancel = spawned.cancel_tx.take();
         info!(
@@ -560,19 +606,15 @@ impl RemoteHandoverCoordinator {
             target_worker = %confirmed.target_worker_id,
             data_port = spawned.data_port,
             next_epoch = confirmed.next_epoch,
-            "Dispatched PrepareTakeover to standby worker"
+            "Queued PrepareTakeover for target standby worker"
         );
 
-        send_client_response(
-            transport,
-            &ClientResponse::HandoverProgress {
-                step: "notified-target".into(),
-            },
-        )
-        .await?;
+        let _ = client_tx.try_send(ClientResponse::HandoverProgress {
+            step: "notified-target".into(),
+        });
 
-        self.stream_giver_progress(transport, plan_id, spawned, &mut shutdown_rx)
-            .await
+        self.supervise_giver_progress(&plan_id, spawned, &mut shutdown_rx, &client_tx)
+            .await;
     }
 
     async fn claim_confirmed_plan(
@@ -644,93 +686,77 @@ impl RemoteHandoverCoordinator {
         }
     }
 
-    async fn stream_giver_progress<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    async fn supervise_giver_progress(
         &self,
-        transport: &mut MessageTransport<S>,
         plan_id: &str,
         mut spawned: SpawnedGiver,
         shutdown_rx: &mut watch::Receiver<bool>,
-    ) -> GridResult<()> {
+        client_tx: &mpsc::Sender<ClientResponse>,
+    ) {
         let mut done_rx = spawned.done_rx;
         loop {
             if *shutdown_rx.borrow() {
-                let _ = send_client_response(
-                    transport,
-                    &ClientResponse::HandoverProgress {
-                        step: "stopping-old-master".into(),
-                    },
-                )
-                .await;
-                return Ok(());
+                let _ = client_tx.try_send(ClientResponse::HandoverProgress {
+                    step: "stopping-old-master".into(),
+                });
+                return;
             }
             tokio::select! {
                 biased;
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
-                        let _ = send_client_response(
-                            transport,
-                            &ClientResponse::HandoverProgress {
-                                step: "stopping-old-master".into(),
-                            },
-                        )
-                        .await;
-                        return Ok(());
+                        let _ = client_tx.try_send(ClientResponse::HandoverProgress {
+                            step: "stopping-old-master".into(),
+                        });
+                        return;
                     }
                 }
                 maybe_step = spawned.progress_rx.recv() => {
                     match maybe_step {
                         Some(step) => {
-                            if send_client_response(
-                                transport,
-                                &ClientResponse::HandoverProgress { step },
-                            )
-                            .await
-                            .is_err()
-                            {
-                                // Client disconnected after confirming: handover continues cleanly.
-                                return Ok(());
-                            }
+                            let _ = client_tx.try_send(ClientResponse::HandoverProgress { step });
                         }
                         None => {
-                            // Progress channel closed; fall through to final exit status.
-                            match done_rx.await {
-                                Ok(Ok(())) => return Ok(()),
-                                Ok(Err(message)) => {
-                                    self.clear_active_plan(plan_id).await;
-                                    let _ = send_client_response(
-                                        transport,
-                                        &ClientResponse::Error { message },
-                                    )
-                                    .await;
-                                    return Ok(());
-                                }
-                                Err(_) => {
-                                    self.clear_active_plan(plan_id).await;
-                                    return Ok(());
-                                }
-                            }
+                            self.finish_supervised_giver(
+                                plan_id,
+                                done_rx.await,
+                                shutdown_rx,
+                                client_tx,
+                            )
+                            .await;
+                            return;
                         }
                     }
                 }
                 done = &mut done_rx => {
-                    match done {
-                        Ok(Ok(())) => return Ok(()),
-                        Ok(Err(message)) => {
-                            warn!(plan_id = %plan_id, error = %message, "Remote handover aborted before shutdown");
-                            self.clear_active_plan(plan_id).await;
-                            let _ = send_client_response(
-                                transport,
-                                &ClientResponse::Error { message },
-                            )
-                            .await;
-                            return Ok(());
-                        }
-                        Err(_) => {
-                            self.clear_active_plan(plan_id).await;
-                            return Ok(());
-                        }
-                    }
+                    self.finish_supervised_giver(plan_id, done, shutdown_rx, client_tx)
+                        .await;
+                    return;
                 }
+            }
+        }
+    }
+
+    async fn finish_supervised_giver(
+        &self,
+        plan_id: &str,
+        done: Result<Result<(), String>, oneshot::error::RecvError>,
+        shutdown_rx: &watch::Receiver<bool>,
+        client_tx: &mpsc::Sender<ClientResponse>,
+    ) {
+        match done {
+            Ok(Ok(())) => {
+                if !*shutdown_rx.borrow() {
+                    self.clear_active_plan(plan_id).await;
+                }
+            }
+            Ok(Err(message)) => {
+                warn!(plan_id = %plan_id, error = %message, "Remote handover aborted before shutdown");
+                self.clear_active_plan(plan_id).await;
+                let _ = client_tx.try_send(ClientResponse::Error { message });
+            }
+            Err(_) => {
+                self.clear_active_plan(plan_id).await;
             }
         }
     }
@@ -773,6 +799,9 @@ async fn validate_standby_target(
             "worker '{}' is not enabled as a standby master (start it with --standby-master and a member key)",
             info.capabilities.name
         ));
+    }
+    if registry.is_worker_p2p(&worker_id).await {
+        return Err("this worker is connected over P2P; a move needs a direct address".into());
     }
     let owner_member_id = registry
         .get_worker_owner_member_id(&worker_id)
@@ -1317,15 +1346,43 @@ mod tests {
             other => panic!("expected HandoverPlan, got: {other:?}"),
         };
 
-        // 6. Second concurrent plan -> refused while first is active!
-        c_owner
+        // 6. Another authorized key (`local-host`) is refused while owner's unconfirmed plan is
+        //    active; meanwhile, the SAME owner key replaces its own unconfirmed plan cleanly!
+        let mut c_local = connect_v3_client(addr, &local_host_kp, &master_pub).await;
+        c_local
             .send_msg(&ClientMessage::PlanHandover { worker_id: wid_iso })
             .await
             .unwrap();
         assert!(matches!(
-            c_owner.recv_msg::<ClientResponse>().await.unwrap(),
+            c_local.recv_msg::<ClientResponse>().await.unwrap(),
             Some(ClientResponse::Error { ref message }) if message.contains("already active")
         ));
+
+        c_owner
+            .send_msg(&ClientMessage::PlanHandover {
+                worker_id: wid_uniso,
+            })
+            .await
+            .unwrap();
+        let replaced_plan_id = match c_owner.recv_msg::<ClientResponse>().await.unwrap() {
+            Some(ClientResponse::HandoverPlan {
+                plan_id: new_id, ..
+            }) => {
+                assert_ne!(new_id, plan_id);
+                new_id
+            }
+            other => panic!("same owner key must replace its own unconfirmed plan, got: {other:?}"),
+        };
+        // Old superseded plan_id is no longer valid.
+        c_owner
+            .send_msg(&ClientMessage::ConfirmHandover { plan_id })
+            .await
+            .unwrap();
+        assert!(matches!(
+            c_owner.recv_msg::<ClientResponse>().await.unwrap(),
+            Some(ClientResponse::Error { ref message }) if message.contains("unknown handover plan")
+        ));
+        let plan_id = replaced_plan_id;
 
         // 7. Another admin (and even master's own local-host key!) cannot confirm owner's plan!
         c_admin
@@ -1338,7 +1395,6 @@ mod tests {
             c_admin.recv_msg::<ClientResponse>().await.unwrap(),
             Some(ClientResponse::Error { .. })
         ));
-        let mut c_local = connect_v3_client(addr, &local_host_kp, &master_pub).await;
         c_local
             .send_msg(&ClientMessage::ConfirmHandover {
                 plan_id: plan_id.clone(),
@@ -1498,6 +1554,292 @@ mod tests {
         assert!(matches!(
             c.recv_msg::<ClientResponse>().await.unwrap(),
             Some(ClientResponse::Error { ref message }) if message.contains("expired")
+        ));
+
+        let _ = handle.shutdown();
+    }
+
+    struct GatedFailLauncher {
+        data_port: u16,
+        gate: Arc<tokio::sync::Notify>,
+        fail_msg: String,
+    }
+
+    impl RemoteHandoverLauncher for GatedFailLauncher {
+        fn spawn_giver(
+            &self,
+            _req: GiveLaunchRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<SpawnedGiver, String>> + Send>> {
+            let port = self.data_port;
+            let gate = Arc::clone(&self.gate);
+            let fail_msg = self.fail_msg.clone();
+            Box::pin(async move {
+                let (ptx, prx) = mpsc::channel(16);
+                let (dtx, drx) = oneshot::channel();
+                tokio::spawn(async move {
+                    let _ = ptx.send("waiting-for-target".into()).await;
+                    gate.notified().await;
+                    drop(ptx);
+                    let _ = dtx.send(Err(fail_msg));
+                });
+                Ok(SpawnedGiver {
+                    data_port: port,
+                    progress_rx: prx,
+                    done_rx: drx,
+                    cancel_tx: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn p13f_client_disconnect_after_confirm_and_before_starting_clears_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("master-state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let master_kp = NodeKeypair::generate().unwrap();
+        let owner_kp = NodeKeypair::generate().unwrap();
+        let standby_kp = NodeKeypair::generate().unwrap();
+        let members = MemberStore::from_entries(vec![
+            MemberEntry::new(
+                "owner",
+                *owner_kp.public_key(),
+                vec![MemberRole::Admin, MemberRole::Client],
+            ),
+            MemberEntry::new(
+                "standby",
+                *standby_kp.public_key(),
+                vec![MemberRole::Worker],
+            ),
+        ]);
+        members.set_owner("owner").unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let coord = Arc::new(
+            RemoteHandoverCoordinator::new(Some(state_dir.clone()), None, None, 3).with_launcher(
+                Arc::new(GatedFailLauncher {
+                    data_port: 18_881,
+                    gate: Arc::clone(&gate),
+                    fail_msg: "simulated delayed target timeout".into(),
+                }),
+            ),
+        );
+        let mut cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_state_dir(&state_dir)
+            .with_auth_mode(AuthMode::Members)
+            .with_master_noise_key(master_kp.clone())
+            .with_members(members.clone());
+        cfg.remote_handover = Some(Arc::clone(&coord));
+        let handle = MasterServer::spawn(cfg).await.unwrap();
+        let addr = handle.server_addr();
+        let master_pub = *master_kp.public_key();
+
+        let wid = Uuid::new_v4();
+        let (mut w_standby, _) = register_v3_worker(
+            addr,
+            &standby_kp,
+            &master_pub,
+            wid,
+            "standby-disc",
+            true,
+            true,
+            PROTOCOL_VERSION_CURRENT,
+        )
+        .await;
+
+        // Case A: client closes socket immediately after sending ConfirmHandover, launcher fails later.
+        let mut c1 = connect_v3_client(addr, &owner_kp, &master_pub).await;
+        c1.send_msg(&ClientMessage::PlanHandover { worker_id: wid })
+            .await
+            .unwrap();
+        let plan_id_a = match c1.recv_msg::<ClientResponse>().await.unwrap() {
+            Some(ClientResponse::HandoverPlan { plan_id, .. }) => plan_id,
+            other => panic!("expected HandoverPlan, got: {other:?}"),
+        };
+        c1.send_msg(&ClientMessage::ConfirmHandover { plan_id: plan_id_a })
+            .await
+            .unwrap();
+        // Close confirming client immediately before launcher finishes!
+        drop(c1);
+
+        // Wait until supervisor queues PrepareTakeover to the standby worker.
+        let msg = tokio::time::timeout(
+            Duration::from_secs(3),
+            w_standby.recv_msg::<MasterMessage>(),
+        )
+        .await
+        .expect("PrepareTakeover timeout")
+        .unwrap();
+        assert!(matches!(msg, Some(MasterMessage::PrepareTakeover { .. })));
+
+        // While launcher is still running, a new plan is refused as active.
+        let mut c2 = connect_v3_client(addr, &owner_kp, &master_pub).await;
+        c2.send_msg(&ClientMessage::PlanHandover { worker_id: wid })
+            .await
+            .unwrap();
+        assert!(matches!(
+            c2.recv_msg::<ClientResponse>().await.unwrap(),
+            Some(ClientResponse::Error { ref message }) if message.contains("already active")
+        ));
+
+        // Now fail the launcher: supervisor clears the active plan even though c1 disconnected!
+        gate.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut accepted = false;
+        while Instant::now() < deadline {
+            c2.send_msg(&ClientMessage::PlanHandover { worker_id: wid })
+                .await
+                .unwrap();
+            match c2.recv_msg::<ClientResponse>().await.unwrap() {
+                Some(ClientResponse::HandoverPlan { .. }) => {
+                    accepted = true;
+                    break;
+                }
+                Some(ClientResponse::Error { .. }) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                other => panic!("unexpected reply: {other:?}"),
+            }
+        }
+        assert!(
+            accepted,
+            "new PlanHandover must succeed after detached launcher fails with closed client"
+        );
+
+        // Case B: client stream already closed BEFORE `"starting"` is written.
+        let plan_id_b = match coord
+            .create_plan(
+                *owner_kp.public_key(),
+                wid,
+                handle.registry(),
+                handle.queue(),
+                &members,
+            )
+            .await
+            .unwrap()
+        {
+            ClientResponse::HandoverPlan { plan_id, .. } => plan_id,
+            other => panic!("expected HandoverPlan, got: {other:?}"),
+        };
+        let (server_half, client_half) = tokio::io::duplex(64);
+        drop(client_half);
+        let mut broken_transport = MessageTransport::with_codec(server_half, WireCodec::Bincode);
+        let (_shut_tx, shut_rx) = watch::channel(false);
+        coord
+            .confirm_and_run(
+                &mut broken_transport,
+                *owner_kp.public_key(),
+                &plan_id_b,
+                handle.registry(),
+                &members,
+                shut_rx,
+            )
+            .await
+            .expect("closed client before starting must return Ok(())");
+
+        let msg_b = tokio::time::timeout(
+            Duration::from_secs(3),
+            w_standby.recv_msg::<MasterMessage>(),
+        )
+        .await
+        .expect("PrepareTakeover B timeout")
+        .unwrap();
+        assert!(matches!(msg_b, Some(MasterMessage::PrepareTakeover { .. })));
+
+        gate.notify_one();
+        let deadline_b = Instant::now() + Duration::from_secs(3);
+        let mut accepted_b = false;
+        while Instant::now() < deadline_b {
+            if coord
+                .create_plan(
+                    *owner_kp.public_key(),
+                    wid,
+                    handle.registry(),
+                    handle.queue(),
+                    &members,
+                )
+                .await
+                .is_ok()
+            {
+                accepted_b = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            accepted_b,
+            "new PlanHandover must succeed after client closed before starting and launcher failed"
+        );
+
+        let _ = handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn p13f_p2p_worker_refused_at_plan_handover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("master-state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let master_kp = NodeKeypair::generate().unwrap();
+        let owner_kp = NodeKeypair::generate().unwrap();
+        let standby_kp = NodeKeypair::generate().unwrap();
+        let members = MemberStore::from_entries(vec![
+            MemberEntry::new(
+                "owner",
+                *owner_kp.public_key(),
+                vec![MemberRole::Admin, MemberRole::Client],
+            ),
+            MemberEntry::new(
+                "standby-p2p",
+                *standby_kp.public_key(),
+                vec![MemberRole::Worker],
+            ),
+        ]);
+        members.set_owner("owner").unwrap();
+
+        let coord = Arc::new(RemoteHandoverCoordinator::new(
+            Some(state_dir.clone()),
+            None,
+            None,
+            3,
+        ));
+        let mut cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_state_dir(&state_dir)
+            .with_auth_mode(AuthMode::Members)
+            .with_master_noise_key(master_kp.clone())
+            .with_members(members);
+        cfg.remote_handover = Some(coord);
+        let handle = MasterServer::spawn(cfg).await.unwrap();
+        let addr = handle.server_addr();
+        let master_pub = *master_kp.public_key();
+
+        let wid = Uuid::new_v4();
+        let (_w, _) = register_v3_worker(
+            addr,
+            &standby_kp,
+            &master_pub,
+            wid,
+            "standby-p2p",
+            true,
+            true,
+            PROTOCOL_VERSION_CURRENT,
+        )
+        .await;
+        let session_id = handle.registry().get_worker(wid).await.unwrap().session_id;
+        handle
+            .registry()
+            .set_p2p_session(&wid, session_id, true)
+            .await;
+
+        let mut c = connect_v3_client(addr, &owner_kp, &master_pub).await;
+        c.send_msg(&ClientMessage::PlanHandover { worker_id: wid })
+            .await
+            .unwrap();
+        assert!(matches!(
+            c.recv_msg::<ClientResponse>().await.unwrap(),
+            Some(ClientResponse::Error { ref message })
+                if message == "this worker is connected over P2P; a move needs a direct address"
         ));
 
         let _ = handle.shutdown();

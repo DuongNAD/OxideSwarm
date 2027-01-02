@@ -766,6 +766,8 @@ async fn handle_subscribe_task_output<S: AsyncRead + AsyncWrite + Unpin + Send>(
             return Ok(Some(transport));
         }
     };
+    // Close the narrow race where a zero-chunk task became terminal between `get_task`
+    // and `subscribe`: re-check once after registering the live subscriber.
     if sub.rx.is_some() {
         match queue.get_task(&task_id).await {
             Some(latest) if latest.state.is_terminal() => {
@@ -780,6 +782,8 @@ async fn handle_subscribe_task_output<S: AsyncRead + AsyncWrite + Unpin + Send>(
         }
     }
 
+    // Transition this dedicated connection into streaming mode (design 0109 D3),
+    // sending `TaskOutputChunk*` -> `TaskOutputEnd` and then closing cleanly.
     const LIVE_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
     let (mut writer, mut reader) = transport.split();
     let mut dropped_bytes = sub.dropped_bytes;
@@ -827,6 +831,7 @@ async fn handle_subscribe_task_output<S: AsyncRead + AsyncWrite + Unpin + Send>(
                             }
                         }
                         peer_in = reader.recv_msg::<ClientMessage>() => {
+                            // Peer disconnected or sent unexpected frame on streaming conn.
                             let _ = peer_in;
                             break;
                         }

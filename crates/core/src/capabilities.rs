@@ -1463,6 +1463,85 @@ pub fn close_job_object(job: isize) {
     }
 }
 
+/// Result of inspecting the current process's Windows Job Object limits for detached child
+/// processes (`--standby-master` / `handover give`, design 0131 D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandbyJobPolicy {
+    /// Not constrained by a kill-on-close job (or non-Windows): detached children survive parent
+    /// exit without needing breakaway.
+    Allowed,
+    /// Inside a kill-on-close job that explicitly permits breakaway
+    /// (`JOB_OBJECT_LIMIT_BREAKAWAY_OK` or `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`): detached
+    /// children survive parent exit when spawned with `CREATE_BREAKAWAY_FROM_JOB`.
+    AllowedWithBreakaway,
+    /// Inside a kill-on-close job that forbids breakaway (for example `oxideswarm-tray`'s
+    /// supervisor job): closing the supervisor would terminate any promoted master, so
+    /// `--standby-master` must stay disabled.
+    BlockedKillOnJobClose,
+}
+
+/// Classifies Windows `JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags` into a [`StandbyJobPolicy`].
+#[cfg(any(windows, test))]
+pub(crate) fn classify_windows_job_limit_flags(in_job: bool, flags: u32) -> StandbyJobPolicy {
+    const KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const BREAKAWAY_OK: u32 = 0x0000_0800;
+    const SILENT_BREAKAWAY_OK: u32 = 0x0000_1000;
+    if !in_job || (flags & KILL_ON_JOB_CLOSE) == 0 {
+        return StandbyJobPolicy::Allowed;
+    }
+    if (flags & SILENT_BREAKAWAY_OK) != 0 {
+        StandbyJobPolicy::Allowed
+    } else if (flags & BREAKAWAY_OK) != 0 {
+        StandbyJobPolicy::AllowedWithBreakaway
+    } else {
+        StandbyJobPolicy::BlockedKillOnJobClose
+    }
+}
+
+/// Inspects the current process's immediate Windows Job Object limits to determine whether a
+/// detached child process can survive parent/supervisor termination (design 0131 D6).
+///
+/// Always returns [`StandbyJobPolicy::Allowed`] on non-Windows platforms.
+#[cfg(windows)]
+pub fn current_process_standby_job_policy() -> StandbyJobPolicy {
+    use windows_sys::Win32::System::JobObjects::{
+        IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: `GetCurrentProcess()` returns the current-process pseudo handle; `in_job` and
+    // `info` are initialized out-buffers sized to their exact Win32 types. Passing a null job
+    // handle to `QueryInformationJobObject` queries the immediate job of the calling process.
+    unsafe {
+        let mut in_job: i32 = 0;
+        if IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) == 0
+            || in_job == 0
+        {
+            return StandbyJobPolicy::Allowed;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        let mut ret_len: u32 = 0;
+        let ok = QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            &mut ret_len,
+        );
+        if ok == 0 {
+            return StandbyJobPolicy::Allowed;
+        }
+        classify_windows_job_limit_flags(true, info.BasicLimitInformation.LimitFlags)
+    }
+}
+
+/// Non-Windows counterpart of [`current_process_standby_job_policy`].
+#[cfg(not(windows))]
+pub fn current_process_standby_job_policy() -> StandbyJobPolicy {
+    StandbyJobPolicy::Allowed
+}
+
 #[cfg(windows)]
 struct ProbeJobGuard(Option<isize>);
 
@@ -4754,6 +4833,34 @@ Now drawing from 'AC Power'
         assert!(
             esc_err.contains("escapes the task sandbox"),
             "unexpected escape error: {esc_err}"
+        );
+    }
+
+    #[test]
+    fn standby_job_policy_classifies_windows_limit_flags() {
+        const KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+        const BREAKAWAY_OK: u32 = 0x0000_0800;
+        const SILENT_BREAKAWAY_OK: u32 = 0x0000_1000;
+
+        assert_eq!(
+            classify_windows_job_limit_flags(false, KILL_ON_JOB_CLOSE),
+            StandbyJobPolicy::Allowed
+        );
+        assert_eq!(
+            classify_windows_job_limit_flags(true, 0),
+            StandbyJobPolicy::Allowed
+        );
+        assert_eq!(
+            classify_windows_job_limit_flags(true, KILL_ON_JOB_CLOSE),
+            StandbyJobPolicy::BlockedKillOnJobClose
+        );
+        assert_eq!(
+            classify_windows_job_limit_flags(true, KILL_ON_JOB_CLOSE | BREAKAWAY_OK),
+            StandbyJobPolicy::AllowedWithBreakaway
+        );
+        assert_eq!(
+            classify_windows_job_limit_flags(true, KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK),
+            StandbyJobPolicy::Allowed
         );
     }
 }

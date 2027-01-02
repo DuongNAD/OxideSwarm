@@ -61,35 +61,6 @@ const PAUSE_ANNOUNCE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg(feature = "p2p")]
 const P2P_STALE_ERROR_AFTER: u32 = 3;
 
-/// Extracts the host component from a `host:port`, `[ipv6]:port`, or bare host string.
-fn extract_master_host(addr: &str) -> Option<String> {
-    let trimmed = addr.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
-        return Some(sa.ip().to_string());
-    }
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        return rest.split_once(']').map(|(host, _)| host.to_string());
-    }
-    if let Some((host, port)) = trimmed.rsplit_once(':') {
-        if !host.is_empty() && port.parse::<u16>().is_ok() {
-            return Some(host.to_string());
-        }
-    }
-    Some(trimmed.to_string())
-}
-
-/// Formats `host` and `port` into a valid `host:port` (bracketing IPv6 literals).
-fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 /// Resolves when shutdown was requested (the flag is `true`) or the sender was dropped.
 /// Cancel-safe, so it can sit in a `select!` next to any connect/handshake future.
 pub(super) async fn shutdown_requested(rx: &mut watch::Receiver<bool>) {
@@ -1161,6 +1132,9 @@ impl WorkerClient {
             let mut conn_guard = self.p2p_conn.write().await;
             *conn_guard = Some(conn.clone());
         }
+        if let Ok(mut peer) = self.live_master_tcp_peer.write() {
+            *peer = None;
+        }
 
         Ok((
             WorkerStreamMode::Multiplexed {
@@ -1268,12 +1242,15 @@ impl WorkerClient {
         if let Err(e) = rusty_grid_core::transport::configure_tcp_stream(&stream) {
             debug!(error = %e, "Could not apply TCP nodelay/keepalive options to the Master socket");
         }
-        let remote = stream
-            .peer_addr()
+        let peer_addr = stream.peer_addr().ok();
+        if let Ok(mut live_peer) = self.live_master_tcp_peer.write() {
+            *live_peer = peer_addr;
+        }
+        let remote = peer_addr
             .map(|a| a.to_string())
-            .unwrap_or_else(|_| target_addr.clone());
+            .unwrap_or_else(|| target_addr.clone());
 
-        if let Ok(peer) = stream.peer_addr() {
+        if let Some(peer) = peer_addr {
             let mut lock = self.master_beacon.write().await;
             if lock.is_none() {
                 let peer_ip = peer.ip();
@@ -1368,7 +1345,7 @@ impl WorkerClient {
         info!(master = %remote_desc, worker_id = %self.worker_id, "Connected to Master; initiating handshake");
 
         let clock = IoClock::new();
-        match stream_mode {
+        let res = match stream_mode {
             WorkerStreamMode::Single(stream) => {
                 if let Some(link_cfg) = self.config.simulated_link.clone() {
                     let wrapped = crate::sim::SimulatedLinkStream::wrap(stream, link_cfg);
@@ -1503,7 +1480,11 @@ impl WorkerClient {
                 self.run_session(session, heartbeat_interval, shutdown_rx, power_events_rx)
                     .await
             }
+        };
+        if let Ok(mut live_peer) = self.live_master_tcp_peer.write() {
+            *live_peer = None;
         }
+        res
     }
 
     pub(super) async fn run_single_stream_session<
@@ -1829,13 +1810,13 @@ impl WorkerClient {
     /// Enforces local `--standby-master` opt-in, active OXS-AUTH v3 member authentication (never
     /// secret-only), and negotiated `STANDBY_MASTER` capability before invoking the detached
     /// takeover launcher callback.
-    fn handle_prepare_takeover(
+    pub(super) fn handle_prepare_takeover(
         &self,
         handover_secret: rusty_grid_core::noise_auth::RedactedBytes32,
         data_port: u16,
         next_epoch: u64,
         old_master_probe_addr: Option<String>,
-        giver_data_addr: Option<String>,
+        _giver_data_addr: Option<String>,
     ) {
         if !self.config.standby_master {
             warn!(
@@ -1861,34 +1842,37 @@ impl WorkerClient {
             );
             return;
         }
-        let fallback_host = extract_master_host(&self.config.master_addr);
-        let resolved_data_addr = match giver_data_addr {
-            Some(addr) if !addr.trim().is_empty() => addr,
-            _ => match fallback_host.as_deref() {
-                Some(host) => format_host_port(host, data_port),
-                None => {
-                    warn!(
-                        worker_id = %self.worker_id,
-                        data_port,
-                        "Refusing PrepareTakeover: cannot determine giver host address"
-                    );
-                    return;
-                }
-            },
+        // Always derive the giver's host IP from the live TCP session's peer address (never from
+        // `self.config.master_addr`, which stays stale after an earlier move M -> A and holds
+        // `"auto"` under `--master auto`, design 0131 D6).
+        let Some(live_peer) = self.live_master_tcp_peer.read().ok().and_then(|g| *g) else {
+            warn!(
+                worker_id = %self.worker_id,
+                data_port,
+                "Refusing PrepareTakeover: live worker session has no direct TCP peer address"
+            );
+            return;
         };
-        let resolved_probe_addr = old_master_probe_addr.and_then(|raw| {
-            let trimmed = raw.trim();
-            if let Some(port_str) = trimmed.strip_prefix(':') {
-                let port: u16 = port_str.parse().ok()?;
-                fallback_host
-                    .as_deref()
-                    .map(|host| format_host_port(host, port))
-            } else if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
+        let live_peer_ip = live_peer.ip().to_canonical();
+        let resolved_data_addr = std::net::SocketAddr::new(live_peer_ip, data_port).to_string();
+        let resolved_probe_addr = match old_master_probe_addr {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if let Some(port_str) = trimmed.strip_prefix(':') {
+                    port_str
+                        .parse::<u16>()
+                        .ok()
+                        .map(|port| std::net::SocketAddr::new(live_peer_ip, port).to_string())
+                } else if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+                    Some(std::net::SocketAddr::new(live_peer_ip, sa.port()).to_string())
+                } else if trimmed.is_empty() {
+                    Some(std::net::SocketAddr::new(live_peer_ip, live_peer.port()).to_string())
+                } else {
+                    Some(trimmed.to_string())
+                }
             }
-        });
+            None => Some(std::net::SocketAddr::new(live_peer_ip, live_peer.port()).to_string()),
+        };
         let Some(ref callback) = self.config.standby_takeover_callback else {
             warn!(
                 worker_id = %self.worker_id,

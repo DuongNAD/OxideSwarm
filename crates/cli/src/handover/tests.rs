@@ -2489,3 +2489,99 @@ fn p13f_standby_reboot_recovery_guards_role_and_store_lock() {
         "must not start a second master while store.lock is held"
     );
 }
+
+#[tokio::test]
+async fn p13f_remote_taker_sends_abort_immediately_on_non_empty_state_dir() {
+    use super::give::run_give_with_preshared_secret;
+    use super::take::run_take_with_preshared_secret;
+
+    let fx = make_fixture();
+    // Pre-populate taker_state so local pre-flight check refuses without --replace.
+    create_private_dir(&fx.taker_state).unwrap();
+    fs::write(fx.taker_state.join("existing-file.txt"), b"occupying-dir").unwrap();
+
+    let expected_pk = *NodeKeypair::load_file(&fx.taker_node_key)
+        .unwrap()
+        .public_key();
+    let secret = ClusterSecret::generate().unwrap();
+    let (p_tx, p_rx) = tokio::sync::oneshot::channel::<u16>();
+    let mut p_tx = Some(p_tx);
+    let give_secret = secret.clone();
+    let secret_opts = SecretOpts::default();
+
+    let g = run_give_with_preshared_secret(
+        GiveOptions {
+            state_dir: fx.giver_state.clone(),
+            blob_dir: None,
+            p2p_key_file: Some(fx.giver_p2p_key.clone()),
+            node_key_path: Some(fx.giver_node_key.clone()),
+            secret_file_path: Some(fx.giver_secret_file.clone()),
+            config_path: None,
+            old_master_listen: None,
+            default_old_master_listen: None,
+            stop_timeout: Duration::from_secs(5),
+            control_accept_timeout: Duration::from_secs(10),
+            data_step_timeout: Duration::from_secs(30),
+            code_override: None,
+            bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            udp_port_override: Some(0),
+            post_commit_grace: Duration::ZERO,
+            fault: None,
+        },
+        give_secret,
+        expected_pk,
+        None,
+        &secret_opts,
+        |port| {
+            if let Some(tx) = p_tx.take() {
+                let _ = tx.send(port);
+            }
+        },
+        |_| {},
+        || {},
+    );
+    let t = async {
+        let port = p_rx.await.unwrap();
+        let giver_addr = format!("127.0.0.1:{port}");
+        run_take_with_preshared_secret(
+            &giver_addr,
+            &secret,
+            1,
+            None,
+            TakeOptions {
+                state_dir: fx.taker_state.clone(),
+                p2p_key_path: Some(fx.taker_p2p_key.clone()),
+                secret_file_path: Some(fx.taker_secret_file.clone()),
+                node_key_path: Some(fx.taker_node_key.clone()),
+                config_path: Some(fx.taker_config.clone()),
+                host: None,
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                advertise_addr: None,
+                replace: false,
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                free_disk_override: None,
+                commit_poll_timeout: Duration::from_millis(200),
+                commit_poll_interval: Duration::from_millis(50),
+                fault: None,
+            },
+        )
+        .await
+    };
+
+    let (rg, rt) = tokio::join!(g, t);
+    let give_err = rg.unwrap_err().to_string();
+    assert!(
+        give_err.contains("--replace") || give_err.contains("already exists"),
+        "giver must receive target's refusal reason immediately via DataMessage::Abort, got: {give_err}"
+    );
+    assert!(
+        !give_err.to_lowercase().contains("timed out"),
+        "giver must not time out waiting for refused target: {give_err}"
+    );
+    assert!(rt.is_err());
+    assert_eq!(
+        HandoverState::load(&fx.giver_state).unwrap().role,
+        HandoverRole::Active
+    );
+}

@@ -550,10 +550,53 @@ pub use win::{
     create_private_dir_all, create_private_new, current_user_sid, ensure_volume_keeps_permissions,
     inspect_dir_security_no_follow, is_handle_trusted_owner, is_path_trusted_owner_no_follow,
     open_acl_or_volume_message, open_acl_or_volume_message_for_aces,
-    open_dir_acl_or_volume_message_for_aces, read_dacl, sid_is_resolvable, volume_info,
-    warn_if_readable_by_others, write_private_replace, write_private_replace_durable,
+    open_dir_acl_or_volume_message_for_aces, open_private_append, read_dacl, sid_is_resolvable,
+    volume_info, warn_if_readable_by_others, write_private_replace, write_private_replace_durable,
     DirSecuritySnapshot, PrivateDirOutcome,
 };
+
+/// Opens (or creates) `path` for appending with owner-only permissions (`0600` inside a `0700`
+/// parent directory on Unix), refusing symbolic links.
+#[cfg(not(windows))]
+pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if std::fs::symlink_metadata(parent).is_ok_and(|m| crate::fs_safety::is_link_or_reparse(&m))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to follow symlinked log directory {}",
+                    parent.display()
+                ),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| crate::fs_safety::is_link_or_reparse(&m)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to follow symlinked log file {}", path.display()),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path)
+}
 
 /// Builds a process- and call-unique sibling temp path for atomic replacement in the same
 /// directory so concurrent writers in the same process never collide on NTFS.
@@ -611,11 +654,11 @@ mod win {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, GetFileInformationByHandle, GetVolumeInformationByHandleW,
-        MoveFileExW, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
-        READ_CONTROL,
+        MoveFileExW, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_APPEND_DATA,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -844,6 +887,55 @@ mod win {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 &sa,
                 CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a valid handle that this call owns; `File` closes it.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    /// Opens or creates `path` for atomic appending with the protected owner-only DACL of
+    /// [`create_private_new`], creating missing parent directories privately and refusing reparse
+    /// points.
+    pub fn open_private_append(path: &Path) -> io::Result<File> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if std::fs::symlink_metadata(parent)
+                .is_ok_and(|m| crate::fs_safety::is_link_or_reparse(&m))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to follow reparse-point log directory {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            create_private_dir_all(parent)?;
+        }
+        if std::fs::symlink_metadata(path).is_ok_and(|m| crate::fs_safety::is_link_or_reparse(&m)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to follow reparse-point log file {}",
+                    path.display()
+                ),
+            ));
+        }
+        let name = wide(path)?;
+        let sd = private_descriptor(false)?;
+        let sa = attributes(&sd);
+        // SAFETY: `name` is NUL-terminated and `sa` points at a live descriptor.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                FILE_APPEND_DATA | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &sa,
+                OPEN_ALWAYS,
                 FILE_ATTRIBUTE_NORMAL,
                 null_mut(),
             )

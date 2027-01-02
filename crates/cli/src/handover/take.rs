@@ -263,6 +263,9 @@ where
 /// `MasterMessage::PrepareTakeover` and piped on stdin (design 0131 D6).
 ///
 /// Reuses `run_taker_data_steps_on_channel` directly (no second handover implementation).
+/// Connects the encrypted data channel first so any local pre-flight refusal (non-empty state
+/// directory, config mismatch, staging failure) is sent back immediately via `DataMessage::Abort`
+/// instead of letting the giver wait out its 60 s accept timeout.
 pub(crate) async fn run_take_with_preshared_secret(
     giver_data_addr: &str,
     handover_secret: &ClusterSecret,
@@ -270,10 +273,6 @@ pub(crate) async fn run_take_with_preshared_secret(
     old_master_probe_addr: Option<&str>,
     opts: TakeOptions,
 ) -> GridResult<TakeOutcome> {
-    check_taker_target_state_dir(&opts.state_dir, opts.replace)?;
-    check_taker_config_state_dir(opts.config_path.as_deref(), &opts.state_dir, opts.replace)?;
-
-    let node_key = load_or_create_taker_node_key(opts.node_key_path.as_deref())?;
     let data_addr = tokio::net::lookup_host(giver_data_addr)
         .await
         .map_err(GridError::Io)?
@@ -296,6 +295,62 @@ pub(crate) async fn run_take_with_preshared_secret(
         return Err(GridError::ConnectionClosed);
     }
 
+    let (node_key, hello, incoming_dir) =
+        match prepare_remote_taker_preflight(&opts, local_data_ip, next_epoch) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                let _ = send_data_msg(
+                    &mut data_tx,
+                    &DataMessage::Abort {
+                        reason: err.to_string(),
+                    },
+                    HANDOVER_DATA_STEP_TIMEOUT,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+    if let Err(err) = send_data_msg(
+        &mut data_tx,
+        &DataMessage::RemoteTakerHello(Box::new(hello)),
+        HANDOVER_DATA_STEP_TIMEOUT,
+    )
+    .await
+    {
+        let _ = fs::remove_dir_all(&incoming_dir);
+        return Err(err);
+    }
+
+    let res = run_taker_data_steps_on_channel(
+        data_tx,
+        local_data_ip,
+        &opts,
+        &incoming_dir,
+        next_epoch,
+        &node_key,
+        old_master_probe_addr,
+    )
+    .await;
+
+    match res {
+        Ok(outcome) => Ok(outcome),
+        Err(TakerStepError::CleanupIncoming(err)) => {
+            let _ = fs::remove_dir_all(&incoming_dir);
+            Err(err)
+        }
+        Err(TakerStepError::KeepIncomingForFinish(err)) => Err(err),
+    }
+}
+
+fn prepare_remote_taker_preflight(
+    opts: &TakeOptions,
+    local_data_ip: IpAddr,
+    next_epoch: u64,
+) -> GridResult<(NodeKeypair, TakerHello, PathBuf)> {
+    check_taker_target_state_dir(&opts.state_dir, opts.replace)?;
+    check_taker_config_state_dir(opts.config_path.as_deref(), &opts.state_dir, opts.replace)?;
+    let node_key = load_or_create_taker_node_key(opts.node_key_path.as_deref())?;
     let advertised = if let Some(ref explicit) = opts.advertise_addr {
         validate_target_addr(explicit).map_err(|e| GridError::Config(e.to_string()))?;
         vec![explicit.clone()]
@@ -323,13 +378,6 @@ pub(crate) async fn run_take_with_preshared_secret(
         replace: opts.replace,
         os: Some(std::env::consts::OS.to_string()),
     };
-    send_data_msg(
-        &mut data_tx,
-        &DataMessage::RemoteTakerHello(Box::new(hello)),
-        HANDOVER_DATA_STEP_TIMEOUT,
-    )
-    .await?;
-
     let incoming_dir = incoming_state_dir_path(&opts.state_dir, next_epoch).ok_or_else(|| {
         GridError::Config(format!(
             "cannot determine staging directory for {}",
@@ -337,26 +385,7 @@ pub(crate) async fn run_take_with_preshared_secret(
         ))
     })?;
     prepare_incoming_dir(&incoming_dir, next_epoch)?;
-
-    let res = run_taker_data_steps_on_channel(
-        data_tx,
-        local_data_ip,
-        &opts,
-        &incoming_dir,
-        next_epoch,
-        &node_key,
-        old_master_probe_addr,
-    )
-    .await;
-
-    match res {
-        Ok(outcome) => Ok(outcome),
-        Err(TakerStepError::CleanupIncoming(err)) => {
-            let _ = fs::remove_dir_all(&incoming_dir);
-            Err(err)
-        }
-        Err(TakerStepError::KeepIncomingForFinish(err)) => Err(err),
-    }
+    Ok((node_key, hello, incoming_dir))
 }
 
 enum TakerStepError {
@@ -815,6 +844,16 @@ fn check_taker_target_state_dir(state_dir: &Path, replace: bool) -> GridResult<(
             state_dir.display()
         )));
     }
+    let has_any_entry = fs::read_dir(state_dir)
+        .map_err(GridError::Io)?
+        .next()
+        .is_some();
+    if has_any_entry && !replace {
+        return Err(GridError::Config(format!(
+            "target state directory {} is not empty; pass --replace to rename it aside (it is never deleted)",
+            state_dir.display()
+        )));
+    }
     Ok(())
 }
 
@@ -1113,14 +1152,25 @@ fn promote_incoming_dir_to_active(
     if incoming_dir != state_dir {
         if state_dir.exists() {
             if !replace {
-                return Err(GridError::Config(format!(
-                    "target state directory {} already exists; pass --replace to rename it aside",
-                    state_dir.display()
-                )));
+                let is_empty_dir = fs::symlink_metadata(state_dir)
+                    .map(|m| !is_link_or_reparse(&m) && m.is_dir())
+                    .unwrap_or(false)
+                    && fs::read_dir(state_dir)
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(false);
+                if is_empty_dir {
+                    fs::remove_dir(state_dir).map_err(GridError::Io)?;
+                } else {
+                    return Err(GridError::Config(format!(
+                        "target state directory {} already exists; pass --replace to rename it aside",
+                        state_dir.display()
+                    )));
+                }
+            } else {
+                let backup = build_replaced_backup_path(state_dir)?;
+                fs::rename(state_dir, &backup).map_err(GridError::Io)?;
+                replaced_backup = Some(backup);
             }
-            let backup = build_replaced_backup_path(state_dir)?;
-            fs::rename(state_dir, &backup).map_err(GridError::Io)?;
-            replaced_backup = Some(backup);
         }
         if let Some(parent) = state_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             create_private_dir(parent).map_err(GridError::Io)?;

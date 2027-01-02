@@ -2,7 +2,7 @@
 //! secret stdin helpers, and `--standby-master` reboot recovery + detached takeover launching
 //! (design 0131 D6, protocol 13).
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -96,6 +96,22 @@ pub(crate) fn resolve_standby_master_state_dir(
     default_oxideswarm_dir().map(|d| d.join("master-state"))
 }
 
+/// Returns the private log file path used by detached `handover take` and standby-master reboot
+/// recovery processes, placed alongside the launcher logs (`$OXIDESWARM_HOME/run/master.log`).
+pub(crate) fn resolve_standby_master_log_path(state_dir: &Path) -> PathBuf {
+    default_oxideswarm_dir()
+        .map(|d| d.join("run").join("master.log"))
+        .unwrap_or_else(|| state_dir.join("master.log"))
+}
+
+fn open_standby_master_log_stdio(state_dir: &Path) -> GridResult<(PathBuf, Stdio, Stdio)> {
+    let log_path = resolve_standby_master_log_path(state_dir);
+    let stdout_file =
+        rusty_grid_core::private_file::open_private_append(&log_path).map_err(GridError::Io)?;
+    let stderr_file = stdout_file.try_clone().map_err(GridError::Io)?;
+    Ok((log_path, Stdio::from(stdout_file), Stdio::from(stderr_file)))
+}
+
 /// Design 0131 D6 #6: after a reboot of a standby-master target, a worker starting with
 /// `--standby-master` checks `<state_dir>/handover.json`; when its role is `active` and nobody
 /// holds `store.lock`, it spawns `oxideswarm master --state-dir <state_dir>` detached so the
@@ -126,21 +142,21 @@ pub(crate) fn maybe_start_active_standby_master(
     // Release the probe lock immediately before spawning the real master process.
     drop(lock_guard);
 
+    let (log_path, stdout_io, stderr_io) = open_standby_master_log_stdio(state_dir)?;
     let exe = std::env::current_exe().map_err(GridError::Io)?;
     let mut cmd = Command::new(&exe);
     cmd.arg("master").arg("--state-dir").arg(state_dir);
     if let Some(listen) = listen_override.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--listen").arg(listen.trim());
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.stdin(Stdio::null()).stdout(stdout_io).stderr(stderr_io);
     detach_child_process(&mut cmd);
 
     let child = cmd.spawn().map_err(GridError::Io)?;
     tracing::info!(
         pid = child.id(),
         state_dir = %state_dir.display(),
+        log_file = %log_path.display(),
         "Standby-master state is active with no running master; started oxideswarm master"
     );
     Ok(true)
@@ -199,9 +215,10 @@ fn spawn_detached_handover_take(
     if let Some(p2p) = p2p_key_file {
         cmd.arg("--p2p-key-file").arg(p2p);
     }
+    let (log_path, stdout_io, stderr_io) = open_standby_master_log_stdio(state_dir)?;
     cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(stdout_io)
+        .stderr(stderr_io);
     detach_child_process(&mut cmd);
 
     let mut child = cmd.spawn().map_err(GridError::Io)?;
@@ -221,6 +238,7 @@ fn spawn_detached_handover_take(
         state_dir = %state_dir.display(),
         giver = %directive.giver_data_addr,
         next_epoch = directive.next_epoch,
+        log_file = %log_path.display(),
         "Spawned detached `oxideswarm handover take` outside worker task tree"
     );
     Ok(())
@@ -232,11 +250,19 @@ fn detach_child_process(cmd: &mut Command) {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let mut flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS;
+        if rusty_grid_core::capabilities::current_process_standby_job_policy()
+            == rusty_grid_core::capabilities::StandbyJobPolicy::AllowedWithBreakaway
+        {
+            flags |= CREATE_BREAKAWAY_FROM_JOB;
+        }
+        cmd.creation_flags(flags);
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = cmd;
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
 }
 
@@ -511,7 +537,3 @@ fn encode_hex(bytes: &[u8]) -> String {
     }
     s
 }
-
-/// Keeps `BufRead` import warning-free on all targets if stdin helpers expand.
-#[allow(dead_code)]
-fn _assert_bufread<R: BufRead>() {}

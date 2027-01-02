@@ -340,6 +340,7 @@ struct WorkerRegistryInner {
     workers: HashMap<Uuid, WorkerEntry>,
     network_types: HashMap<Uuid, Option<String>>,
     owner_member_ids: HashMap<Uuid, Option<String>>,
+    p2p_sessions: HashMap<Uuid, u64>,
     next_session_id: u64,
     registration_epoch: u64,
 }
@@ -367,6 +368,7 @@ impl WorkerRegistry {
                 workers: HashMap::new(),
                 network_types: HashMap::new(),
                 owner_member_ids: HashMap::new(),
+                p2p_sessions: HashMap::new(),
                 next_session_id: 1,
                 registration_epoch: 0,
             })),
@@ -638,6 +640,7 @@ impl WorkerRegistry {
                 .as_ref()
                 .map(|_| Duration::from_secs(60));
             inner.network_types.remove(&worker_id);
+            inner.p2p_sessions.remove(&worker_id);
             inner.owner_member_ids.insert(worker_id, owner_member_id);
             tracing::info!(worker_id = %worker_id, session_id = session_id, superseded = ?superseded_session, "Rebound existing worker registration");
         } else {
@@ -645,6 +648,7 @@ impl WorkerRegistry {
             let mobile_status = capabilities.mobile.as_ref().map(|m| m.live_status());
             let hb_interval = mobile_status.as_ref().map(|_| Duration::from_secs(60));
             inner.network_types.remove(&worker_id);
+            inner.p2p_sessions.remove(&worker_id);
             inner.owner_member_ids.insert(worker_id, owner_member_id);
             // Hold a newly registered mobile worker connection until its first post-RegisterAck
             // `MobileTelemetry` frame arrives (capped at `MOBILE_INITIAL_TELEMETRY_HOLD`, i.e.
@@ -881,6 +885,7 @@ impl WorkerRegistry {
         let removed = {
             let mut inner = self.inner.write().await;
             inner.network_types.remove(worker_id);
+            inner.p2p_sessions.remove(worker_id);
             inner.owner_member_ids.remove(worker_id);
             if let Some(entry) = inner.workers.remove(worker_id) {
                 entry.session_live.store(false, Ordering::Release);
@@ -916,6 +921,7 @@ impl WorkerRegistry {
             }
             for id in &to_remove {
                 inner.network_types.remove(id);
+                inner.p2p_sessions.remove(id);
                 inner.owner_member_ids.remove(id);
                 if let Some(entry) = inner.workers.remove(id) {
                     entry.session_live.store(false, Ordering::Release);
@@ -1778,6 +1784,33 @@ impl WorkerRegistry {
             .owner_member_ids
             .get(worker_id)
             .and_then(|opt| opt.clone())
+    }
+
+    /// Records whether `(worker_id, session_id)` is connected over P2P (iroh QUIC) rather than a
+    /// direct TCP socket.
+    pub async fn set_p2p_session(&self, worker_id: &Uuid, session_id: u64, is_p2p: bool) {
+        let mut inner = self.inner.write().await;
+        if inner
+            .workers
+            .get(worker_id)
+            .is_some_and(|e| e.session_id == session_id && e.status != WorkerStatus::Disconnected)
+        {
+            if is_p2p {
+                inner.p2p_sessions.insert(*worker_id, session_id);
+            } else {
+                inner.p2p_sessions.remove(worker_id);
+            }
+        }
+    }
+
+    /// Returns `true` when `worker_id`'s live session is connected over P2P (no direct TCP peer
+    /// address).
+    pub async fn is_worker_p2p(&self, worker_id: &Uuid) -> bool {
+        let inner = self.inner.read().await;
+        inner.workers.get(worker_id).is_some_and(|e| {
+            e.status != WorkerStatus::Disconnected
+                && inner.p2p_sessions.get(worker_id) == Some(&e.session_id)
+        })
     }
 
     /// Sends a control-lane `MasterMessage` to `(worker_id, expected_session)`, using its dedicated

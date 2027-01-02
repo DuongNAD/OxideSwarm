@@ -170,6 +170,12 @@ oxideswarm handover give --to <WORKER_NAME_OR_ID>
 
 The master returns a 2-minute plan (waiting/running/zero-retry tasks, file size, members, and a warning when the target runs without `--isolation`) and asks for explicit `[y/N]` confirmation. After confirmation, the master and standby worker run the exact same steps 2–7 over a one-time 32-byte handover secret passed on standard input. After a reboot of the target machine, a `--standby-master` worker automatically starts `oxideswarm master` if its `handover.json` is `active` and `store.lock` is free.
 
+**Process lifetime & logs for `--standby-master`:**
+- **Log file:** The detached `handover take` and reboot-recovered `oxideswarm master` write their output to `$OXIDESWARM_HOME/run/master.log` (`~/.oxideswarm/run/master.log` / `%USERPROFILE%\.oxideswarm\run\master.log`, created with private permissions), right beside the launcher logs.
+- **Linux `systemd`:** If you run `oxideswarm worker --standby-master` inside a `systemd` service, set `KillMode=process` in `[Service]`. The default `KillMode=control-group` terminates every process in the worker's cgroup — including the promoted master — when the worker service stops or restarts.
+- **Windows tray app (`oxideswarm-tray`):** The tray supervisor attaches its child worker to a Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, which would terminate a promoted master when the tray exits. A worker started inside such a job automatically disables `--standby-master` at startup and logs why; run a standby worker outside the tray (for example via `windows\oxctl.ps1` or a Windows service).
+- **Direct address required:** Remote handover targets must be connected over direct TCP (a worker connected only over P2P is refused at `PlanHandover`).
+
 ## Recovery commands
 
 - **Cancel before commit:** if a handover is interrupted before commit, run `oxideswarm handover cancel --state-dir <STATE_DIR>` on either side to remove `handover.request` or `.incoming-<epoch>` staging directories. Once `handover.json` is committed (`role: moved`), `cancel` refuses and points to `retire`.

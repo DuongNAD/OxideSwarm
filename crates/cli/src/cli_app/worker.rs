@@ -949,6 +949,24 @@ fn configure_standby_master(
     if !enabled {
         return config;
     }
+    let allow_in_test_job = matches!(
+        std::env::var("RUSTY_GRID_TEST_ALLOW_STANDBY_IN_JOB")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE")
+    );
+    if !allow_in_test_job
+        && rusty_grid_core::capabilities::current_process_standby_job_policy()
+            == rusty_grid_core::capabilities::StandbyJobPolicy::BlockedKillOnJobClose
+    {
+        tracing::warn!(
+            "--standby-master disabled: this worker is running inside a Windows job object with \
+             KILL_ON_JOB_CLOSE (such as oxideswarm-tray), so closing the supervisor would terminate \
+             a promoted master; run a standby worker outside the tray"
+        );
+        return config;
+    }
     let state_dir_flag = args.standby_state_dir.clone().or_else(|| {
         worker_cfg
             .and_then(|w| w.standby_master_state_dir.as_deref())

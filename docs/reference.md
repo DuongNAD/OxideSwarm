@@ -1075,7 +1075,7 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `RUSTY_GRID_WORKSPACE_ROOT` | Worker | Root directory of the persistent workspace store (`--workspace-root`, `[worker].workspace_root`; default `<cache dir>/oxideswarm/workspaces`) |
 | `RUSTY_GRID_WORKSPACE_LIMIT_MB` | Worker | Per-workspace disk quota in MiB (`--workspace-limit-mb`, `[worker].workspace_limit_mb`; default `20480`) |
 | `RUSTY_GRID_MAX_WORKSPACES` | Worker | Maximum persistent workspaces retained on disk before idle LRU eviction (`--max-workspaces`, `[worker].max_workspaces`; default `8`) |
-| `RUSTY_GRID_STANDBY_MASTER` / `OXIDESWARM_STANDBY_MASTER` | Worker | Opt-in standby master handover target (`--standby-master`, `[worker].standby_master`; default `false`, protocol 13, design 0131 D6) |
+| `RUSTY_GRID_STANDBY_MASTER` / `OXIDESWARM_STANDBY_MASTER` | Worker | Opt-in standby master handover target (`--standby-master`, `[worker].standby_master`; default `false`, protocol 13, design 0131 D6). Detached takeovers and reboot-recovered masters log to `$OXIDESWARM_HOME/run/master.log` (private permissions) |
 | `RUSTY_GRID_STANDBY_LISTEN` / `OXIDESWARM_STANDBY_LISTEN` | Worker | Grid listen address used when a `--standby-master` worker takes over (`--standby-listen`, `[worker].standby_master_listen`) |
 | `RUSTY_GRID_WORKSPACE_MAX_FILES` | Verify Gate | Maximum file count scanned when `oxideswarm verify` syncs a worktree (`--workspace-max-files`; default `100000`, [design 0111](design/0111-team-plan-leases-and-verify-gate.md)) |
 | `RUSTY_GRID_WORKSPACE_MAX_MB` | Verify Gate | Maximum total MiB scanned when `oxideswarm verify` syncs a worktree (`--workspace-max-mb`, falls back to `[worker].workspace_limit_mb`; default `2048`, [design 0111](design/0111-team-plan-leases-and-verify-gate.md)) |
@@ -1121,6 +1121,7 @@ $$\text{CLI Flags} > \text{Environment Variables} > \text{Configuration File (\t
 | `RUSTY_GRID_PAIR_UDP_PORT` | Pairing (Tests) | Internal test override for the short-code pairing UDP discovery port (`0` selects an ephemeral port; [design 0052](design/0052-short-code-pairing.md)) |
 | `RUSTY_GRID_HANDOVER_BIND_HOST` | Handover (Tests) | Internal test override for the TCP/UDP bind host used by `oxideswarm handover give` / `take` (e.g. `127.0.0.1`; design 0127) |
 | `RUSTY_GRID_HANDOVER_UDP_PORT` | Handover (Tests) | Internal test override for the handover short-code UDP discovery port (`0` selects an ephemeral port; design 0127) |
+| `RUSTY_GRID_TEST_ALLOW_STANDBY_IN_JOB` | Handover (Tests) | Internal Windows test override allowing `--standby-master` inside `cargo test`'s `KILL_ON_JOB_CLOSE` runner job (never set in production or by `oxideswarm-tray`) |
 
 #### Tier F: Agent Mesh Framework
 | Variable | Component | Purpose |

@@ -1236,6 +1236,10 @@ pub struct WorkerClient {
     /// `true` iff the current active session authenticated via OXS-AUTH v3 (member key), never
     /// cluster-secret-only or open (gates `STANDBY_MASTER` / `PrepareTakeover`, design 0131 D6).
     pub(super) session_is_v3_member: AtomicBool,
+    /// Peer TCP socket address of the current live session (`None` when disconnected or connected
+    /// over P2P). Used by `handle_prepare_takeover` instead of startup `config.master_addr` so a
+    /// second handover or `--master auto` always dials the current master.
+    pub(super) live_master_tcp_peer: std::sync::RwLock<Option<std::net::SocketAddr>>,
 }
 
 /// Task runner tasks are spawned and hold a clone of `active_task_table`, so they would outlive a
@@ -1674,6 +1678,7 @@ impl WorkerClient {
             p2p_failures: AtomicU32::new(0),
             handover,
             session_is_v3_member: AtomicBool::new(false),
+            live_master_tcp_peer: std::sync::RwLock::new(None),
         }
     }
 

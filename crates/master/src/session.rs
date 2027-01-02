@@ -1496,6 +1496,9 @@ impl<
         registry
             .set_peer_version(&worker_id, session_id, peer_version)
             .await;
+        registry
+            .set_p2p_session(&worker_id, session_id, is_multiplexed)
+            .await;
         if peer_version < PROTOCOL_VERSION_CURRENT {
             warn!(
                 worker_id = %worker_id,
