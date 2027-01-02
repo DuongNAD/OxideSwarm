@@ -504,8 +504,11 @@ async fn p13d_real_worker_local_remote_precedence_handback_restarts_and_expiry()
 
     let worker_id = Uuid::new_v4();
     let make_worker_cfg = |master_addr: std::net::SocketAddr| {
-        let mut cfg =
-            WorkerConfig::new(master_addr.to_string()).with_v3_auth(worker_kp.clone(), master_pub);
+        let mut cfg = WorkerConfig::new(master_addr.to_string())
+            .with_v3_auth(worker_kp.clone(), master_pub)
+            .with_sandbox_base_dir(dir.path().join("sandbox"))
+            .with_no_battery(true)
+            .with_redirection_portal(false);
         cfg.worker_id = Some(worker_id);
         cfg.name = Some("lab-worker".into());
         cfg
@@ -1328,7 +1331,10 @@ async fn p13d_real_worker_offline_resume_lost_resume_and_stale_pause_state() {
     let proxy = FaultProxy::spawn(master_addr).await;
     let worker_id = Uuid::new_v4();
     let mut cfg = WorkerConfig::new(proxy.listen_addr.to_string())
-        .with_v3_auth(worker_kp.clone(), master_pub);
+        .with_v3_auth(worker_kp.clone(), master_pub)
+        .with_sandbox_base_dir(dir.path().join("sandbox"))
+        .with_no_battery(true)
+        .with_redirection_portal(false);
     cfg.worker_id = Some(worker_id);
     cfg.name = Some("proxy-worker".into());
     cfg.default_heartbeat_interval = Duration::from_secs(1);

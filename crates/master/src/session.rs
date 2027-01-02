@@ -1573,14 +1573,15 @@ impl<
                     "Failed to persist cleared remote pause order"
                 );
             }
-            // Only clear the registry's remote-pause flag when no newer open order remains.
+            // Only clear the registry's remote-pause flag when no newer open order remains;
+            // never clear `paused_until` (local pause/limit hold-back) on this path.
             if self
                 .worker_pauses
                 .active_order_for_worker(self.worker_id)
                 .is_none()
             {
                 self.registry
-                    .clear_remote_pause_and_holdback(&self.worker_id)
+                    .set_remote_paused(&self.worker_id, false, None)
                     .await;
                 self.scheduler_notify.notify_one();
             }

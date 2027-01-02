@@ -1185,15 +1185,15 @@ impl ControlHandle {
                 self.build_snapshot(&inner),
             )
         };
-        if !still_held {
-            if let Some(order_id) = cleared_order_id {
-                let _ = self
-                    .event_tx
-                    .send(ControlEvent::RemotePauseCleared { order_id });
-            }
-            if was_any_paused || self.session_pause_rejection_gen.load(Ordering::Acquire) != 0 {
-                let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
-            }
+        if let Some(order_id) = cleared_order_id {
+            let _ = self
+                .event_tx
+                .send(ControlEvent::RemotePauseCleared { order_id });
+        }
+        if !still_held
+            && (was_any_paused || self.session_pause_rejection_gen.load(Ordering::Acquire) != 0)
+        {
+            let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
         }
         snapshot
     }
@@ -1259,7 +1259,7 @@ impl ControlHandle {
             }
             result
         } else {
-            let (ignored_stale, was_remote_paused, still_paused_locally, still_held) = {
+            let (was_remote_paused, still_paused_locally, still_held) = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(cur) = inner.remote_order_id {
                     if order_id < cur {
@@ -1272,10 +1272,9 @@ impl ControlHandle {
                 inner.remote_pause_reason = None;
                 inner.remote_paused_until = None;
                 inner.remote_paused_until_epoch_ms = None;
-                (false, was_remote, inner.paused, inner.held)
+                (was_remote, inner.paused, inner.held)
             };
-            if !ignored_stale
-                && !still_paused_locally
+            if !still_paused_locally
                 && !still_held
                 && (was_remote_paused
                     || self.session_pause_rejection_gen.load(Ordering::Acquire) != 0)
@@ -1423,12 +1422,10 @@ impl ControlHandle {
                 self.build_snapshot(&inner),
             )
         };
-        if should_reconnect {
-            if let Some(order_id) = expired_remote_order {
-                let _ = self
-                    .event_tx
-                    .send(ControlEvent::RemotePauseCleared { order_id });
-            }
+        if let Some(order_id) = expired_remote_order {
+            let _ = self
+                .event_tx
+                .send(ControlEvent::RemotePauseCleared { order_id });
         }
         if changed && should_reconnect {
             let _ = self.event_tx.send(ControlEvent::ResumeReconnect);
@@ -3862,6 +3859,45 @@ mod tests {
         assert!(
             matches!(bad_limit_resp, ControlResponse::Error { .. }),
             "expected error for unknown limit key, got: {bad_limit_resp:?}"
+        );
+    }
+
+    #[test]
+    fn p13d_resume_while_held_notifies_master_without_reconnecting() {
+        let handle = test_handle(WorkerLimitsConfig::default(), None);
+        let mut rx = handle.subscribe();
+
+        // 1. Place the worker under a local hold (e.g. battery) and a remote pause order.
+        handle.set_held_with_detail(true, Some("on battery".into()), None, false);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::HoldAnnounce {
+                reason: "on battery".into()
+            }
+        );
+        assert!(handle.apply_remote_pause(77, true, None, Some("remote maintenance".into())));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::PauseHandBack {
+                reason: "remote maintenance".into()
+            }
+        );
+        assert!(handle.is_remotely_paused());
+
+        // 2. Local resume while still held MUST clear the remote pause and emit
+        //    RemotePauseCleared so the Master can lift the remote order, WITHOUT emitting
+        //    ResumeReconnect while the local hold remains active.
+        let snap = handle.resume();
+        assert_eq!(snap.state, WorkerControlState::Held);
+        assert!(!handle.is_locally_paused());
+        assert!(!handle.is_remotely_paused());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ControlEvent::RemotePauseCleared { order_id: 77 }
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "ResumeReconnect must not fire while worker is still held"
         );
     }
 }
