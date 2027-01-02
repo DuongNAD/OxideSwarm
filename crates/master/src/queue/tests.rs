@@ -3360,3 +3360,65 @@ async fn sched6_t5_closed_hold_expiry_second_worker_takes_and_first_gets_cancel(
     assert_eq!(good_res.state, TaskState::Completed);
     assert_eq!(queue.get_result(&tid).await.unwrap().stdout, "winner-w2");
 }
+
+/// P13-B (design 0131 D2): `list_tasks_page` serves finished task metadata purely from RAM
+/// without ever reading spilled cold result files on disk.
+#[tokio::test]
+async fn p13b_list_tasks_page_never_reads_cold_results_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, rec) = crate::store::TaskStore::open(dir.path()).unwrap();
+    let queue = TaskQueue::new();
+    queue
+        .attach_store_and_replay(store, rec, Duration::ZERO)
+        .await
+        .unwrap();
+    queue.set_hot_terminal_limits(1, 256).await;
+
+    let worker_id = Uuid::new_v4();
+    let mut tids = Vec::new();
+    for tag in ["cold-1", "cold-2", "hot-3"] {
+        let tid = queue
+            .submit(Task::new(
+                TaskSpec::command("echo", vec![tag.into()]),
+                TaskRequirements::default(),
+            ))
+            .await
+            .unwrap();
+        let _ = queue.pop_and_schedule(worker_id, |_| true).await;
+        queue.mark_running(&tid, worker_id).await.unwrap();
+        let big = format!("{tag}-{}", "x".repeat(300));
+        queue
+            .record_result(TaskResult::success(worker_id, tid, big, 3, false))
+            .await
+            .unwrap();
+        tids.push(tid);
+    }
+
+    // Confirm cold-1 was actually spilled out of RAM into cold storage, then remove cold files on disk.
+    {
+        let inner = queue.inner.read().await;
+        let first = inner.tasks.get(&tids[0]).unwrap();
+        assert!(first.result.is_none(), "first task must be spilled to cold");
+        assert!(first.cold_result.is_some());
+    }
+    let cold_dir = dir.path().join(crate::cold_results::COLD_RESULTS_DIR);
+    if cold_dir.exists() {
+        std::fs::remove_dir_all(&cold_dir).unwrap();
+    }
+
+    let (rows, next) = queue
+        .list_tasks_page(
+            rusty_grid_core::protocol::TaskListFilter::Finished,
+            None,
+            50,
+        )
+        .await;
+    assert!(next.is_none());
+    assert_eq!(rows.len(), 3);
+    for tid in &tids {
+        assert!(
+            rows.iter().any(|r| r.task_id == *tid),
+            "expected finished task {tid} in list_tasks_page even with cold dir removed"
+        );
+    }
+}

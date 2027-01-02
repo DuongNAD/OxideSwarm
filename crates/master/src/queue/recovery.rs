@@ -21,6 +21,26 @@ use super::{
 };
 
 impl TaskQueue {
+    fn record_recovered_workspace_affinity(
+        inner: &mut TaskQueueInner,
+        p: &PersistedTaskEntry,
+        terminal_timestamps: &HashMap<TaskId, u64>,
+    ) {
+        if !matches!(p.state, TaskState::Completed | TaskState::Failed) {
+            return;
+        }
+        if let (Some(ws), Some(wid)) = (&p.task.workspace, p.assigned_worker_id) {
+            let rejected = p.result.as_ref().is_some_and(is_worker_rejection);
+            if !rejected {
+                let finished_utc = terminal_timestamps
+                    .get(&p.task.id)
+                    .copied()
+                    .unwrap_or(p.submitted_at_utc);
+                inner.record_workspace_affinity(&ws.name, wid, finished_utc);
+            }
+        }
+    }
+
     /// Configures the session-resume hold duration advertised in `RegisterAck` and applied to
     /// disconnected `SESSION_RESUME`-capable workers (`Duration::ZERO` disables session resume).
     pub async fn set_session_resume_hold(&self, hold: Duration) {
@@ -586,18 +606,7 @@ impl TaskQueue {
 
             for p in sorted_entries {
                 let task_id = p.task.id;
-                if matches!(p.state, TaskState::Completed | TaskState::Failed) {
-                    if let (Some(ws), Some(wid)) = (&p.task.workspace, p.assigned_worker_id) {
-                        let rejected = p.result.as_ref().is_some_and(is_worker_rejection);
-                        if !rejected {
-                            let finished_utc = terminal_timestamps
-                                .get(&task_id)
-                                .copied()
-                                .unwrap_or(p.submitted_at_utc);
-                            inner.record_workspace_affinity(&ws.name, wid, finished_utc);
-                        }
-                    }
-                }
+                Self::record_recovered_workspace_affinity(&mut inner, &p, &terminal_timestamps);
                 let zero_retries = p
                     .task
                     .requirements

@@ -712,17 +712,7 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                 // Close the narrow race where a zero-chunk task became terminal between `get_task`
                 // and `subscribe`: re-check once after registering the live subscriber.
                 if sub.rx.is_some() {
-                    match queue.get_task(&task_id).await {
-                        Some(latest) if latest.state.is_terminal() => {
-                            queue
-                                .output_broker()
-                                .mark_terminal(task_id, latest.state.into());
-                        }
-                        None => {
-                            queue.output_broker().remove(&task_id);
-                        }
-                        Some(_) => {}
-                    }
+                    reconcile_subscribed_task_terminal(&queue, task_id).await;
                 }
 
                 // Transition this dedicated connection into streaming mode (design 0109 D3),
@@ -1556,6 +1546,20 @@ pub(crate) async fn revoke_member_with_teardown(
     })
 }
 
+async fn reconcile_subscribed_task_terminal(queue: &TaskQueue, task_id: TaskId) {
+    match queue.get_task(&task_id).await {
+        Some(latest) if latest.state.is_terminal() => {
+            queue
+                .output_broker()
+                .mark_terminal(task_id, latest.state.into());
+        }
+        None => {
+            queue.output_broker().remove(&task_id);
+        }
+        Some(_) => {}
+    }
+}
+
 fn resolve_network_admin_caller(
     auth_ctx: &MasterAuthContext,
     v3_peer: Option<&AuthenticatedV3Peer>,
@@ -1947,21 +1951,21 @@ where
     }
 
     let (rows, next) = queue.list_tasks_page(filter, before, limit).await;
-    let worker_names: HashMap<Uuid, String> = if rows.iter().any(|r| r.assigned_worker_id.is_some())
-    {
-        registry
-            .list_workers()
-            .await
-            .into_iter()
-            .filter_map(|w| {
-                rusty_grid_core::protocol::sanitize_task_list_label(&w.capabilities.name)
-                    .map(|name| (w.worker_id, name))
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let member_names: HashMap<String, String> =
+    let worker_names: std::collections::HashMap<Uuid, String> =
+        if rows.iter().any(|r| r.assigned_worker_id.is_some()) {
+            registry
+                .list_workers()
+                .await
+                .into_iter()
+                .filter_map(|w| {
+                    rusty_grid_core::protocol::sanitize_task_list_label(&w.capabilities.name)
+                        .map(|name| (w.worker_id, name))
+                })
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+    let member_names: std::collections::HashMap<String, String> =
         if rows.iter().any(|r| r.submitter_member_id.is_some()) {
             auth_ctx
                 .members
@@ -1973,7 +1977,7 @@ where
                 })
                 .collect()
         } else {
-            HashMap::new()
+            std::collections::HashMap::new()
         };
 
     let tasks = rows

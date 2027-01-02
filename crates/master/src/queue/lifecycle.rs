@@ -27,6 +27,28 @@ struct WorkerSweep {
     dropped_checkpoints: usize,
 }
 
+fn promote_speculative_entry(entry: &mut TaskEntry, spec: &super::SpeculativeAttempt) {
+    entry.assigned_worker_id = Some(spec.worker_id);
+    entry.assigned_session = Some(spec.session_id);
+    entry.assigned_session_live = Some(spec.session_live.clone());
+    entry.state = spec.state;
+    entry.scheduled_instant = Some(spec.scheduled_instant);
+    entry.started_instant = spec.started_instant;
+    entry.started_at_utc = spec.started_at_utc;
+    entry.resumed_from_checkpoint = false;
+}
+
+fn reset_entry_to_queued(entry: &mut TaskEntry) {
+    entry.state = TaskState::Queued;
+    entry.assigned_worker_id = None;
+    entry.assigned_session = None;
+    entry.assigned_session_live = None;
+    entry.scheduled_instant = None;
+    entry.started_instant = None;
+    entry.started_at_utc = None;
+    entry.retry_after_instant = None;
+}
+
 impl TaskQueue {
     /// Records a mid-task computation checkpoint for an in-flight task.
     ///
@@ -475,14 +497,7 @@ impl TaskQueue {
                     if rejected && !entry.avoid_workers.contains(&worker_id) {
                         entry.avoid_workers.push(worker_id);
                     }
-                    entry.assigned_worker_id = Some(spec.worker_id);
-                    entry.assigned_session = Some(spec.session_id);
-                    entry.assigned_session_live = Some(spec.session_live);
-                    entry.state = spec.state;
-                    entry.scheduled_instant = Some(spec.scheduled_instant);
-                    entry.started_instant = spec.started_instant;
-                    entry.started_at_utc = spec.started_at_utc;
-                    entry.resumed_from_checkpoint = false;
+                    promote_speculative_entry(entry, &spec);
                     Some((spec.state, Some((spec.worker_id, spec.state))))
                 } else {
                     None
@@ -672,13 +687,7 @@ impl TaskQueue {
                         if !entry.avoid_workers.contains(&worker_id) {
                             entry.avoid_workers.push(worker_id);
                         }
-                        entry.state = TaskState::Queued;
-                        entry.assigned_worker_id = None;
-                        entry.assigned_session = None;
-                        entry.assigned_session_live = None;
-                        entry.scheduled_instant = None;
-                        entry.started_instant = None;
-                        entry.started_at_utc = None;
+                        reset_entry_to_queued(entry);
                         ready_key_to_insert = Some(QueueOrderKey {
                             priority_rev: Reverse(entry.priority),
                             sequence: entry.sequence,
@@ -1222,14 +1231,7 @@ impl TaskQueue {
                     tasks.remove(&task_id);
                 }
                 if let Some(spec) = entry.speculative.take() {
-                    entry.assigned_worker_id = Some(spec.worker_id);
-                    entry.assigned_session = Some(spec.session_id);
-                    entry.assigned_session_live = Some(spec.session_live);
-                    entry.state = spec.state;
-                    entry.scheduled_instant = Some(spec.scheduled_instant);
-                    entry.started_instant = spec.started_instant;
-                    entry.started_at_utc = spec.started_at_utc;
-                    entry.resumed_from_checkpoint = false;
+                    promote_speculative_entry(entry, &spec);
                     records.push(JournalRecord::TaskDispatched {
                         task_id,
                         worker_id: spec.worker_id,
@@ -1275,14 +1277,7 @@ impl TaskQueue {
                         )),
                     };
                     entry.retry_history.push(attempt.clone());
-                    entry.state = TaskState::Queued;
-                    entry.assigned_worker_id = None;
-                    entry.assigned_session = None;
-                    entry.assigned_session_live = None;
-                    entry.scheduled_instant = None;
-                    entry.started_instant = None;
-                    entry.started_at_utc = None;
-                    entry.retry_after_instant = None;
+                    reset_entry_to_queued(entry);
                     ready_to_insert.push(QueueOrderKey {
                         priority_rev: Reverse(entry.priority),
                         sequence: entry.sequence,

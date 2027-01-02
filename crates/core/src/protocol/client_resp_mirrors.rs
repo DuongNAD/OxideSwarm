@@ -655,6 +655,12 @@ impl HumanClientResponse {
                 workspaces,
                 protocol_version,
             },
+            other => Self::from_member_or_p13_response(other, protocol_version),
+        }
+    }
+
+    fn from_member_or_p13_response(msg: ClientResponse, protocol_version: u32) -> Self {
+        match msg {
             ClientResponse::EnrollPending { pending_id } => HumanClientResponse::EnrollPending {
                 pending_id,
                 protocol_version,
@@ -787,6 +793,7 @@ impl HumanClientResponse {
                 you_are_owner,
                 protocol_version,
             },
+            _ => unreachable!("handled in from_client_response"),
         }
     }
 
@@ -981,6 +988,12 @@ impl BinaryClientResponse {
                 workspaces,
                 protocol_version,
             },
+            other => Self::from_member_or_p13_response(other, protocol_version),
+        }
+    }
+
+    fn from_member_or_p13_response(msg: ClientResponse, protocol_version: u32) -> Self {
+        match msg {
             ClientResponse::EnrollPending { pending_id } => BinaryClientResponse::EnrollPending {
                 pending_id,
                 protocol_version,
@@ -1113,6 +1126,7 @@ impl BinaryClientResponse {
                 you_are_owner,
                 protocol_version,
             },
+            _ => unreachable!("handled in from_client_response"),
         }
     }
 

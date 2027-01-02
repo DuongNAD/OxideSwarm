@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
+use tokio::process::Command;
 use uuid::Uuid;
 
 use rusty_grid_core::capabilities::WorkerCapabilities;
@@ -19,7 +19,7 @@ use rusty_grid_core::protocol::{
     ClientMessage, ClientResponse, EndpointRole, MessageTransport, TaskListFilter, WireCodec,
     MAX_TASK_LIST_LIMIT,
 };
-use rusty_grid_core::task::{Task, TaskId, TaskRequirements, TaskResult, TaskSpec, TaskStatus};
+use rusty_grid_core::task::{Task, TaskRequirements, TaskResult, TaskSpec, TaskStatus};
 use rusty_grid_master::reaper::ReaperConfig;
 use rusty_grid_master::server::{
     AdminCaller, AuthMode, MasterHandle, MasterServer, MemberStore, ServerConfig,
@@ -130,7 +130,7 @@ async fn send_v2(
         .unwrap()
 }
 
-fn cli_in_home(home: &Path, args: &[&str]) -> std::process::Output {
+async fn cli_in_home(home: &Path, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(BIN);
     cmd.args(args)
         .env("HOME", home)
@@ -143,7 +143,7 @@ fn cli_in_home(home: &Path, args: &[&str]) -> std::process::Output {
         .env_remove("RUSTY_GRID_MASTER_ADDR")
         .env_remove("RUSTY_GRID_INSECURE")
         .env("NO_COLOR", "1");
-    cmd.output().expect("run oxideswarm cli")
+    cmd.output().await.expect("run oxideswarm cli")
 }
 
 #[tokio::test]
@@ -162,7 +162,7 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
 
     let members = MemberStore::new();
     members
-        .ensure_local_host_admin(*host_kp.public_key(), "master-host".into(), false)
+        .ensure_local_host_admin(*host_kp.public_key(), "master-host", false)
         .unwrap();
     enroll_member(
         &members,
@@ -276,7 +276,7 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
             working_dir: Some(PathBuf::from("/home/secretuser/workdir")),
             stdin: Some(b"SECRET_STDIN_DATA".to_vec()),
         },
-        TaskRequirements::gpu(2, 1024),
+        TaskRequirements::gpu(60),
     );
     let cmd_tid = secret_cmd_task.id;
     let submit_cmd = send_v3(
@@ -314,33 +314,24 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
     // Transition cmd_tid to Running and shell_tid to Completed with large output.
     master
         .queue()
-        .mark_scheduled(&cmd_tid, wid, None)
-        .await
-        .unwrap();
-    master
-        .queue()
-        .mark_running_from(wid, None, &cmd_tid)
-        .await
-        .unwrap();
+        .schedule_tasks_batch_in_sessions(&[(cmd_tid, wid, 1)])
+        .await;
+    master.queue().mark_running(&cmd_tid, wid).await.unwrap();
 
     master
         .queue()
-        .mark_scheduled(&shell_tid, wid, None)
-        .await
-        .unwrap();
+        .schedule_tasks_batch_in_sessions(&[(shell_tid, wid, 1)])
+        .await;
+    master.queue().mark_running(&shell_tid, wid).await.unwrap();
     master
         .queue()
-        .mark_running_from(wid, None, &shell_tid)
-        .await
-        .unwrap();
-    master
-        .queue()
-        .mark_completed_from(
+        .record_result(TaskResult::success(
             wid,
-            None,
-            &shell_tid,
-            TaskResult::success(wid, shell_tid, "SUPER_SECRET_STDOUT_OUTPUT", 15, false),
-        )
+            shell_tid,
+            "SUPER_SECRET_STDOUT_OUTPUT",
+            15,
+            false,
+        ))
         .await
         .unwrap();
 
@@ -503,7 +494,8 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
     let tasks_fin_json = cli_in_home(
         &cli_home,
         &["tasks", "--finished", "--json", "--master", &addr_str],
-    );
+    )
+    .await;
     assert!(
         tasks_fin_json.status.success(),
         "oxideswarm tasks --finished --json failed: {}",
@@ -515,7 +507,7 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
     assert_eq!(parsed_tasks["tasks"][0]["task_id"], shell_tid.to_string());
 
     let tasks_active_text =
-        cli_in_home(&cli_home, &["tasks", "--limit", "5", "--master", &addr_str]);
+        cli_in_home(&cli_home, &["tasks", "--limit", "5", "--master", &addr_str]).await;
     assert!(
         tasks_active_text.status.success(),
         "oxideswarm tasks failed: {}",
@@ -527,7 +519,7 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
         "{active_stdout}"
     );
 
-    let members_text = cli_in_home(&cli_home, &["members", "list", "--master", &addr_str]);
+    let members_text = cli_in_home(&cli_home, &["members", "list", "--master", &addr_str]).await;
     assert!(
         members_text.status.success(),
         "oxideswarm members list failed: {}",
@@ -554,7 +546,8 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
     let members_json_out = cli_in_home(
         &cli_home,
         &["members", "list", "--json", "--master", &addr_str],
-    );
+    )
+    .await;
     assert!(members_json_out.status.success());
     let members_arr: Vec<serde_json::Value> =
         serde_json::from_slice(&members_json_out.stdout).unwrap();
@@ -575,6 +568,8 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
     let mut v12_transport = MessageTransport::with_codec(stream, WireCodec::Bincode);
     let key = client_handshake(&mut v12_transport, &secret).await.unwrap();
     v12_transport.enable_encryption(&key, EndpointRole::Client);
+    let (mut v12_writer, _) =
+        rusty_grid_core::protocol::derive_aead_keys(&key, EndpointRole::Client);
     let mut raw_v12_owners = rusty_grid_core::protocol::serialize_message(
         &ClientMessage::ListOwners,
         WireCodec::Bincode,
@@ -583,10 +578,8 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
     .to_vec();
     let len = raw_v12_owners.len();
     raw_v12_owners[len - 4..].copy_from_slice(&12u32.to_le_bytes());
-    v12_transport
-        .send_raw_frame(bytes::Bytes::from(raw_v12_owners))
-        .await
-        .unwrap();
+    let enc_owners = v12_writer.encrypt_frame(&raw_v12_owners).unwrap();
+    v12_transport.send_raw_frame(enc_owners).await.unwrap();
     let reply: ClientResponse = v12_transport.recv_msg().await.unwrap().unwrap();
     assert!(
         matches!(reply, ClientResponse::Error { ref message } if message.contains("13")),
@@ -605,10 +598,8 @@ async fn p13_b_and_c_rbac_pagination_secrecy_cold_isolation_and_cli() {
     .to_vec();
     let tlen = raw_v12_tasks.len();
     raw_v12_tasks[tlen - 4..].copy_from_slice(&12u32.to_le_bytes());
-    v12_transport
-        .send_raw_frame(bytes::Bytes::from(raw_v12_tasks))
-        .await
-        .unwrap();
+    let enc_tasks = v12_writer.encrypt_frame(&raw_v12_tasks).unwrap();
+    v12_transport.send_raw_frame(enc_tasks).await.unwrap();
     let tasks_reply: ClientResponse = v12_transport.recv_msg().await.unwrap().unwrap();
     assert!(
         matches!(tasks_reply, ClientResponse::Error { ref message } if message.contains("13")),

@@ -1636,25 +1636,26 @@ async fn run_members_owner(args: MembersOwnerArgs, config_file: Option<&ConfigFi
 }
 
 async fn fetch_owners_if_supported(
-    transport: &mut rusty_grid_core::protocol::MessageTransport<crate::connect::ClientStream>,
+    transport: &mut rusty_grid_core::protocol::MessageTransport<
+        rusty_grid_core::transport::GridStream,
+    >,
 ) -> Option<std::collections::HashSet<String>> {
-    let version = transport.last_peer_version().unwrap_or(0);
-    if version < rusty_grid_core::protocol::PROTOCOL_VERSION_TASKS_AND_OWNERS_SINCE {
-        return None;
-    }
-    if transport
-        .send_msg(&ClientMessage::ListOwners)
-        .await
-        .is_err()
-    {
-        return None;
-    }
-    match transport.recv_msg::<ClientResponse>().await {
-        Ok(Some(ClientResponse::OwnersList { member_ids, .. })) => {
-            Some(member_ids.into_iter().collect())
+    // `ClientResponse` frames do not carry a server version trailer, so probe `ListOwners`
+    // directly after `ListMembers` with a bounded timeout and degrade gracefully to `None` if an
+    // older Protocol 12 master rejects the unknown variant or closes the connection.
+    let probe = async {
+        transport.send_msg(&ClientMessage::ListOwners).await.ok()?;
+        match transport.recv_msg::<ClientResponse>().await {
+            Ok(Some(ClientResponse::OwnersList { member_ids, .. })) => {
+                Some(member_ids.into_iter().collect())
+            }
+            _ => None,
         }
-        _ => None,
-    }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), probe)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn render_members_list(
