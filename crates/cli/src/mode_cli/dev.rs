@@ -521,62 +521,48 @@ pub async fn launch_local_dev_cluster(workspace_root: &Path) -> ModeExecutionRes
     launch_local_dev_cluster_with_ports(workspace_root, 0, 0).await
 }
 
-/// Spawns local dev cluster on the specified `master_tcp_port` and `web_ui_port` (either or both
-/// may be `0` to let the master pick ephemeral loopback ports and report them via port files),
-/// waiting for both port files before spawning workers and polling `/api/status` until both register.
-pub async fn launch_local_dev_cluster_with_ports(
-    workspace_root: &Path,
-    master_tcp_port: u16,
-    web_ui_port: u16,
-) -> ModeExecutionResult {
-    let mut res = ModeExecutionResult::new(WorkflowMode::Dev, "cluster");
-    let start = Instant::now();
-    if master_tcp_port != 0 && master_tcp_port == web_ui_port {
-        // TEST-43: the master would take the port for its grid listener, fail to bind its dashboard
-        // there, keep running without it, and the wait below would end after 8 s with no reason.
-        res.success = false;
-        res.exit_code = Some(1);
-        res.stderr = format!(
-            "The master port and the dashboard port are both {web_ui_port}; they must differ"
-        );
-        return res;
+struct DevClusterPaths {
+    pid_file: PathBuf,
+    json_file: PathBuf,
+    master_port_file: PathBuf,
+    dash_port_file: PathBuf,
+    master_log: PathBuf,
+    isolated_home: Option<PathBuf>,
+}
+
+struct DevWorkerSpec<'a> {
+    name: &'a str,
+    pid_tag: &'a str,
+    cores: &'a str,
+    ram_mb: &'a str,
+    simulate_gpu: bool,
+}
+
+fn fail_cluster_launch(
+    res: &mut ModeExecutionResult,
+    start: Instant,
+    children: &mut [&mut std::process::Child],
+    paths: &DevClusterPaths,
+    set_duration: bool,
+    stderr: String,
+) {
+    cleanup_failed_cluster_launch(
+        children,
+        &paths.pid_file,
+        &paths.json_file,
+        &paths.master_port_file,
+        &paths.dash_port_file,
+        paths.isolated_home.as_deref(),
+    );
+    if set_duration {
+        res.duration_ms = start.elapsed().as_millis() as u64;
     }
+    res.success = false;
+    res.exit_code = Some(1);
+    res.stderr = stderr;
+}
 
-    let pid_file = workspace_root.join(".dev_cluster.pids");
-    let json_file = workspace_root.join(".dev_cluster.json");
-    let master_port_file = workspace_root.join(".dev_cluster.master_port");
-    let dash_port_file = workspace_root.join(".dev_cluster.dashboard_port");
-    if pid_file.exists() || json_file.exists() {
-        let stop_res = stop_local_dev_cluster(workspace_root).await;
-        if !stop_res.success {
-            res.duration_ms = start.elapsed().as_millis() as u64;
-            res.success = false;
-            res.exit_code = stop_res.exit_code.or(Some(1));
-            res.stderr = format!(
-                "Failed to stop existing dev cluster before launch: {}",
-                if stop_res.stderr.is_empty() {
-                    &stop_res.stdout
-                } else {
-                    &stop_res.stderr
-                }
-            );
-            return res;
-        }
-    }
-    let _ = fs::remove_file(&master_port_file);
-    let _ = fs::remove_file(&dash_port_file);
-
-    // When workspace_root is a temporary/non-workspace directory (e.g. during integration tests),
-    // isolate child HOME/USERPROFILE and config inside workspace_root so the host's real HOME is never touched.
-    let isolated_home = if workspace_root.join("Cargo.toml").exists() {
-        None
-    } else {
-        let home_dir = workspace_root.join(".dev_cluster_home");
-        let _ = fs::create_dir_all(&home_dir);
-        let _ = fs::write(home_dir.join("rusty-grid.toml"), "");
-        Some(home_dir)
-    };
-
+fn resolve_dev_cluster_binary(workspace_root: &Path) -> Result<PathBuf, (Option<i32>, String)> {
     let bin_name = if cfg!(windows) {
         "rusty-grid.exe"
     } else {
@@ -615,33 +601,34 @@ pub async fn launch_local_dev_cluster_with_ports(
                     }
                 }
                 Ok(out) => {
-                    res.success = false;
-                    res.exit_code = out.status.code().or(Some(1));
-                    res.stderr = format!(
-                        "Failed to build rusty-grid binary: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                    return res;
+                    return Err((
+                        out.status.code().or(Some(1)),
+                        format!(
+                            "Failed to build rusty-grid binary: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
+                    ));
                 }
                 Err(e) => {
-                    res.success = false;
-                    res.exit_code = Some(1);
-                    res.stderr = format!("Failed to build rusty-grid binary: {}", e);
-                    return res;
+                    return Err((Some(1), format!("Failed to build rusty-grid binary: {}", e)));
                 }
             }
         }
     }
+    Ok(target_bin)
+}
 
-    let mut spawned_pids = Vec::new();
-    let mut pid_start_times: std::collections::BTreeMap<String, u64> =
-        std::collections::BTreeMap::new();
-
-    #[cfg(windows)]
-    clear_current_process_stdio_inherit_flags();
-
-    let mut master_cmd = Command::new(&target_bin);
-    if let Some(ref home_dir) = isolated_home {
+fn spawn_dev_master(
+    target_bin: &Path,
+    workspace_root: &Path,
+    master_tcp_port: u16,
+    web_ui_port: u16,
+    paths: &DevClusterPaths,
+    spawned_pids: &mut Vec<String>,
+    pid_start_times: &mut std::collections::BTreeMap<String, u64>,
+) -> Result<std::process::Child, String> {
+    let mut master_cmd = Command::new(target_bin);
+    if let Some(ref home_dir) = paths.isolated_home {
         let cfg_path = home_dir.join("rusty-grid.toml");
         master_cmd
             .env("HOME", home_dir)
@@ -658,19 +645,18 @@ pub async fn launch_local_dev_cluster_with_ports(
         &format!("127.0.0.1:{}", master_tcp_port),
         "--port-file",
     ]);
-    master_cmd.arg(&master_port_file);
+    master_cmd.arg(&paths.master_port_file);
     master_cmd.args([
         "--web-ui-addr",
         &format!("127.0.0.1:{}", web_ui_port),
         "--dashboard-port-file",
     ]);
-    master_cmd.arg(&dash_port_file);
+    master_cmd.arg(&paths.dash_port_file);
     master_cmd.args(["--ephemeral-key", "--discovery-port", "0"]); // BUG-26
-    if let Some(ref home_dir) = isolated_home {
+    if let Some(ref home_dir) = paths.isolated_home {
         master_cmd.arg("--blob-dir").arg(home_dir.join("blobs"));
     }
-    let master_log = master_log_path(workspace_root);
-    let (master_out, master_err) = master_log_stdio(&master_log);
+    let (master_out, master_err) = master_log_stdio(&paths.master_log);
     let master_res = rusty_grid_core::process_spawn::spawn_std(
         master_cmd
             .current_dir(workspace_root)
@@ -678,61 +664,25 @@ pub async fn launch_local_dev_cluster_with_ports(
             .stdout(master_out)
             .stderr(master_err),
     );
-
-    let mut master_child = match master_res {
+    match master_res {
         Ok(child) => {
             let pid = child.id();
             spawned_pids.push(format!("master:{}", pid));
             if let Some(st) = query_process_start_time(pid) {
                 pid_start_times.insert(pid.to_string(), st);
             }
-            child
+            Ok(child)
         }
-        Err(e) => {
-            cleanup_failed_cluster_launch(
-                &mut [],
-                &pid_file,
-                &json_file,
-                &master_port_file,
-                &dash_port_file,
-                isolated_home.as_deref(),
-            );
-            res.success = false;
-            res.exit_code = Some(1);
-            res.stderr = format!("Failed to spawn Master: {}", e);
-            return res;
-        }
-    };
-    let master_pid = master_child.id();
-
-    if let Err(e) = write_cluster_tracking_files(
-        &pid_file,
-        &json_file,
-        master_pid,
-        master_tcp_port,
-        web_ui_port,
-        &spawned_pids,
-        &pid_start_times,
-    ) {
-        cleanup_failed_cluster_launch(
-            &mut [&mut master_child],
-            &pid_file,
-            &json_file,
-            &master_port_file,
-            &dash_port_file,
-            isolated_home.as_deref(),
-        );
-        res.duration_ms = start.elapsed().as_millis() as u64;
-        res.success = false;
-        res.exit_code = Some(1);
-        res.stderr = format!(
-            "Failed to write cluster tracking files ({}): {}",
-            pid_file.display(),
-            e
-        );
-        return res;
+        Err(e) => Err(format!("Failed to spawn Master: {}", e)),
     }
+}
 
+async fn wait_for_dev_master_ports(
+    master_child: &mut std::process::Child,
+    master_tcp_port: u16,
+    web_ui_port: u16,
+    paths: &DevClusterPaths,
+) -> Result<(u16, u16), String> {
     // Wait for both `--port-file` and `--dashboard-port-file` before spawning workers so port `0`
     // resolves to real OS-picked loopback ports without bind-and-drop (TEST-52).
     let port_deadline = Instant::now() + Duration::from_secs(8);
@@ -740,17 +690,6 @@ pub async fn launch_local_dev_cluster_with_ports(
     while Instant::now() < port_deadline {
         match master_child.try_wait() {
             Ok(Some(status)) => {
-                cleanup_failed_cluster_launch(
-                    &mut [&mut master_child],
-                    &pid_file,
-                    &json_file,
-                    &master_port_file,
-                    &dash_port_file,
-                    isolated_home.as_deref(),
-                );
-                res.duration_ms = start.elapsed().as_millis() as u64;
-                res.success = false;
-                res.exit_code = Some(1);
                 let exit_msg = match (master_tcp_port, web_ui_port) {
                     (0, 0) => format!(
                         "Master process exited immediately with {status} before writing its port files; see the log below"
@@ -765,32 +704,19 @@ pub async fn launch_local_dev_cluster_with_ports(
                         "Master process exited immediately with {status} (port 127.0.0.1:{mp} or 127.0.0.1:{wp} may already be in use)"
                     ),
                 };
-                res.stderr = with_master_log_tail(exit_msg, &master_log);
-                return res;
+                return Err(with_master_log_tail(exit_msg, &paths.master_log));
             }
             Ok(None) => {}
             Err(e) => {
-                cleanup_failed_cluster_launch(
-                    &mut [&mut master_child],
-                    &pid_file,
-                    &json_file,
-                    &master_port_file,
-                    &dash_port_file,
-                    isolated_home.as_deref(),
-                );
-                res.duration_ms = start.elapsed().as_millis() as u64;
-                res.success = false;
-                res.exit_code = Some(1);
-                res.stderr = with_master_log_tail(
+                return Err(with_master_log_tail(
                     format!("Failed to check status of Master: {e}"),
-                    &master_log,
-                );
-                return res;
+                    &paths.master_log,
+                ));
             }
         }
         if let (Some(mp), Some(wp)) = (
-            read_bound_port(&master_port_file, master_tcp_port),
-            read_bound_port(&dash_port_file, web_ui_port),
+            read_bound_port(&paths.master_port_file, master_tcp_port),
+            read_bound_port(&paths.dash_port_file, web_ui_port),
         ) {
             resolved_ports = Some((mp, wp));
             break;
@@ -798,245 +724,94 @@ pub async fn launch_local_dev_cluster_with_ports(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let (actual_master_port, actual_web_ui_port) = match resolved_ports {
-        Some(ports) => ports,
-        None => {
-            let reason = if read_bound_port(&master_port_file, master_tcp_port).is_none() {
-                format!(
-                    "Master port file ({}) did not appear within 8s for 127.0.0.1:{master_tcp_port}",
-                    master_port_file.display()
-                )
-            } else {
-                format!(
-                    "Dashboard port file ({}) did not appear within 8s for 127.0.0.1:{web_ui_port}",
-                    dash_port_file.display()
-                )
-            };
-            cleanup_failed_cluster_launch(
-                &mut [&mut master_child],
-                &pid_file,
-                &json_file,
-                &master_port_file,
-                &dash_port_file,
-                isolated_home.as_deref(),
-            );
-            res.duration_ms = start.elapsed().as_millis() as u64;
-            res.success = false;
-            res.exit_code = Some(1);
-            res.stderr = with_master_log_tail(reason, &master_log);
-            return res;
-        }
-    };
+    resolved_ports.ok_or_else(|| {
+        let reason = if read_bound_port(&paths.master_port_file, master_tcp_port).is_none() {
+            format!(
+                "Master port file ({}) did not appear within 8s for 127.0.0.1:{master_tcp_port}",
+                paths.master_port_file.display()
+            )
+        } else {
+            format!(
+                "Dashboard port file ({}) did not appear within 8s for 127.0.0.1:{web_ui_port}",
+                paths.dash_port_file.display()
+            )
+        };
+        with_master_log_tail(reason, &paths.master_log)
+    })
+}
 
-    let mut w1_cmd = Command::new(&target_bin);
-    if let Some(ref home_dir) = isolated_home {
+fn spawn_dev_worker(
+    target_bin: &Path,
+    workspace_root: &Path,
+    actual_master_port: u16,
+    spec: &DevWorkerSpec<'_>,
+    isolated_home: Option<&Path>,
+    spawned_pids: &mut Vec<String>,
+    pid_start_times: &mut std::collections::BTreeMap<String, u64>,
+) -> Result<std::process::Child, String> {
+    let mut cmd = Command::new(target_bin);
+    let master_arg = format!("127.0.0.1:{}", actual_master_port);
+    let sandbox_dir = if let Some(home_dir) = isolated_home {
         let cfg_path = home_dir.join("rusty-grid.toml");
-        let sandbox_dir = home_dir.join("sandboxes");
-        let _ = fs::create_dir_all(&sandbox_dir);
-        w1_cmd
-            .env("HOME", home_dir)
+        let sdir = home_dir.join("sandboxes");
+        let _ = fs::create_dir_all(&sdir);
+        cmd.env("HOME", home_dir)
             .env("USERPROFILE", home_dir)
             .env_remove("OXIDESWARM_SECRET")
             .env_remove("OXIDESWARM_SECRET_FILE")
             .env_remove("RUSTY_GRID_CONFIG")
             .arg("--config")
             .arg(&cfg_path);
-        w1_cmd.args([
-            "worker",
-            "--master",
-            &format!("127.0.0.1:{}", actual_master_port),
-            "--name",
-            "dev-worker-cpu-1",
-            "--cores",
-            "4",
-            "--ram",
-            "8192",
-            "--no-portal",
-            "--sandbox-base-dir",
-        ]);
-        w1_cmd.arg(&sandbox_dir);
+        Some(sdir)
     } else {
-        w1_cmd.args([
-            "worker",
-            "--master",
-            &format!("127.0.0.1:{}", actual_master_port),
-            "--name",
-            "dev-worker-cpu-1",
-            "--cores",
-            "4",
-            "--ram",
-            "8192",
-            "--no-portal",
-        ]);
+        None
+    };
+    cmd.args([
+        "worker",
+        "--master",
+        &master_arg,
+        "--name",
+        spec.name,
+        "--cores",
+        spec.cores,
+        "--ram",
+        spec.ram_mb,
+    ]);
+    if spec.simulate_gpu {
+        cmd.arg("--simulate-gpu");
     }
-    let w1_res = rusty_grid_core::process_spawn::spawn_std(
-        w1_cmd
-            .current_dir(workspace_root)
+    cmd.arg("--no-portal");
+    if let Some(ref sdir) = sandbox_dir {
+        cmd.arg("--sandbox-base-dir").arg(sdir);
+    }
+    let res = rusty_grid_core::process_spawn::spawn_std(
+        cmd.current_dir(workspace_root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
     );
-
-    let mut w1_child = match w1_res {
+    match res {
         Ok(child) => {
             let pid = child.id();
-            spawned_pids.push(format!("worker_cpu:{}", pid));
+            spawned_pids.push(format!("{}:{}", spec.pid_tag, pid));
             if let Some(st) = query_process_start_time(pid) {
                 pid_start_times.insert(pid.to_string(), st);
             }
-            child
+            Ok(child)
         }
-        Err(e) => {
-            cleanup_failed_cluster_launch(
-                &mut [&mut master_child],
-                &pid_file,
-                &json_file,
-                &master_port_file,
-                &dash_port_file,
-                isolated_home.as_deref(),
-            );
-            res.duration_ms = start.elapsed().as_millis() as u64;
-            res.success = false;
-            res.exit_code = Some(1);
-            res.stderr = format!("Failed to spawn worker dev-worker-cpu-1: {}", e);
-            return res;
-        }
-    };
-
-    if let Err(e) = write_cluster_tracking_files(
-        &pid_file,
-        &json_file,
-        master_pid,
-        actual_master_port,
-        actual_web_ui_port,
-        &spawned_pids,
-        &pid_start_times,
-    ) {
-        cleanup_failed_cluster_launch(
-            &mut [&mut master_child, &mut w1_child],
-            &pid_file,
-            &json_file,
-            &master_port_file,
-            &dash_port_file,
-            isolated_home.as_deref(),
-        );
-        res.duration_ms = start.elapsed().as_millis() as u64;
-        res.success = false;
-        res.exit_code = Some(1);
-        res.stderr = format!(
-            "Failed to write cluster tracking files ({}): {}",
-            pid_file.display(),
-            e
-        );
-        return res;
+        Err(e) => Err(format!("Failed to spawn worker {}: {}", spec.name, e)),
     }
+}
 
-    let mut w2_cmd = Command::new(&target_bin);
-    if let Some(ref home_dir) = isolated_home {
-        let cfg_path = home_dir.join("rusty-grid.toml");
-        let sandbox_dir = home_dir.join("sandboxes");
-        let _ = fs::create_dir_all(&sandbox_dir);
-        w2_cmd
-            .env("HOME", home_dir)
-            .env("USERPROFILE", home_dir)
-            .env_remove("OXIDESWARM_SECRET")
-            .env_remove("OXIDESWARM_SECRET_FILE")
-            .env_remove("RUSTY_GRID_CONFIG")
-            .arg("--config")
-            .arg(&cfg_path);
-        w2_cmd.args([
-            "worker",
-            "--master",
-            &format!("127.0.0.1:{}", actual_master_port),
-            "--name",
-            "dev-worker-sim-gpu-2",
-            "--cores",
-            "8",
-            "--ram",
-            "16384",
-            "--simulate-gpu",
-            "--no-portal",
-            "--sandbox-base-dir",
-        ]);
-        w2_cmd.arg(&sandbox_dir);
-    } else {
-        w2_cmd.args([
-            "worker",
-            "--master",
-            &format!("127.0.0.1:{}", actual_master_port),
-            "--name",
-            "dev-worker-sim-gpu-2",
-            "--cores",
-            "8",
-            "--ram",
-            "16384",
-            "--simulate-gpu",
-            "--no-portal",
-        ]);
-    }
-    let w2_res = rusty_grid_core::process_spawn::spawn_std(
-        w2_cmd
-            .current_dir(workspace_root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null()),
-    );
-
-    let mut w2_child = match w2_res {
-        Ok(child) => {
-            let pid = child.id();
-            spawned_pids.push(format!("worker_gpu:{}", pid));
-            if let Some(st) = query_process_start_time(pid) {
-                pid_start_times.insert(pid.to_string(), st);
-            }
-            child
-        }
-        Err(e) => {
-            cleanup_failed_cluster_launch(
-                &mut [&mut master_child, &mut w1_child],
-                &pid_file,
-                &json_file,
-                &master_port_file,
-                &dash_port_file,
-                isolated_home.as_deref(),
-            );
-            res.duration_ms = start.elapsed().as_millis() as u64;
-            res.success = false;
-            res.exit_code = Some(1);
-            res.stderr = format!("Failed to spawn worker dev-worker-sim-gpu-2: {}", e);
-            return res;
-        }
-    };
-
-    if let Err(e) = write_cluster_tracking_files(
-        &pid_file,
-        &json_file,
-        master_pid,
-        actual_master_port,
-        actual_web_ui_port,
-        &spawned_pids,
-        &pid_start_times,
-    ) {
-        cleanup_failed_cluster_launch(
-            &mut [&mut master_child, &mut w1_child, &mut w2_child],
-            &pid_file,
-            &json_file,
-            &master_port_file,
-            &dash_port_file,
-            isolated_home.as_deref(),
-        );
-        res.duration_ms = start.elapsed().as_millis() as u64;
-        res.success = false;
-        res.exit_code = Some(1);
-        res.stderr = format!(
-            "Failed to write cluster tracking files ({}): {}",
-            pid_file.display(),
-            e
-        );
-        return res;
-    }
-
-    let bearer_token = if let Some(ref home_dir) = isolated_home {
+async fn wait_for_dev_cluster_ready(
+    master_child: &mut std::process::Child,
+    w1_child: &mut std::process::Child,
+    w2_child: &mut std::process::Child,
+    actual_master_port: u16,
+    actual_web_ui_port: u16,
+    paths: &DevClusterPaths,
+) -> Result<(), String> {
+    let bearer_token = if let Some(ref home_dir) = paths.isolated_home {
         let secret_file = home_dir.join(".oxideswarm").join("cluster.secret");
         ClusterSecret::load_file(&secret_file)
             .ok()
@@ -1045,7 +820,6 @@ pub async fn launch_local_dev_cluster_with_ports(
         resolve_dashboard_bearer_token()
     };
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut cluster_ready = false;
     let failure_reason = format!(
         "Timed out waiting for master on http://127.0.0.1:{actual_web_ui_port}/api/status and both workers to register on 127.0.0.1:{actual_master_port}"
     );
@@ -1053,9 +827,9 @@ pub async fn launch_local_dev_cluster_with_ports(
     while Instant::now() < deadline {
         let mut child_failed: Option<String> = None;
         for (label, child) in [
-            ("Master", &mut master_child),
-            ("Worker dev-worker-cpu-1", &mut w1_child),
-            ("Worker dev-worker-sim-gpu-2", &mut w2_child),
+            ("Master", &mut *master_child),
+            ("Worker dev-worker-cpu-1", &mut *w1_child),
+            ("Worker dev-worker-sim-gpu-2", &mut *w2_child),
         ] {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -1070,19 +844,7 @@ pub async fn launch_local_dev_cluster_with_ports(
             }
         }
         if let Some(reason) = child_failed {
-            cleanup_failed_cluster_launch(
-                &mut [&mut master_child, &mut w1_child, &mut w2_child],
-                &pid_file,
-                &json_file,
-                &master_port_file,
-                &dash_port_file,
-                isolated_home.as_deref(),
-            );
-            res.duration_ms = start.elapsed().as_millis() as u64;
-            res.success = false;
-            res.exit_code = Some(1);
-            res.stderr = with_master_log_tail(reason, &master_log);
-            return res;
+            return Err(with_master_log_tail(reason, &paths.master_log));
         }
 
         if let Ok((status_code, body)) =
@@ -1098,8 +860,7 @@ pub async fn launch_local_dev_cluster_with_ports(
                             w.get("name").and_then(|n| n.as_str()) == Some("dev-worker-sim-gpu-2")
                         });
                         if has_w1 && has_w2 {
-                            cluster_ready = true;
-                            break;
+                            return Ok(());
                         }
                     }
                 }
@@ -1109,22 +870,95 @@ pub async fn launch_local_dev_cluster_with_ports(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    if !cluster_ready {
-        cleanup_failed_cluster_launch(
-            &mut [&mut master_child, &mut w1_child, &mut w2_child],
-            &pid_file,
-            &json_file,
-            &master_port_file,
-            &dash_port_file,
-            isolated_home.as_deref(),
-        );
-        res.duration_ms = start.elapsed().as_millis() as u64;
-        res.success = false;
-        res.exit_code = Some(1);
-        res.stderr = with_master_log_tail(failure_reason, &master_log);
-        return res;
-    }
+    Err(with_master_log_tail(failure_reason, &paths.master_log))
+}
 
+async fn prepare_dev_cluster_paths(
+    workspace_root: &Path,
+) -> Result<DevClusterPaths, (Option<i32>, String)> {
+    let pid_file = workspace_root.join(".dev_cluster.pids");
+    let json_file = workspace_root.join(".dev_cluster.json");
+    let master_port_file = workspace_root.join(".dev_cluster.master_port");
+    let dash_port_file = workspace_root.join(".dev_cluster.dashboard_port");
+    if pid_file.exists() || json_file.exists() {
+        let stop_res = stop_local_dev_cluster(workspace_root).await;
+        if !stop_res.success {
+            return Err((
+                stop_res.exit_code.or(Some(1)),
+                format!(
+                    "Failed to stop existing dev cluster before launch: {}",
+                    if stop_res.stderr.is_empty() {
+                        &stop_res.stdout
+                    } else {
+                        &stop_res.stderr
+                    }
+                ),
+            ));
+        }
+    }
+    let _ = fs::remove_file(&master_port_file);
+    let _ = fs::remove_file(&dash_port_file);
+
+    // When workspace_root is a temporary/non-workspace directory (e.g. during integration tests),
+    // isolate child HOME/USERPROFILE and config inside workspace_root so the host's real HOME is never touched.
+    let isolated_home = if workspace_root.join("Cargo.toml").exists() {
+        None
+    } else {
+        let home_dir = workspace_root.join(".dev_cluster_home");
+        let _ = fs::create_dir_all(&home_dir);
+        let _ = fs::write(home_dir.join("rusty-grid.toml"), "");
+        Some(home_dir)
+    };
+    Ok(DevClusterPaths {
+        pid_file,
+        json_file,
+        master_port_file,
+        dash_port_file,
+        master_log: master_log_path(workspace_root),
+        isolated_home,
+    })
+}
+
+fn write_cluster_tracking_or_err(
+    paths: &DevClusterPaths,
+    master_pid: u32,
+    master_tcp_port: u16,
+    web_ui_port: u16,
+    spawned_pids: &[String],
+    pid_start_times: &std::collections::BTreeMap<String, u64>,
+) -> Result<(), String> {
+    write_cluster_tracking_files(
+        &paths.pid_file,
+        &paths.json_file,
+        master_pid,
+        master_tcp_port,
+        web_ui_port,
+        spawned_pids,
+        pid_start_times,
+    )
+    .map_err(|e| {
+        format!(
+            "Failed to write cluster tracking files ({}): {}",
+            paths.pid_file.display(),
+            e
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_launched_dev_cluster(
+    mut res: ModeExecutionResult,
+    start: Instant,
+    paths: &DevClusterPaths,
+    master_child: std::process::Child,
+    w1_child: std::process::Child,
+    w2_child: std::process::Child,
+    actual_master_port: u16,
+    actual_web_ui_port: u16,
+    spawned_pids: &[String],
+    pid_start_times: &mut std::collections::BTreeMap<String, u64>,
+) -> ModeExecutionResult {
+    let master_pid = master_child.id();
     // Backfill any start times that were not yet populated at the instant of `spawn()`,
     // and retain the `Child` handles so an in-process `stop_local_dev_cluster` can reap them.
     for pid in [master_pid, w1_child.id(), w2_child.id()] {
@@ -1137,18 +971,18 @@ pub async fn launch_local_dev_cluster_with_ports(
         }
     }
     let _ = write_cluster_tracking_files(
-        &pid_file,
-        &json_file,
+        &paths.pid_file,
+        &paths.json_file,
         master_pid,
         actual_master_port,
         actual_web_ui_port,
-        &spawned_pids,
-        &pid_start_times,
+        spawned_pids,
+        pid_start_times,
     );
     register_spawned_cluster_children(vec![master_child, w1_child, w2_child]);
 
-    let _ = fs::remove_file(&master_port_file);
-    let _ = fs::remove_file(&dash_port_file);
+    let _ = fs::remove_file(&paths.master_port_file);
+    let _ = fs::remove_file(&paths.dash_port_file);
 
     res.duration_ms = start.elapsed().as_millis() as u64;
     res.success = true;
@@ -1158,8 +992,8 @@ pub async fn launch_local_dev_cluster_with_ports(
         actual_master_port,
         master_pid,
         actual_web_ui_port,
-        pid_file.display(),
-        json_file.display()
+        paths.pid_file.display(),
+        paths.json_file.display()
     );
 
     res = res.with_metric("master_pid", master_pid);
@@ -1171,6 +1005,259 @@ pub async fn launch_local_dev_cluster_with_ports(
     res = res.with_metric("web_ui_port", actual_web_ui_port);
 
     res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_dev_workers_and_track(
+    res: &mut ModeExecutionResult,
+    start: Instant,
+    target_bin: &Path,
+    workspace_root: &Path,
+    ports: (u16, u16),
+    paths: &DevClusterPaths,
+    master_child: &mut std::process::Child,
+    spawned_pids: &mut Vec<String>,
+    pid_start_times: &mut std::collections::BTreeMap<String, u64>,
+) -> Option<(std::process::Child, std::process::Child)> {
+    let (actual_master_port, actual_web_ui_port) = ports;
+    let master_pid = master_child.id();
+    let w1_spec = DevWorkerSpec {
+        name: "dev-worker-cpu-1",
+        pid_tag: "worker_cpu",
+        cores: "4",
+        ram_mb: "8192",
+        simulate_gpu: false,
+    };
+    let mut w1_child = match spawn_dev_worker(
+        target_bin,
+        workspace_root,
+        actual_master_port,
+        &w1_spec,
+        paths.isolated_home.as_deref(),
+        spawned_pids,
+        pid_start_times,
+    ) {
+        Ok(child) => child,
+        Err(stderr) => {
+            fail_cluster_launch(res, start, &mut [master_child], paths, true, stderr);
+            return None;
+        }
+    };
+
+    if let Err(msg) = write_cluster_tracking_or_err(
+        paths,
+        master_pid,
+        actual_master_port,
+        actual_web_ui_port,
+        spawned_pids,
+        pid_start_times,
+    ) {
+        fail_cluster_launch(
+            res,
+            start,
+            &mut [master_child, &mut w1_child],
+            paths,
+            true,
+            msg,
+        );
+        return None;
+    }
+
+    let w2_spec = DevWorkerSpec {
+        name: "dev-worker-sim-gpu-2",
+        pid_tag: "worker_gpu",
+        cores: "8",
+        ram_mb: "16384",
+        simulate_gpu: true,
+    };
+    let mut w2_child = match spawn_dev_worker(
+        target_bin,
+        workspace_root,
+        actual_master_port,
+        &w2_spec,
+        paths.isolated_home.as_deref(),
+        spawned_pids,
+        pid_start_times,
+    ) {
+        Ok(child) => child,
+        Err(stderr) => {
+            fail_cluster_launch(
+                res,
+                start,
+                &mut [master_child, &mut w1_child],
+                paths,
+                true,
+                stderr,
+            );
+            return None;
+        }
+    };
+
+    if let Err(msg) = write_cluster_tracking_or_err(
+        paths,
+        master_pid,
+        actual_master_port,
+        actual_web_ui_port,
+        spawned_pids,
+        pid_start_times,
+    ) {
+        fail_cluster_launch(
+            res,
+            start,
+            &mut [master_child, &mut w1_child, &mut w2_child],
+            paths,
+            true,
+            msg,
+        );
+        return None;
+    }
+
+    Some((w1_child, w2_child))
+}
+
+/// Spawns local dev cluster on the specified `master_tcp_port` and `web_ui_port` (either or both
+/// may be `0` to let the master pick ephemeral loopback ports and report them via port files),
+/// waiting for both port files before spawning workers and polling `/api/status` until both register.
+pub async fn launch_local_dev_cluster_with_ports(
+    workspace_root: &Path,
+    master_tcp_port: u16,
+    web_ui_port: u16,
+) -> ModeExecutionResult {
+    let mut res = ModeExecutionResult::new(WorkflowMode::Dev, "cluster");
+    let start = Instant::now();
+    if master_tcp_port != 0 && master_tcp_port == web_ui_port {
+        // TEST-43: the master would take the port for its grid listener, fail to bind its dashboard
+        // there, keep running without it, and the wait below would end after 8 s with no reason.
+        res.success = false;
+        res.exit_code = Some(1);
+        res.stderr = format!(
+            "The master port and the dashboard port are both {web_ui_port}; they must differ"
+        );
+        return res;
+    }
+
+    let paths = match prepare_dev_cluster_paths(workspace_root).await {
+        Ok(p) => p,
+        Err((code, stderr)) => {
+            res.duration_ms = start.elapsed().as_millis() as u64;
+            res.success = false;
+            res.exit_code = code;
+            res.stderr = stderr;
+            return res;
+        }
+    };
+
+    let target_bin = match resolve_dev_cluster_binary(workspace_root) {
+        Ok(bin) => bin,
+        Err((code, stderr)) => {
+            res.success = false;
+            res.exit_code = code;
+            res.stderr = stderr;
+            return res;
+        }
+    };
+
+    let mut spawned_pids = Vec::new();
+    let mut pid_start_times: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+
+    #[cfg(windows)]
+    clear_current_process_stdio_inherit_flags();
+
+    let mut master_child = match spawn_dev_master(
+        &target_bin,
+        workspace_root,
+        master_tcp_port,
+        web_ui_port,
+        &paths,
+        &mut spawned_pids,
+        &mut pid_start_times,
+    ) {
+        Ok(child) => child,
+        Err(stderr) => {
+            fail_cluster_launch(&mut res, start, &mut [], &paths, false, stderr);
+            return res;
+        }
+    };
+    let master_pid = master_child.id();
+
+    if let Err(msg) = write_cluster_tracking_or_err(
+        &paths,
+        master_pid,
+        master_tcp_port,
+        web_ui_port,
+        &spawned_pids,
+        &pid_start_times,
+    ) {
+        fail_cluster_launch(&mut res, start, &mut [&mut master_child], &paths, true, msg);
+        return res;
+    }
+
+    let (actual_master_port, actual_web_ui_port) =
+        match wait_for_dev_master_ports(&mut master_child, master_tcp_port, web_ui_port, &paths)
+            .await
+        {
+            Ok(ports) => ports,
+            Err(stderr) => {
+                fail_cluster_launch(
+                    &mut res,
+                    start,
+                    &mut [&mut master_child],
+                    &paths,
+                    true,
+                    stderr,
+                );
+                return res;
+            }
+        };
+
+    let Some((mut w1_child, mut w2_child)) = spawn_dev_workers_and_track(
+        &mut res,
+        start,
+        &target_bin,
+        workspace_root,
+        (actual_master_port, actual_web_ui_port),
+        &paths,
+        &mut master_child,
+        &mut spawned_pids,
+        &mut pid_start_times,
+    ) else {
+        return res;
+    };
+
+    if let Err(stderr) = wait_for_dev_cluster_ready(
+        &mut master_child,
+        &mut w1_child,
+        &mut w2_child,
+        actual_master_port,
+        actual_web_ui_port,
+        &paths,
+    )
+    .await
+    {
+        fail_cluster_launch(
+            &mut res,
+            start,
+            &mut [&mut master_child, &mut w1_child, &mut w2_child],
+            &paths,
+            true,
+            stderr,
+        );
+        return res;
+    }
+
+    finalize_launched_dev_cluster(
+        res,
+        start,
+        &paths,
+        master_child,
+        w1_child,
+        w2_child,
+        actual_master_port,
+        actual_web_ui_port,
+        &spawned_pids,
+        &mut pid_start_times,
+    )
 }
 
 fn tracking_file_unix_secs(pid_file: &Path, json_file: &Path) -> Option<u64> {
