@@ -6,12 +6,19 @@ Checks:
 2. Absence of CRLF (\\r\\n) in any tracked .sh shell scripts.
 3. Genuine absence of all 6 legacy status files.
 4. Presence, CFF 1.2.0 required fields, LF endings, and Cargo.toml workspace parity for CITATION.cff.
+5. Absence of real machine hostnames (Windows DESKTOP-/LAPTOP- + 7 alnum, macOS <name>s-MacBook)
+   in tracked files outside a short synthetic allowlist, plus pre-push diff comparison against
+   the local machine hostname without writing the hostname anywhere (TEST-140).
 """
 
 import datetime
 import os
+import platform
 import re
+import socket
 import subprocess
+import sys
+import tempfile
 import unittest
 import urllib.parse
 
@@ -23,6 +30,274 @@ except ModuleNotFoundError:  # Python < 3.11 fallback
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 FENCE_CHARS = ("```", "~~~")
+
+
+def tracked_files_all(repo_root: str):
+    """Returns all git-tracked files in `repo_root`, falling back to os.walk."""
+    try:
+        out = subprocess.check_output(
+            ["git", "ls-files"],
+            cwd=repo_root,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        paths = []
+        for rel in out.splitlines():
+            rel = rel.strip()
+            if not rel:
+                continue
+            full = os.path.join(repo_root, rel)
+            if os.path.isfile(full):
+                paths.append(full)
+        if paths:
+            return paths
+    except Exception:
+        pass
+
+    result = []
+    for root, dirs, files in os.walk(repo_root):
+        dirs[:] = [
+            d
+            for d in dirs
+            if not d.startswith(".") and d not in ("target", "node_modules", ".agents")
+        ]
+        for file in files:
+            result.append(os.path.join(root, file))
+    return result
+
+
+# Short explicit allowlist of invented synthetic machine names used in privacy/redaction tests
+# and docs (compared case-insensitively). Never add a real workstation hostname here.
+ALLOWED_SYNTHETIC_HOSTNAMES = frozenset({
+    "desktop-ab12cd3",
+    "desktop-ef45gh6",
+    "alexs-macbook-pro",
+})
+
+# Matches default Windows hostnames (`DESKTOP-` or `LAPTOP-` + 7 letters/digits; lowercase form
+# requires at least one digit so ordinary prose like `desktop-healthy` or `laptop-battery` is
+# unaffected) and default macOS hostnames (`<name>s-MacBook`, with optional model suffix).
+REAL_MACHINE_NAME_PATTERNS = (
+    re.compile(r"(?<![A-Za-z0-9])(?:DESKTOP|LAPTOP)-[A-Z0-9]{7}(?![A-Za-z0-9])"),
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:DESKTOP|LAPTOP)-(?=[A-Za-z0-9]{7}(?![A-Za-z0-9]))"
+        r"(?=[A-Za-z]*[0-9])[A-Za-z0-9]{7}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9])[A-Za-z0-9][A-Za-z0-9_-]*s-MacBook(?:-[A-Za-z0-9]+)?(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+)
+
+GENERIC_HOSTNAMES = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "ip6-localhost",
+    "ubuntu",
+    "linux",
+    "macos",
+    "windows",
+    "runner",
+    "github",
+})
+
+
+def find_machine_name_violations_in_text(
+    text: str,
+    allowlist=ALLOWED_SYNTHETIC_HOSTNAMES,
+):
+    """Returns `(line_number, matched_name)` tuples for unlisted machine names in `text`."""
+    allowed = {name.lower() for name in allowlist}
+    violations = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        seen_on_line = set()
+        for pat in REAL_MACHINE_NAME_PATTERNS:
+            for match in pat.finditer(line):
+                token = match.group(0)
+                key = token.lower()
+                if key in allowed or (match.start(), key) in seen_on_line:
+                    continue
+                seen_on_line.add((match.start(), key))
+                violations.append((line_no, token))
+    return violations
+
+
+def scan_files_for_machine_names(
+    repo_root: str,
+    file_paths=None,
+    allowlist=ALLOWED_SYNTHETIC_HOSTNAMES,
+):
+    """Scans tracked text files for unlisted Windows/macOS machine names."""
+    paths = tracked_files_all(repo_root) if file_paths is None else list(file_paths)
+    violations = []
+    for path in paths:
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        hits = find_machine_name_violations_in_text(text, allowlist=allowlist)
+        if hits:
+            rel_path = os.path.relpath(path, repo_root)
+            for line_no, token in hits:
+                violations.append((rel_path, line_no, token))
+    return violations
+
+
+def local_hostname_candidates(raw_hostnames=None):
+    """Collects non-generic local machine hostname tokens without persisting or printing them."""
+    if raw_hostnames is None:
+        raw_hostnames = (
+            socket.gethostname(),
+            platform.node(),
+            os.environ.get("COMPUTERNAME", ""),
+            os.environ.get("HOSTNAME", ""),
+        )
+    candidates = []
+    seen = set()
+    for raw in raw_hostnames:
+        if not raw:
+            continue
+        host = str(raw).strip()
+        if not host:
+            continue
+        variants = [host]
+        if "." in host and not host.replace(".", "").isdigit():
+            variants.append(host.split(".", 1)[0])
+        for candidate in variants:
+            low = candidate.lower()
+            if (
+                len(candidate) < 5
+                or low in GENERIC_HOSTNAMES
+                or low in ALLOWED_SYNTHETIC_HOSTNAMES
+                or low in seen
+            ):
+                continue
+            seen.add(low)
+            candidates.append(candidate)
+    return candidates
+
+
+def find_hostname_leaks_in_diff(diff_text: str, hostnames):
+    """
+    Scans added lines in a unified git diff for any candidate hostname.
+
+    Returns `(rel_path, line_number)` pairs only — never returns the hostname itself.
+    """
+    patterns = [
+        re.compile(
+            r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        )
+        for name in hostnames
+        if name
+    ]
+    if not patterns:
+        return []
+
+    leaks = []
+    seen = set()
+    current_file = "<unknown>"
+    current_line = 0
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+    for line in diff_text.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target.startswith("b/"):
+                target = target[2:]
+            current_file = target
+            continue
+        if line.startswith("--- "):
+            continue
+        hunk = hunk_re.match(line)
+        if hunk:
+            current_line = int(hunk.group(1))
+            continue
+        if line.startswith("+"):
+            added = line[1:]
+            if any(pat.search(added) for pat in patterns):
+                key = (current_file, current_line)
+                if key not in seen:
+                    seen.add(key)
+                    leaks.append(key)
+            current_line += 1
+        elif line.startswith(" "):
+            current_line += 1
+    return leaks
+
+
+def format_hostname_leak_error(leaks):
+    """Formats a redacted error message for local-hostname diff leaks without naming the host."""
+    locations = ", ".join(f"{path}:{line_no}" for path, line_no in leaks)
+    return (
+        "Outgoing git diff introduces the local machine hostname at: "
+        f"{locations} (hostname omitted for privacy)"
+    )
+
+
+def _git_output_if_ok(repo_root: str, args):
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def collect_outgoing_diff(repo_root: str, base_ref=None) -> str:
+    """Collects outgoing branch commits (vs base/upstream/origin/master), staged, and unstaged diffs."""
+    chunks = []
+    bases = []
+    if base_ref is not None:
+        bases.append(base_ref)
+    else:
+        seen_shas = set()
+        for candidate in ("@{upstream}", "origin/master"):
+            sha = _git_output_if_ok(repo_root, ["rev-parse", "--verify", "--quiet", candidate])
+            if sha is not None:
+                sha = sha.strip()
+                if sha and sha not in seen_shas:
+                    seen_shas.add(sha)
+                    bases.append(candidate)
+
+    for base in bases:
+        branch_diff = _git_output_if_ok(
+            repo_root, ["diff", "--unified=0", "--no-color", f"{base}...HEAD"]
+        )
+        if branch_diff:
+            chunks.append(branch_diff)
+
+    for diff_args in (
+        ["diff", "--cached", "--unified=0", "--no-color"],
+        ["diff", "--unified=0", "--no-color"],
+    ):
+        part = _git_output_if_ok(repo_root, diff_args)
+        if part:
+            chunks.append(part)
+
+    return "\n".join(chunks)
+
+
+def check_diff_against_local_hostname(repo_root: str, base_ref=None):
+    """Compares outgoing git diff against the current machine's hostname without exposing it."""
+    diff_text = collect_outgoing_diff(repo_root, base_ref=base_ref)
+    if not diff_text:
+        return []
+    return find_hostname_leaks_in_diff(diff_text, local_hostname_candidates())
 
 
 def tracked_files_with_suffix(repo_root: str, suffix: str):
@@ -531,6 +806,142 @@ class TestMilestone1EmpiricalStress(unittest.TestCase):
         self.assertIn("text: set", out)
         self.assertIn("eol: lf", out)
 
+    def test_no_real_machine_names_in_tracked_files(self):
+        """Refuse unlisted Windows DESKTOP-/LAPTOP- + 7 alnum and macOS <name>s-MacBook names."""
+        violations = scan_files_for_machine_names(self.repo_root)
+        details = "\n".join(
+            f"  {rel}:{line_no}: {token}" for rel, line_no, token in violations
+        )
+        self.assertEqual(
+            violations,
+            [],
+            f"Found unlisted machine hostname(s) in tracked files:\n{details}",
+        )
+        print("\n[PASS] Verified tracked files contain no unlisted machine hostnames.")
+
+    def test_outgoing_diff_does_not_contain_local_hostname(self):
+        """Compare outgoing git diff against this machine's hostname without writing it anywhere."""
+        leaks = check_diff_against_local_hostname(self.repo_root)
+        self.assertEqual(leaks, [], format_hostname_leak_error(leaks))
+
+    def test_machine_name_detector_refuses_unlisted_invented_names(self):
+        """Verify invented hostnames off the allowlist are caught while synthetic examples pass."""
+        # Build unlisted synthetic names dynamically so this test file stays clean under the scanner.
+        unlisted_desktop = "DESKTOP" + "-ZZ99YY1"
+        unlisted_laptop = "LAPTOP" + "-QX12RT9"
+        unlisted_lower = "desktop" + "-ab12cd9"
+        unlisted_mac = "Jordan" + "s-MacBook-Air"
+        unlisted_mac_bare = "Taylor" + "s-MacBook"
+
+        allowed_text = "\n".join([
+            "worker=worker-DESKTOP-AB12CD3 slot=DESKTOP-AB12CD3_0",
+            "other=DESKTOP-EF45GH6.local mdns=Alexs-MacBook-Pro.local:8088",
+            "ordinary labels: desktop-healthy laptop-battery-worker MacBook-Pro DESKTOP-123",
+        ])
+        self.assertEqual(find_machine_name_violations_in_text(allowed_text), [])
+
+        bad_text = "\n".join([
+            f"win={unlisted_desktop}",
+            f"lap={unlisted_laptop}",
+            f"low={unlisted_lower}",
+            f"mac={unlisted_mac}.local",
+            f"bare={unlisted_mac_bare}",
+        ])
+        hits = find_machine_name_violations_in_text(bad_text)
+        found_tokens = [token for _, token in hits]
+        self.assertEqual(
+            found_tokens,
+            [
+                unlisted_desktop,
+                unlisted_laptop,
+                unlisted_lower,
+                unlisted_mac,
+                unlisted_mac_bare,
+            ],
+        )
+
+        # End-to-end file scan refuses an unlisted invented name written to a temporary file.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sample_path = os.path.join(tmpdir, "sample_report.md")
+            with open(sample_path, "w", encoding="utf-8") as f:
+                f.write(f"Observed on {unlisted_desktop} and {unlisted_mac}\n")
+            file_hits = scan_files_for_machine_names(tmpdir, file_paths=[sample_path])
+            self.assertEqual(
+                [(rel, ln, tok) for rel, ln, tok in file_hits],
+                [
+                    ("sample_report.md", 1, unlisted_desktop),
+                    ("sample_report.md", 1, unlisted_mac),
+                ],
+            )
+
+        # Diff check catches an added machine hostname (including .local short form), ignores
+        # removed lines, and never includes the hostname in its formatted error output.
+        synthetic_host = "workstation-qx74"
+        candidates = local_hostname_candidates([f"{synthetic_host}.local"])
+        self.assertIn(synthetic_host, candidates)
+        diff_sample = "\n".join([
+            "diff --git a/docs/note.md b/docs/note.md",
+            "--- a/docs/note.md",
+            "+++ b/docs/note.md",
+            "@@ -1,2 +1,3 @@",
+            f"-removed old line mentioning {synthetic_host}",
+            " unchanged line",
+            f"+added line mentioning {synthetic_host.upper()}.local",
+            "+clean line",
+        ])
+        leaks = find_hostname_leaks_in_diff(diff_sample, candidates)
+        self.assertEqual(leaks, [("docs/note.md", 2)])
+        err_msg = format_hostname_leak_error(leaks)
+        self.assertIn("docs/note.md:2", err_msg)
+        self.assertNotIn(synthetic_host, err_msg.lower())
+
+        # End-to-end git diff collection in a scratch repository catches a staged/committed
+        # hostname leak without printing the hostname.
+        with tempfile.TemporaryDirectory() as git_tmp:
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            }
+            subprocess.check_call(
+                ["git", "init", "-q"], cwd=git_tmp, env=env, stdout=subprocess.DEVNULL
+            )
+            note = os.path.join(git_tmp, "report.md")
+            with open(note, "w", encoding="utf-8") as f:
+                f.write("initial clean line\n")
+            subprocess.check_call(["git", "add", "report.md"], cwd=git_tmp, env=env)
+            subprocess.check_call(["git", "commit", "-q", "-m", "base"], cwd=git_tmp, env=env)
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=git_tmp, text=True
+            ).strip()
+            with open(note, "a", encoding="utf-8") as f:
+                f.write(f"leaked host {synthetic_host}\n")
+            subprocess.check_call(["git", "add", "report.md"], cwd=git_tmp, env=env)
+            subprocess.check_call(["git", "commit", "-q", "-m", "leak"], cwd=git_tmp, env=env)
+            collected = collect_outgoing_diff(git_tmp, base_ref=base_sha)
+            git_leaks = find_hostname_leaks_in_diff(collected, candidates)
+            self.assertEqual(git_leaks, [("report.md", 2)])
+            self.assertNotIn(synthetic_host, format_hostname_leak_error(git_leaks).lower())
+
+
+def _run_push_diff_cli(argv):
+    base_ref = None
+    if "--base-ref" in argv:
+        idx = argv.index("--base-ref")
+        if idx + 1 >= len(argv):
+            sys.stderr.write("--base-ref requires an argument\n")
+            return 2
+        base_ref = argv[idx + 1]
+    leaks = check_diff_against_local_hostname(REPO_ROOT, base_ref=base_ref)
+    if leaks:
+        sys.stderr.write(format_hostname_leak_error(leaks) + "\n")
+        return 1
+    return 0
+
 
 if __name__ == '__main__':
+    if "--check-push-diff" in sys.argv[1:]:
+        sys.exit(_run_push_diff_cli(sys.argv[1:]))
     unittest.main()
