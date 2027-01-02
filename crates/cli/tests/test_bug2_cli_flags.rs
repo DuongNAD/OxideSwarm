@@ -577,3 +577,71 @@ fn test_auto_rig_kebab_case_valid_submission_creates_autorig_spec() {
         "Expected TaskSpec::AutoRig, but got a different variant"
     );
 }
+
+#[test]
+fn bug180_both_binaries_report_own_name_in_version_and_help() {
+    use std::process::Command;
+
+    let expected_ver = env!("CARGO_PKG_VERSION");
+    let binaries = [
+        ("oxideswarm", env!("CARGO_BIN_EXE_oxideswarm")),
+        ("rusty-grid", env!("CARGO_BIN_EXE_rusty-grid")),
+    ];
+
+    for (name, bin) in binaries {
+        let ver = Command::new(bin)
+            .arg("--version")
+            .output()
+            .expect("run --version");
+        assert!(ver.status.success(), "{name} --version failed");
+        assert_eq!(
+            String::from_utf8_lossy(&ver.stdout).trim(),
+            format!("{name} {expected_ver}")
+        );
+
+        let help = Command::new(bin)
+            .arg("--help")
+            .output()
+            .expect("run --help");
+        assert!(help.status.success(), "{name} --help failed");
+        let help_text = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            help_text.contains(&format!("Usage: {name} ")),
+            "{name} --help missing 'Usage: {name} ':\n{help_text}"
+        );
+
+        let sub = Command::new(bin)
+            .args(["submit", "--help"])
+            .output()
+            .expect("run submit --help");
+        assert!(sub.status.success(), "{name} submit --help failed");
+        let sub_text = String::from_utf8_lossy(&sub.stdout);
+        assert!(
+            sub_text.contains(&format!("Usage: {name} submit ")),
+            "{name} submit --help missing 'Usage: {name} submit ':\n{sub_text}"
+        );
+    }
+
+    // On Unix, invoking `oxideswarm` through a `rusty-grid` symlink also reports `rusty-grid`.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("rusty-grid");
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_oxideswarm"), &link).unwrap();
+        let ver = Command::new(&link)
+            .arg("--version")
+            .output()
+            .expect("run symlink --version");
+        assert!(ver.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&ver.stdout).trim(),
+            format!("rusty-grid {expected_ver}")
+        );
+        let help = Command::new(&link)
+            .arg("--help")
+            .output()
+            .expect("run symlink --help");
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: rusty-grid "));
+    }
+}

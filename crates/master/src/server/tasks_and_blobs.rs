@@ -18,7 +18,7 @@ use rusty_grid_core::{GridError, GridResult, MasterMessage, MessageTransport, Wo
 use crate::action_cache::ActionCache;
 use crate::blob_store::BlobStore;
 use crate::fair_share::SubmitterId;
-use crate::queue::{ResultDisposition, TaskQueue, TaskState};
+use crate::queue::{DisconnectCause, ResultDisposition, TaskQueue, TaskState};
 use crate::registry::WorkerRegistry;
 
 use super::handshakes::AbortOnDrop;
@@ -1455,7 +1455,7 @@ pub async fn handle_worker_disconnect_with_waiters(
     .await;
 }
 
-/// Disconnect worker and notify broadcast subscribers
+/// Disconnect worker and notify broadcast subscribers, defaulting to [`DisconnectCause::Silent`].
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_worker_disconnect_with_broadcast(
     registry: &WorkerRegistry,
@@ -1466,6 +1466,39 @@ pub async fn handle_worker_disconnect_with_broadcast(
     session_id: Option<u64>,
     reason: &str,
     immediate_reschedule: bool,
+    #[cfg(feature = "dashboard")] broadcast_tx: Option<
+        &tokio::sync::broadcast::Sender<crate::dashboard::dto::DashboardStreamMessage>,
+    >,
+) -> bool {
+    handle_worker_disconnect_with_cause(
+        registry,
+        queue,
+        scheduler_notify,
+        waiters,
+        worker_id,
+        session_id,
+        reason,
+        immediate_reschedule,
+        DisconnectCause::Silent,
+        #[cfg(feature = "dashboard")]
+        broadcast_tx,
+    )
+    .await
+}
+
+/// Disconnect worker with an explicit [`DisconnectCause`] (`SCHED-6`, design 0126 D1) and notify
+/// broadcast subscribers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_worker_disconnect_with_cause(
+    registry: &WorkerRegistry,
+    queue: &TaskQueue,
+    scheduler_notify: &tokio::sync::Notify,
+    waiters: Option<&WaiterMap>,
+    worker_id: &Uuid,
+    session_id: Option<u64>,
+    reason: &str,
+    immediate_reschedule: bool,
+    cause: DisconnectCause,
     #[cfg(feature = "dashboard")] broadcast_tx: Option<
         &tokio::sync::broadcast::Sender<crate::dashboard::dto::DashboardStreamMessage>,
     >,
@@ -1486,6 +1519,7 @@ pub async fn handle_worker_disconnect_with_broadcast(
         worker_id = %worker_id,
         reason = %reason,
         immediate = immediate_reschedule,
+        cause = ?cause,
         "Worker disconnected; executing failover sweep"
     );
 
@@ -1509,6 +1543,7 @@ pub async fn handle_worker_disconnect_with_broadcast(
         session_id,
         reason,
         immediate_reschedule,
+        cause,
         #[cfg(feature = "dashboard")]
         broadcast_tx,
     )
@@ -1613,10 +1648,17 @@ async fn failover_session_tasks(
     session_id: Option<u64>,
     reason: &str,
     immediate_reschedule: bool,
+    cause: DisconnectCause,
     #[cfg(feature = "dashboard")] broadcast_tx: Option<&DashboardTx>,
 ) {
     let affected_tasks = queue
-        .handle_session_disconnected(worker_id, session_id, reason, immediate_reschedule)
+        .handle_session_disconnected_with_cause(
+            worker_id,
+            session_id,
+            reason,
+            immediate_reschedule,
+            cause,
+        )
         .await;
     publish_failover(
         queue,
@@ -1764,6 +1806,7 @@ pub(crate) async fn failover_superseded_session(
             Some(old_session),
             "Superseded by a new session of the same worker",
             true,
+            DisconnectCause::Silent,
             #[cfg(feature = "dashboard")]
             broadcast_tx.as_ref(),
         )

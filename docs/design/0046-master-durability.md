@@ -458,7 +458,12 @@ running }` within a master-advertised hold window (`--session-resume-hold-secs`)
      up, holding its in-flight tasks in `adoptable_by` for `--session-resume-hold-secs` (default
      `30 s`) means that if the worker genuinely crashed or lost power, failover redispatch of those
      tasks to another worker is delayed by `session_resume_hold` (`30 s`). Operators who want
-     immediate failover on disconnect can set `--session-resume-hold-secs 0`.
+     immediate failover on disconnect can set `--session-resume-hold-secs 0`. Under
+     [design 0126](0126-shorter-hold-after-a-closed-connection.md) (`SCHED-6`), a closed or reset
+     TCP worker connection caps the hold at `12 s` (`min(session_resume_hold, 12 s)`) for tasks
+     with retries left (with the worker capping its reconnect dial pause at `1 s` plus jitter while
+     in its session-resume window, with or without running tasks), while silent/reaper timeouts,
+     QUIC lanes, and `max_retries == 0` tasks keep the full hold.
    - **Exact failover-accounting state machine (`pending_failover_charge`):**
      - When a worker that negotiated `ProtocolCapabilities::SESSION_RESUME` disconnects while the
        master is running and `session_resume_hold > Duration::ZERO`,

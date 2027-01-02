@@ -845,45 +845,67 @@ use super::submit_support::{
     VerifyArgs, WorkspaceSubmitMeta,
 };
 
-pub(super) async fn tool_submit(
-    state: &McpState,
-    args: &Value,
-    ctx: &mut ToolCallContext,
-) -> ToolCallResult {
-    let task_type = args
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("command")
-        .to_lowercase();
-    let verify = VerifyArgs::parse(args);
-    let cache = args.get("cache").and_then(Value::as_bool).unwrap_or(false);
-    if cache && verify.replicas.is_some() {
-        return ToolCallResult::error(
-            "Property 'cache' cannot be combined with 'verify': verification runs replicas directly on workers"
-                .to_string(),
-        );
-    }
-    let explicit_wait_ms = match args.get("wait_ms").and_then(Value::as_u64) {
-        Some(ms) => match super::tasks::validate_wait_ms(ms) {
-            Ok(valid) => Some(valid),
-            Err(err) => return ToolCallResult::error(err),
-        },
-        None => None,
-    };
-    let explicit_wait_secs = args.get("wait_secs").and_then(Value::as_u64);
-    let wait = verify.replicas.is_some()
-        || explicit_wait_ms.is_some()
-        || args.get("wait").and_then(Value::as_bool).unwrap_or(false);
-    let live_output = args
-        .get("live_output")
-        .and_then(Value::as_bool)
-        .unwrap_or(wait);
-    let submit_output_dir = args
-        .get("output_dir")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let submit_max_output_bytes = args.get("max_output_bytes").and_then(Value::as_u64);
+struct McpSubmitSchedule {
+    requirements: TaskRequirements,
+    placement: Placement,
+    wait_secs: u64,
+    wait_duration: Duration,
+}
 
+struct McpStagedIo {
+    prepared_inputs: crate::blobs::PreparedInputs,
+    output_globs: Vec<String>,
+}
+
+struct McpBlobUploadPlan<'a> {
+    target_addr: &'a str,
+    task_id: rusty_grid_core::task::TaskId,
+    wait_secs: u64,
+    explicit_wait_secs: Option<u64>,
+    prepared_inputs: &'a crate::blobs::PreparedInputs,
+    ws_uploads: Option<&'a crate::blobs::PreparedInputs>,
+}
+
+struct McpWaitSubmitContext<'a> {
+    args: &'a Value,
+    task: Task,
+    task_id: rusty_grid_core::task::TaskId,
+    placement: &'a Placement,
+    verify: VerifyArgs<'a>,
+    verify_template: Option<Task>,
+    ws_meta: Option<&'a WorkspaceSubmitMeta>,
+    warning: Option<String>,
+    wait_secs: u64,
+    deadline: tokio::time::Instant,
+    submit_started: std::time::Instant,
+    submit_output_dir: Option<String>,
+    submit_max_output_bytes: Option<u64>,
+}
+
+struct McpAsyncSubmitContext<'a> {
+    args: &'a Value,
+    task: Task,
+    task_id: rusty_grid_core::task::TaskId,
+    ws_meta: Option<&'a WorkspaceSubmitMeta>,
+    warning: Option<String>,
+    deadline: tokio::time::Instant,
+    submit_started: std::time::Instant,
+    submit_output_dir: Option<String>,
+    submit_max_output_bytes: Option<u64>,
+}
+
+struct McpAsyncRecoveryContext<'a> {
+    msg: &'a ClientMessage,
+    task_id: rusty_grid_core::task::TaskId,
+    ws_meta: Option<&'a WorkspaceSubmitMeta>,
+    warning: Option<String>,
+    submit_started: std::time::Instant,
+    submit_output_dir: Option<String>,
+    submit_max_output_bytes: Option<u64>,
+    err: String,
+}
+
+fn build_mcp_task_spec(args: &Value, task_type: &str) -> Result<TaskSpec, ToolCallResult> {
     // Environment variables
     let mut env_map = HashMap::new();
     if let Some(env_val) = args.get("env").and_then(Value::as_object) {
@@ -895,16 +917,10 @@ pub(super) async fn tool_submit(
     }
 
     // Build TaskSpec
-    let spec = match task_type.as_str() {
+    let spec = match task_type {
         "gpu" => {
-            let dim = match super::parse_optional_u32(args, "matrix_dim") {
-                Ok(v) => v.unwrap_or(64),
-                Err(err) => return err,
-            };
-            let tile = match super::parse_optional_u32(args, "work_group_size") {
-                Ok(v) => v.unwrap_or(16),
-                Err(err) => return err,
-            };
+            let dim = super::parse_optional_u32(args, "matrix_dim")?.unwrap_or(64);
+            let tile = super::parse_optional_u32(args, "work_group_size")?.unwrap_or(16);
             TaskSpec::gpu_compute_with_params("matrix_multiply", vec![1, 2, 3, 4], tile, dim)
         }
         "shell" => {
@@ -921,9 +937,9 @@ pub(super) async fn tool_submit(
                 {
                     Some(c) => c.to_string(),
                     None => {
-                        return ToolCallResult::error(
+                        return Err(ToolCallResult::error(
                             "Shell task requires a non-empty 'script' or 'command' property",
-                        )
+                        ))
                     }
                 },
             };
@@ -945,9 +961,9 @@ pub(super) async fn tool_submit(
             {
                 Some(c) => c.to_string(),
                 None => {
-                    return ToolCallResult::error(
+                    return Err(ToolCallResult::error(
                         "Command task requires a non-empty 'command' property",
-                    )
+                    ))
                 }
             };
 
@@ -975,7 +991,7 @@ pub(super) async fn tool_submit(
             {
                 Some(raw_cwd) => match crate::cli_app::normalize_workspace_cwd(raw_cwd) {
                     Ok(dir) => dir,
-                    Err(e) => return ToolCallResult::error(e),
+                    Err(e) => return Err(ToolCallResult::error(e)),
                 },
                 None => None,
             };
@@ -1034,12 +1050,21 @@ pub(super) async fn tool_submit(
             }
         }
         other => {
-            return ToolCallResult::error(format!(
+            return Err(ToolCallResult::error(format!(
                 "Invalid task 'type': '{other}' (expected 'command', 'shell', 'gpu', or 'compile')"
-            ));
+            )));
         }
     };
+    Ok(spec)
+}
 
+fn parse_mcp_requirements_and_placement(
+    args: &Value,
+    task_type: &str,
+    wait: bool,
+    explicit_wait_ms: Option<u64>,
+    explicit_wait_secs: Option<u64>,
+) -> Result<McpSubmitSchedule, ToolCallResult> {
     // Requirements
     let cores = args
         .get("cores")
@@ -1079,10 +1104,7 @@ pub(super) async fn tool_submit(
     if let Some(vram) = vram_mb {
         requirements = requirements.with_vram_mb(vram);
     }
-    if let Some(retries) = match super::parse_optional_u32(args, "max_retries") {
-        Ok(v) => v,
-        Err(err) => return err,
-    } {
+    if let Some(retries) = super::parse_optional_u32(args, "max_retries")? {
         requirements = requirements.with_max_retries(retries);
     }
 
@@ -1100,7 +1122,11 @@ pub(super) async fn tool_submit(
     if let Some(level) = args.get("isolation").and_then(Value::as_str) {
         match IsolationLevel::parse_required(level) {
             Ok(level) => placement_tags.push(format!("{REQUIRE_PREFIX}iso={level}")),
-            Err(e) => return ToolCallResult::error(format!("Invalid placement constraints: {e}")),
+            Err(e) => {
+                return Err(ToolCallResult::error(format!(
+                    "Invalid placement constraints: {e}"
+                )))
+            }
         }
     }
     if let Some(tags_arr) = args.get("require_tags").and_then(Value::as_array) {
@@ -1114,19 +1140,37 @@ pub(super) async fn tool_submit(
         }
     }
 
-    let mut placement = match Placement::from_task_tags(&placement_tags) {
+    let placement = match Placement::from_task_tags(&placement_tags) {
         Ok(p) => p,
-        Err(e) => return ToolCallResult::error(format!("Invalid placement constraints: {e}")),
+        Err(e) => {
+            return Err(ToolCallResult::error(format!(
+                "Invalid placement constraints: {e}"
+            )))
+        }
     };
 
+    Ok(McpSubmitSchedule {
+        requirements,
+        placement,
+        wait_secs,
+        wait_duration,
+    })
+}
+
+async fn prepare_mcp_submit_io(
+    args: &Value,
+    spec: &TaskSpec,
+    placement: &mut Placement,
+    verify: VerifyArgs<'_>,
+) -> Result<McpStagedIo, ToolCallResult> {
     // Validate output_dir upfront if provided
     if let Some(out_dir_str) = args.get("output_dir").and_then(Value::as_str) {
         let cwd = match std::env::current_dir() {
             Ok(dir) => dir,
             Err(e) => {
-                return ToolCallResult::error(format!(
+                return Err(ToolCallResult::error(format!(
                     "Output directory error: cannot determine working directory: {e}"
-                ))
+                )))
             }
         };
         let out_dir_owned = out_dir_str.to_string();
@@ -1136,11 +1180,15 @@ pub(super) async fn tool_submit(
         .await
         {
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => return ToolCallResult::error(format!("Output directory error: {e}")),
+            Ok(Err(e)) => {
+                return Err(ToolCallResult::error(format!(
+                    "Output directory error: {e}"
+                )))
+            }
             Err(e) => {
-                return ToolCallResult::error(format!(
+                return Err(ToolCallResult::error(format!(
                     "Output directory preparation task failed: {e}"
-                ))
+                )))
             }
         }
     }
@@ -1157,9 +1205,9 @@ pub(super) async fn tool_submit(
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(e) => {
-                    return ToolCallResult::error(format!(
+                    return Err(ToolCallResult::error(format!(
                         "Staged files error: cannot determine working directory: {e}"
-                    ))
+                    )))
                 }
             };
             let scan_res =
@@ -1169,12 +1217,12 @@ pub(super) async fn tool_submit(
                     .and_then(|r| r);
             match scan_res {
                 Ok(inputs) => prepared_inputs = inputs,
-                Err(e) => return ToolCallResult::error(format!("Staged files error: {e}")),
+                Err(e) => return Err(ToolCallResult::error(format!("Staged files error: {e}"))),
             }
         }
     }
 
-    if let TaskSpec::RustCompilation { source_files, .. } = &spec {
+    if let TaskSpec::RustCompilation { source_files, .. } = spec {
         if placement.tools.is_empty() {
             let has_cargo_manifest = source_files.contains_key("Cargo.toml")
                 || prepared_inputs
@@ -1196,7 +1244,9 @@ pub(super) async fn tool_submit(
             .collect();
         if !string_outputs.is_empty() {
             if let Err(e) = rusty_grid_core::blob::validate_output_patterns(&string_outputs) {
-                return ToolCallResult::error(format!("Expected outputs error: {e}"));
+                return Err(ToolCallResult::error(format!(
+                    "Expected outputs error: {e}"
+                )));
             }
             output_globs = string_outputs;
         }
@@ -1207,23 +1257,43 @@ pub(super) async fn tool_submit(
         if let Err(e) =
             crate::verify::check_options(replicas, verify.file, !output_globs.is_empty(), pinned)
         {
-            return ToolCallResult::error(e);
+            return Err(ToolCallResult::error(e));
         }
         if let Some(f) = verify.file.filter(|f| !output_globs.iter().any(|g| g == f)) {
             output_globs.push(f.to_string());
         }
     }
 
+    Ok(McpStagedIo {
+        prepared_inputs,
+        output_globs,
+    })
+}
+
+async fn prepare_mcp_workspace_sync(
+    state: &McpState,
+    args: &Value,
+) -> Result<
+    (
+        Option<WorkspaceSubmitMeta>,
+        Option<crate::blobs::PreparedInputs>,
+    ),
+    ToolCallResult,
+> {
     // Persistent workspace sync (mutually exclusive with `files`)
     let mut ws_meta: Option<WorkspaceSubmitMeta> = None;
     let mut ws_uploads: Option<crate::blobs::PreparedInputs> = None;
     if let Some(ws_obj) = args.get("workspace").and_then(Value::as_object) {
         let ws_name = match ws_obj.get("name").and_then(Value::as_str) {
             Some(n) => n.to_string(),
-            None => return ToolCallResult::error("Missing required property 'workspace.name'"),
+            None => {
+                return Err(ToolCallResult::error(
+                    "Missing required property 'workspace.name'",
+                ))
+            }
         };
         if let Err(e) = rusty_grid_core::task::validate_workspace_name(&ws_name) {
-            return ToolCallResult::error(e);
+            return Err(ToolCallResult::error(e));
         }
         let sync_dir_opt: Option<String> = match ws_obj.get("sync_dir") {
             None => Some(".".to_string()),
@@ -1231,7 +1301,9 @@ pub(super) async fn tool_submit(
             Some(v) => match v.as_str() {
                 Some(s) => Some(s.to_string()),
                 None => {
-                    return ToolCallResult::error("Property 'workspace.sync_dir' must be a string")
+                    return Err(ToolCallResult::error(
+                        "Property 'workspace.sync_dir' must be a string",
+                    ))
                 }
             },
         };
@@ -1239,9 +1311,9 @@ pub(super) async fn tool_submit(
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
                 Err(e) => {
-                    return ToolCallResult::error(format!(
+                    return Err(ToolCallResult::error(format!(
                         "Workspace sync error: cannot determine working directory: {e}"
-                    ))
+                    )))
                 }
             };
             let limits = state.workspace_limits;
@@ -1253,7 +1325,7 @@ pub(super) async fn tool_submit(
             .and_then(|r| r);
             let prepared_ws = match scan_res {
                 Ok(ws) => ws,
-                Err(e) => return ToolCallResult::error(format!("Workspace sync error: {e}")),
+                Err(e) => return Err(ToolCallResult::error(format!("Workspace sync error: {e}"))),
             };
             let files = prepared_ws.prepared.files;
             let skipped = prepared_ws.prepared.skipped.len();
@@ -1281,6 +1353,585 @@ pub(super) async fn tool_submit(
             });
         }
     }
+    Ok((ws_meta, ws_uploads))
+}
+
+async fn upload_mcp_submit_blobs(
+    state: &McpState,
+    ctx: &mut ToolCallContext,
+    plan: &McpBlobUploadPlan<'_>,
+    ws_meta: &mut Option<WorkspaceSubmitMeta>,
+) -> Result<(), ToolCallResult> {
+    let blob_connect_timeout =
+        Duration::from_secs(plan.wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
+    let upload_timeout = if plan.explicit_wait_secs.is_some() {
+        Duration::from_secs(plan.wait_secs.max(1))
+    } else {
+        Duration::from_secs(plan.wait_secs).max(DEFAULT_MCP_BLOB_TRANSFER_TIMEOUT)
+    };
+    let upload_deadline = crate::matrix::safe_deadline(upload_timeout);
+
+    if !plan.prepared_inputs.inputs.is_empty() {
+        let conn = connect_blob_bounded(
+            plan.target_addr,
+            state.secret.as_ref(),
+            ctx,
+            plan.task_id,
+            blob_connect_timeout,
+            "input blob upload",
+        )
+        .await?;
+        let up_res = upload_blobs_bounded(
+            &conn,
+            plan.prepared_inputs,
+            ctx,
+            plan.task_id,
+            upload_deadline,
+            "input files",
+        )
+        .await;
+        conn.close().await;
+        up_res?;
+    }
+
+    if let Some(uploads) = plan.ws_uploads {
+        let conn = connect_blob_bounded(
+            plan.target_addr,
+            state.secret.as_ref(),
+            ctx,
+            plan.task_id,
+            blob_connect_timeout,
+            "workspace blob upload",
+        )
+        .await?;
+        let ws_up_res = upload_blobs_bounded(
+            &conn,
+            uploads,
+            ctx,
+            plan.task_id,
+            upload_deadline,
+            "workspace files",
+        )
+        .await;
+        conn.close().await;
+        match ws_up_res {
+            Ok(stats) => {
+                if let Some(ref mut meta) = ws_meta {
+                    meta.uploaded_bytes = stats.bytes;
+                }
+            }
+            Err(err_res) => return Err(err_res),
+        }
+    }
+
+    Ok(())
+}
+
+async fn submit_mcp_task_wait(
+    state: &McpState,
+    ctx: &mut ToolCallContext,
+    req: McpWaitSubmitContext<'_>,
+) -> ToolCallResult {
+    let McpWaitSubmitContext {
+        args,
+        task,
+        task_id,
+        placement,
+        verify,
+        verify_template,
+        ws_meta,
+        warning,
+        wait_secs,
+        deadline,
+        submit_started,
+        submit_output_dir,
+        submit_max_output_bytes,
+    } = req;
+
+    let submit_rpc_timeout = Duration::from_secs(wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
+    let mut transport = match state
+        .connect_dedicated_with_timeout(submit_rpc_timeout)
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => return ToolCallResult::error(e),
+    };
+
+    let msg = ClientMessage::SubmitTask { task, wait: true };
+    if let Err(e) = transport
+        .send_msg_with_idle_timeout(&msg, submit_rpc_timeout)
+        .await
+    {
+        transport.close().await;
+        return if matches!(e, rusty_grid_core::protocol::ProtocolError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut)
+        {
+            ToolCallResult::error(format!(
+                "Timed out submitting task to Master at {}",
+                state.master_addr
+            ))
+        } else {
+            ToolCallResult::error(format!("Failed to submit task: {e}"))
+        };
+    }
+
+    state
+        .record_submitted_with_options(
+            task_id,
+            submit_started,
+            submit_output_dir.clone(),
+            submit_max_output_bytes,
+        )
+        .await;
+    ctx.send_progress(
+        0,
+        None,
+        format!("Task {task_id} submitted; waiting for completion"),
+    );
+
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    let mut cancel_closed = false;
+    let mut progress_tick = tokio::time::interval(Duration::from_millis(500));
+    progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Skip immediate first tick since we already sent progress 0 above.
+    progress_tick.tick().await;
+    let mut step = 0u64;
+
+    let recv_outcome = loop {
+        if *cancel_rx.borrow() {
+            ctx.aborted_by_cancel = true;
+            transport.close().await;
+            let _ = state
+                .request_with_timeout(
+                    &ClientMessage::CancelTask { task_id },
+                    Duration::from_millis(500),
+                )
+                .await;
+            return ToolCallResult::error(format!("Task {task_id} cancelled by client"));
+        }
+
+        tokio::select! {
+            biased;
+            res = cancel_rx.changed(), if !cancel_closed => {
+                if res.is_err() {
+                    cancel_closed = true;
+                    continue;
+                }
+                if *cancel_rx.borrow() {
+                    ctx.aborted_by_cancel = true;
+                    transport.close().await;
+                    let _ = state
+                        .request_with_timeout(
+                            &ClientMessage::CancelTask { task_id },
+                            Duration::from_millis(500),
+                        )
+                        .await;
+                    return ToolCallResult::error(format!("Task {task_id} cancelled by client"));
+                }
+            }
+            res = transport.recv_msg::<ClientResponse>() => {
+                break Some(res);
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                break None;
+            }
+            _ = progress_tick.tick() => {
+                step = step.saturating_add(1);
+                ctx.send_progress(step, None, format!("Waiting for task {task_id}"));
+            }
+        }
+    };
+    transport.close().await;
+
+    match recv_outcome {
+        Some(Ok(Some(ClientResponse::TaskCompleted { result, .. }))) => {
+            ctx.send_progress(
+                step.saturating_add(1),
+                Some(step.saturating_add(1)),
+                format!("Task {task_id} completed"),
+            );
+            let worker_id = result.worker_id;
+            let res = format_completed_task_result_with_start(
+                state,
+                &result,
+                args,
+                warning,
+                Some(submit_started),
+            )
+            .await;
+            let verify_outcome = match (verify.replicas, &verify_template) {
+                (Some(n), Some(tpl)) if result.is_success() => {
+                    Some(verify_completed(state, tpl, placement, &result, n, verify).await)
+                }
+                _ => None,
+            };
+            let res = attach_verify(res, verify_outcome);
+            attach_workspace_summary(res, ws_meta, Some(worker_id))
+        }
+        Some(Ok(Some(ClientResponse::Error { message }))) => ToolCallResult::error(message),
+        Some(Ok(Some(other))) => {
+            ToolCallResult::error(format!("Unexpected Master response: {other:?}"))
+        }
+        Some(Ok(None)) => ToolCallResult::error("Master closed connection while waiting for task"),
+        Some(Err(e)) => ToolCallResult::error(format!("Communication error: {e}")),
+        None => {
+            let (status_str, state_name) = match state
+                .request_with_timeout(
+                    &ClientMessage::GetTaskStatus { task_id },
+                    Duration::from_millis(500),
+                )
+                .await
+            {
+                Ok(ClientResponse::TaskStatusInfo {
+                    status, state_name, ..
+                }) => {
+                    let s = if status.is_terminal() {
+                        format!("{status:?}")
+                    } else {
+                        "running".to_string()
+                    };
+                    (s, state_name)
+                }
+                _ => ("Unknown".to_string(), "unknown".to_string()),
+            };
+            let tail = Box::pin(super::logs::fetch_live_tail_for_task(state, task_id)).await;
+            let mut body = json!({
+                "task_id": task_id.to_string(),
+                "status": status_str,
+                "state": state_name,
+                "timed_out": true,
+                "tail": tail,
+            });
+            if let Some(w) = warning {
+                body["warning"] = Value::String(w);
+            }
+            attach_workspace_summary(ToolCallResult::ok_json(&body), ws_meta, None)
+        }
+    }
+}
+
+async fn recover_mcp_async_submit_after_transport_error(
+    state: &McpState,
+    ctx: &mut ToolCallContext,
+    rec: McpAsyncRecoveryContext<'_>,
+) -> ToolCallResult {
+    let McpAsyncRecoveryContext {
+        msg,
+        task_id,
+        ws_meta,
+        warning,
+        submit_started,
+        submit_output_dir,
+        submit_max_output_bytes,
+        err: e,
+    } = rec;
+
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        let _ = state
+            .request_with_timeout(
+                &ClientMessage::CancelTask { task_id },
+                Duration::from_millis(500),
+            )
+            .await;
+        return ToolCallResult::error(format!("Task {task_id} cancelled by client"));
+    }
+    let (status_str, state_name, is_error, detail) = match state
+        .request_with_timeout(
+            &ClientMessage::GetTaskStatus { task_id },
+            Duration::from_millis(500),
+        )
+        .await
+    {
+        Ok(ClientResponse::TaskStatusInfo {
+            status, state_name, ..
+        }) => {
+            state
+                .record_submitted_with_options(
+                    task_id,
+                    submit_started,
+                    submit_output_dir.clone(),
+                    submit_max_output_bytes,
+                )
+                .await;
+            (
+                format!("{:?}", status),
+                state_name,
+                false,
+                format!(
+                    "Task {task_id} was submitted ({e}); query its outcome with task_result or status"
+                ),
+            )
+        }
+        Ok(ClientResponse::Error { message }) if message.contains("not found") => {
+            // A frame written before a receive timeout may still be in flight or may
+            // have been lost when the pooled connection closed. Resend the same
+            // `SubmitTask` (with the same `task_id`) once on a fresh connection: the
+            // Master deduplicates by `task_id`, so treating `already exists` as
+            // submitted guarantees at most one task is queued.
+            match state
+                .request_with_timeout(msg, DEFAULT_MASTER_RPC_TIMEOUT)
+                .await
+            {
+                Ok(ClientResponse::TaskSubmitted { task_id }) => {
+                    if ctx.is_cancelled() {
+                        ctx.aborted_by_cancel = true;
+                        let _ = state
+                            .request_with_timeout(
+                                &ClientMessage::CancelTask { task_id },
+                                Duration::from_millis(500),
+                            )
+                            .await;
+                        return ToolCallResult::error(format!(
+                            "Task {task_id} cancelled by client"
+                        ));
+                    }
+                    state
+                        .record_submitted_with_options(
+                            task_id,
+                            submit_started,
+                            submit_output_dir.clone(),
+                            submit_max_output_bytes,
+                        )
+                        .await;
+                    ctx.send_progress(1, Some(1), format!("Task {task_id} submitted"));
+                    let mut body = json!({
+                        "task_id": task_id.to_string(),
+                        "status": "submitted",
+                    });
+                    if let Some(w) = warning {
+                        body["warning"] = Value::String(w);
+                    }
+                    return attach_workspace_summary(ToolCallResult::ok_json(&body), ws_meta, None);
+                }
+                Ok(ClientResponse::Error { ref message })
+                    if message.contains("already exists") =>
+                {
+                    if ctx.is_cancelled() {
+                        ctx.aborted_by_cancel = true;
+                        let _ = state
+                            .request_with_timeout(
+                                &ClientMessage::CancelTask { task_id },
+                                Duration::from_millis(500),
+                            )
+                            .await;
+                        return ToolCallResult::error(format!(
+                            "Task {task_id} cancelled by client"
+                        ));
+                    }
+                    state
+                        .record_submitted_with_options(
+                            task_id,
+                            submit_started,
+                            submit_output_dir.clone(),
+                            submit_max_output_bytes,
+                        )
+                        .await;
+                    ctx.send_progress(1, Some(1), format!("Task {task_id} submitted"));
+                    let mut body = json!({
+                        "task_id": task_id.to_string(),
+                        "status": "submitted",
+                    });
+                    if let Some(w) = warning {
+                        body["warning"] = Value::String(w);
+                    }
+                    return attach_workspace_summary(ToolCallResult::ok_json(&body), ws_meta, None);
+                }
+                Ok(ClientResponse::Error { message }) => {
+                    return ToolCallResult::error(message);
+                }
+                _ => (
+                    "Unknown".to_string(),
+                    "unknown".to_string(),
+                    false,
+                    format!(
+                        "Task {task_id} may have been submitted ({e}); query its outcome with task_result or status"
+                    ),
+                ),
+            }
+        }
+        _ => (
+            "Unknown".to_string(),
+            "unknown".to_string(),
+            false,
+            format!(
+                "Task {task_id} may have been submitted ({e}); query its outcome with task_result or status"
+            ),
+        ),
+    };
+    let mut body = json!({
+        "task_id": task_id.to_string(),
+        "status": status_str,
+        "state": state_name,
+        "timed_out": true,
+        "message": detail,
+    });
+    if let Some(w) = warning {
+        body["warning"] = Value::String(w);
+    }
+    let res = ToolCallResult {
+        content: vec![ToolContent::Text {
+            text: serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string()),
+        }],
+        is_error,
+    };
+    attach_workspace_summary(res, ws_meta, None)
+}
+
+async fn submit_mcp_task_async(
+    state: &McpState,
+    ctx: &mut ToolCallContext,
+    req: McpAsyncSubmitContext<'_>,
+) -> ToolCallResult {
+    let McpAsyncSubmitContext {
+        args,
+        task,
+        task_id,
+        ws_meta,
+        warning,
+        deadline,
+        submit_started,
+        submit_output_dir,
+        submit_max_output_bytes,
+    } = req;
+
+    // Submit asynchronously
+    let msg = ClientMessage::SubmitTask { task, wait: false };
+    let submit_timeout = args
+        .get("wait_secs")
+        .and_then(Value::as_u64)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_MASTER_RPC_TIMEOUT);
+    let remaining = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(submit_timeout)
+        .max(Duration::from_millis(100));
+
+    match state.request_with_timeout(&msg, remaining).await {
+        Ok(ClientResponse::TaskSubmitted { task_id }) => {
+            if ctx.is_cancelled() {
+                ctx.aborted_by_cancel = true;
+                let _ = state
+                    .request_with_timeout(
+                        &ClientMessage::CancelTask { task_id },
+                        Duration::from_millis(500),
+                    )
+                    .await;
+                return ToolCallResult::error(format!("Task {task_id} cancelled by client"));
+            }
+            state
+                .record_submitted_with_options(
+                    task_id,
+                    submit_started,
+                    submit_output_dir.clone(),
+                    submit_max_output_bytes,
+                )
+                .await;
+            ctx.send_progress(1, Some(1), format!("Task {task_id} submitted"));
+            let mut body = json!({
+                "task_id": task_id.to_string(),
+                "status": "submitted",
+            });
+            if let Some(w) = warning {
+                body["warning"] = Value::String(w);
+            }
+            attach_workspace_summary(ToolCallResult::ok_json(&body), ws_meta, None)
+        }
+        Ok(ClientResponse::Error { message }) => ToolCallResult::error(message),
+        Ok(other) => ToolCallResult::error(format!("Unexpected Master response: {other:?}")),
+        Err(e)
+            if e.starts_with("Timed out waiting for response")
+                || e == "Master closed connection unexpectedly"
+                || e.starts_with("Failed to receive response from Master") =>
+        {
+            recover_mcp_async_submit_after_transport_error(
+                state,
+                ctx,
+                McpAsyncRecoveryContext {
+                    msg: &msg,
+                    task_id,
+                    ws_meta,
+                    warning,
+                    submit_started,
+                    submit_output_dir,
+                    submit_max_output_bytes,
+                    err: e,
+                },
+            )
+            .await
+        }
+        Err(e) => ToolCallResult::error(e),
+    }
+}
+
+pub(super) async fn tool_submit(
+    state: &McpState,
+    args: &Value,
+    ctx: &mut ToolCallContext,
+) -> ToolCallResult {
+    let task_type = args
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("command")
+        .to_lowercase();
+    let verify = VerifyArgs::parse(args);
+    let cache = args.get("cache").and_then(Value::as_bool).unwrap_or(false);
+    if cache && verify.replicas.is_some() {
+        return ToolCallResult::error(
+            "Property 'cache' cannot be combined with 'verify': verification runs replicas directly on workers"
+                .to_string(),
+        );
+    }
+    let explicit_wait_ms = match args.get("wait_ms").and_then(Value::as_u64) {
+        Some(ms) => match super::tasks::validate_wait_ms(ms) {
+            Ok(valid) => Some(valid),
+            Err(err) => return ToolCallResult::error(err),
+        },
+        None => None,
+    };
+    let explicit_wait_secs = args.get("wait_secs").and_then(Value::as_u64);
+    let wait = verify.replicas.is_some()
+        || explicit_wait_ms.is_some()
+        || args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let live_output = args
+        .get("live_output")
+        .and_then(Value::as_bool)
+        .unwrap_or(wait);
+    let submit_output_dir = args
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let submit_max_output_bytes = args.get("max_output_bytes").and_then(Value::as_u64);
+
+    let spec = match build_mcp_task_spec(args, task_type.as_str()) {
+        Ok(spec) => spec,
+        Err(err) => return err,
+    };
+    let McpSubmitSchedule {
+        requirements,
+        mut placement,
+        wait_secs,
+        wait_duration,
+    } = match parse_mcp_requirements_and_placement(
+        args,
+        task_type.as_str(),
+        wait,
+        explicit_wait_ms,
+        explicit_wait_secs,
+    ) {
+        Ok(schedule) => schedule,
+        Err(err) => return err,
+    };
+    let McpStagedIo {
+        prepared_inputs,
+        output_globs,
+    } = match prepare_mcp_submit_io(args, &spec, &mut placement, verify).await {
+        Ok(io) => io,
+        Err(err) => return err,
+    };
+    let (mut ws_meta, ws_uploads) = match prepare_mcp_workspace_sync(state, args).await {
+        Ok(ws) => ws,
+        Err(err) => return err,
+    };
 
     let mut task = Task::new(spec, requirements.clone()).with_placement(&placement);
     if args
@@ -1358,76 +2009,16 @@ pub(super) async fn tool_submit(
         return ToolCallResult::error(format!("Task {task_id} cancelled by client"));
     }
 
-    let blob_connect_timeout =
-        Duration::from_secs(wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
-    let upload_timeout = if explicit_wait_secs.is_some() {
-        Duration::from_secs(wait_secs.max(1))
-    } else {
-        Duration::from_secs(wait_secs).max(DEFAULT_MCP_BLOB_TRANSFER_TIMEOUT)
+    let upload_plan = McpBlobUploadPlan {
+        target_addr: &target_addr,
+        task_id,
+        wait_secs,
+        explicit_wait_secs,
+        prepared_inputs: &prepared_inputs,
+        ws_uploads: ws_uploads.as_ref(),
     };
-    let upload_deadline = crate::matrix::safe_deadline(upload_timeout);
-
-    if !prepared_inputs.inputs.is_empty() {
-        let conn = match connect_blob_bounded(
-            &target_addr,
-            state.secret.as_ref(),
-            ctx,
-            task_id,
-            blob_connect_timeout,
-            "input blob upload",
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(err_res) => return err_res,
-        };
-        let up_res = upload_blobs_bounded(
-            &conn,
-            &prepared_inputs,
-            ctx,
-            task_id,
-            upload_deadline,
-            "input files",
-        )
-        .await;
-        conn.close().await;
-        if let Err(err_res) = up_res {
-            return err_res;
-        }
-    }
-
-    if let Some(ref uploads) = ws_uploads {
-        let conn = match connect_blob_bounded(
-            &target_addr,
-            state.secret.as_ref(),
-            ctx,
-            task_id,
-            blob_connect_timeout,
-            "workspace blob upload",
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(err_res) => return err_res,
-        };
-        let ws_up_res = upload_blobs_bounded(
-            &conn,
-            uploads,
-            ctx,
-            task_id,
-            upload_deadline,
-            "workspace files",
-        )
-        .await;
-        conn.close().await;
-        match ws_up_res {
-            Ok(stats) => {
-                if let Some(ref mut meta) = ws_meta {
-                    meta.uploaded_bytes = stats.bytes;
-                }
-            }
-            Err(err_res) => return err_res,
-        }
+    if let Err(err_res) = upload_mcp_submit_blobs(state, ctx, &upload_plan, &mut ws_meta).await {
+        return err_res;
     }
 
     let deadline = crate::matrix::safe_deadline(wait_duration);
@@ -1448,380 +2039,43 @@ pub(super) async fn tool_submit(
     }
 
     if wait {
-        let submit_rpc_timeout =
-            Duration::from_secs(wait_secs.max(1)).min(DEFAULT_MASTER_RPC_TIMEOUT);
-        let mut transport = match state
-            .connect_dedicated_with_timeout(submit_rpc_timeout)
-            .await
-        {
-            Ok(t) => t,
-            Err(e) => return ToolCallResult::error(e),
-        };
-
-        let msg = ClientMessage::SubmitTask { task, wait: true };
-        if let Err(e) = transport
-            .send_msg_with_idle_timeout(&msg, submit_rpc_timeout)
-            .await
-        {
-            transport.close().await;
-            return if matches!(e, rusty_grid_core::protocol::ProtocolError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut)
-            {
-                ToolCallResult::error(format!(
-                    "Timed out submitting task to Master at {}",
-                    state.master_addr
-                ))
-            } else {
-                ToolCallResult::error(format!("Failed to submit task: {e}"))
-            };
-        }
-
-        state
-            .record_submitted_with_options(
+        submit_mcp_task_wait(
+            state,
+            ctx,
+            McpWaitSubmitContext {
+                args,
+                task,
                 task_id,
+                placement: &placement,
+                verify,
+                verify_template,
+                ws_meta: ws_meta.as_ref(),
+                warning,
+                wait_secs,
+                deadline,
                 submit_started,
-                submit_output_dir.clone(),
+                submit_output_dir,
                 submit_max_output_bytes,
-            )
-            .await;
-        ctx.send_progress(
-            0,
-            None,
-            format!("Task {task_id} submitted; waiting for completion"),
-        );
-
-        let mut cancel_rx = ctx.cancel_rx.clone();
-        let mut cancel_closed = false;
-        let mut progress_tick = tokio::time::interval(Duration::from_millis(500));
-        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Skip immediate first tick since we already sent progress 0 above.
-        progress_tick.tick().await;
-        let mut step = 0u64;
-
-        let recv_outcome = loop {
-            if *cancel_rx.borrow() {
-                ctx.aborted_by_cancel = true;
-                transport.close().await;
-                let _ = state
-                    .request_with_timeout(
-                        &ClientMessage::CancelTask { task_id },
-                        Duration::from_millis(500),
-                    )
-                    .await;
-                return ToolCallResult::error(format!("Task {task_id} cancelled by client"));
-            }
-
-            tokio::select! {
-                biased;
-                res = cancel_rx.changed(), if !cancel_closed => {
-                    if res.is_err() {
-                        cancel_closed = true;
-                        continue;
-                    }
-                    if *cancel_rx.borrow() {
-                        ctx.aborted_by_cancel = true;
-                        transport.close().await;
-                        let _ = state
-                            .request_with_timeout(
-                                &ClientMessage::CancelTask { task_id },
-                                Duration::from_millis(500),
-                            )
-                            .await;
-                        return ToolCallResult::error(format!("Task {task_id} cancelled by client"));
-                    }
-                }
-                res = transport.recv_msg::<ClientResponse>() => {
-                    break Some(res);
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    break None;
-                }
-                _ = progress_tick.tick() => {
-                    step = step.saturating_add(1);
-                    ctx.send_progress(step, None, format!("Waiting for task {task_id}"));
-                }
-            }
-        };
-        transport.close().await;
-
-        match recv_outcome {
-            Some(Ok(Some(ClientResponse::TaskCompleted { result, .. }))) => {
-                ctx.send_progress(
-                    step.saturating_add(1),
-                    Some(step.saturating_add(1)),
-                    format!("Task {task_id} completed"),
-                );
-                let worker_id = result.worker_id;
-                let res = format_completed_task_result_with_start(
-                    state,
-                    &result,
-                    args,
-                    warning,
-                    Some(submit_started),
-                )
-                .await;
-                let verify_outcome = match (verify.replicas, &verify_template) {
-                    (Some(n), Some(tpl)) if result.is_success() => {
-                        Some(verify_completed(state, tpl, &placement, &result, n, verify).await)
-                    }
-                    _ => None,
-                };
-                let res = attach_verify(res, verify_outcome);
-                attach_workspace_summary(res, ws_meta.as_ref(), Some(worker_id))
-            }
-            Some(Ok(Some(ClientResponse::Error { message }))) => ToolCallResult::error(message),
-            Some(Ok(Some(other))) => {
-                ToolCallResult::error(format!("Unexpected Master response: {other:?}"))
-            }
-            Some(Ok(None)) => {
-                ToolCallResult::error("Master closed connection while waiting for task")
-            }
-            Some(Err(e)) => ToolCallResult::error(format!("Communication error: {e}")),
-            None => {
-                let (status_str, state_name) = match state
-                    .request_with_timeout(
-                        &ClientMessage::GetTaskStatus { task_id },
-                        Duration::from_millis(500),
-                    )
-                    .await
-                {
-                    Ok(ClientResponse::TaskStatusInfo {
-                        status, state_name, ..
-                    }) => {
-                        let s = if status.is_terminal() {
-                            format!("{status:?}")
-                        } else {
-                            "running".to_string()
-                        };
-                        (s, state_name)
-                    }
-                    _ => ("Unknown".to_string(), "unknown".to_string()),
-                };
-                let tail = Box::pin(super::logs::fetch_live_tail_for_task(state, task_id)).await;
-                let mut body = json!({
-                    "task_id": task_id.to_string(),
-                    "status": status_str,
-                    "state": state_name,
-                    "timed_out": true,
-                    "tail": tail,
-                });
-                if let Some(w) = warning {
-                    body["warning"] = Value::String(w);
-                }
-                attach_workspace_summary(ToolCallResult::ok_json(&body), ws_meta.as_ref(), None)
-            }
-        }
+            },
+        )
+        .await
     } else {
-        // Submit asynchronously
-        let msg = ClientMessage::SubmitTask { task, wait: false };
-        let submit_timeout = args
-            .get("wait_secs")
-            .and_then(Value::as_u64)
-            .map(Duration::from_secs)
-            .unwrap_or(DEFAULT_MASTER_RPC_TIMEOUT);
-        let remaining = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(submit_timeout)
-            .max(Duration::from_millis(100));
-
-        match state.request_with_timeout(&msg, remaining).await {
-            Ok(ClientResponse::TaskSubmitted { task_id }) => {
-                if ctx.is_cancelled() {
-                    ctx.aborted_by_cancel = true;
-                    let _ = state
-                        .request_with_timeout(
-                            &ClientMessage::CancelTask { task_id },
-                            Duration::from_millis(500),
-                        )
-                        .await;
-                    return ToolCallResult::error(format!("Task {task_id} cancelled by client"));
-                }
-                state
-                    .record_submitted_with_options(
-                        task_id,
-                        submit_started,
-                        submit_output_dir.clone(),
-                        submit_max_output_bytes,
-                    )
-                    .await;
-                ctx.send_progress(1, Some(1), format!("Task {task_id} submitted"));
-                let mut body = json!({
-                    "task_id": task_id.to_string(),
-                    "status": "submitted",
-                });
-                if let Some(w) = warning {
-                    body["warning"] = Value::String(w);
-                }
-                attach_workspace_summary(ToolCallResult::ok_json(&body), ws_meta.as_ref(), None)
-            }
-            Ok(ClientResponse::Error { message }) => ToolCallResult::error(message),
-            Ok(other) => ToolCallResult::error(format!("Unexpected Master response: {other:?}")),
-            Err(e)
-                if e.starts_with("Timed out waiting for response")
-                    || e == "Master closed connection unexpectedly"
-                    || e.starts_with("Failed to receive response from Master") =>
-            {
-                if ctx.is_cancelled() {
-                    ctx.aborted_by_cancel = true;
-                    let _ = state
-                        .request_with_timeout(
-                            &ClientMessage::CancelTask { task_id },
-                            Duration::from_millis(500),
-                        )
-                        .await;
-                    return ToolCallResult::error(format!("Task {task_id} cancelled by client"));
-                }
-                let (status_str, state_name, is_error, detail) = match state
-                    .request_with_timeout(
-                        &ClientMessage::GetTaskStatus { task_id },
-                        Duration::from_millis(500),
-                    )
-                    .await
-                {
-                    Ok(ClientResponse::TaskStatusInfo {
-                        status, state_name, ..
-                    }) => {
-                        state
-            .record_submitted_with_options(
+        submit_mcp_task_async(
+            state,
+            ctx,
+            McpAsyncSubmitContext {
+                args,
+                task,
                 task_id,
+                ws_meta: ws_meta.as_ref(),
+                warning,
+                deadline,
                 submit_started,
-                submit_output_dir.clone(),
+                submit_output_dir,
                 submit_max_output_bytes,
-            )
-            .await;
-                        (
-                            format!("{:?}", status),
-                            state_name,
-                            false,
-                            format!(
-                                "Task {task_id} was submitted ({e}); query its outcome with task_result or status"
-                            ),
-                        )
-                    }
-                    Ok(ClientResponse::Error { message }) if message.contains("not found") => {
-                        // A frame written before a receive timeout may still be in flight or may
-                        // have been lost when the pooled connection closed. Resend the same
-                        // `SubmitTask` (with the same `task_id`) once on a fresh connection: the
-                        // Master deduplicates by `task_id`, so treating `already exists` as
-                        // submitted guarantees at most one task is queued.
-                        match state
-                            .request_with_timeout(&msg, DEFAULT_MASTER_RPC_TIMEOUT)
-                            .await
-                        {
-                            Ok(ClientResponse::TaskSubmitted { task_id }) => {
-                                if ctx.is_cancelled() {
-                                    ctx.aborted_by_cancel = true;
-                                    let _ = state
-                                        .request_with_timeout(
-                                            &ClientMessage::CancelTask { task_id },
-                                            Duration::from_millis(500),
-                                        )
-                                        .await;
-                                    return ToolCallResult::error(format!(
-                                        "Task {task_id} cancelled by client"
-                                    ));
-                                }
-                                state
-            .record_submitted_with_options(
-                task_id,
-                submit_started,
-                submit_output_dir.clone(),
-                submit_max_output_bytes,
-            )
-            .await;
-                                ctx.send_progress(1, Some(1), format!("Task {task_id} submitted"));
-                                let mut body = json!({
-                                    "task_id": task_id.to_string(),
-                                    "status": "submitted",
-                                });
-                                if let Some(w) = warning {
-                                    body["warning"] = Value::String(w);
-                                }
-                                return attach_workspace_summary(
-                                    ToolCallResult::ok_json(&body),
-                                    ws_meta.as_ref(),
-                                    None,
-                                );
-                            }
-                            Ok(ClientResponse::Error { ref message })
-                                if message.contains("already exists") =>
-                            {
-                                if ctx.is_cancelled() {
-                                    ctx.aborted_by_cancel = true;
-                                    let _ = state
-                                        .request_with_timeout(
-                                            &ClientMessage::CancelTask { task_id },
-                                            Duration::from_millis(500),
-                                        )
-                                        .await;
-                                    return ToolCallResult::error(format!(
-                                        "Task {task_id} cancelled by client"
-                                    ));
-                                }
-                                state
-            .record_submitted_with_options(
-                task_id,
-                submit_started,
-                submit_output_dir.clone(),
-                submit_max_output_bytes,
-            )
-            .await;
-                                ctx.send_progress(1, Some(1), format!("Task {task_id} submitted"));
-                                let mut body = json!({
-                                    "task_id": task_id.to_string(),
-                                    "status": "submitted",
-                                });
-                                if let Some(w) = warning {
-                                    body["warning"] = Value::String(w);
-                                }
-                                return attach_workspace_summary(
-                                    ToolCallResult::ok_json(&body),
-                                    ws_meta.as_ref(),
-                                    None,
-                                );
-                            }
-                            Ok(ClientResponse::Error { message }) => {
-                                return ToolCallResult::error(message);
-                            }
-                            _ => (
-                                "Unknown".to_string(),
-                                "unknown".to_string(),
-                                false,
-                                format!(
-                                    "Task {task_id} may have been submitted ({e}); query its outcome with task_result or status"
-                                ),
-                            ),
-                        }
-                    }
-                    _ => (
-                        "Unknown".to_string(),
-                        "unknown".to_string(),
-                        false,
-                        format!(
-                            "Task {task_id} may have been submitted ({e}); query its outcome with task_result or status"
-                        ),
-                    ),
-                };
-                let mut body = json!({
-                    "task_id": task_id.to_string(),
-                    "status": status_str,
-                    "state": state_name,
-                    "timed_out": true,
-                    "message": detail,
-                });
-                if let Some(w) = warning {
-                    body["warning"] = Value::String(w);
-                }
-                let res = ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: serde_json::to_string_pretty(&body)
-                            .unwrap_or_else(|_| body.to_string()),
-                    }],
-                    is_error,
-                };
-                attach_workspace_summary(res, ws_meta.as_ref(), None)
-            }
-            Err(e) => ToolCallResult::error(e),
-        }
+            },
+        )
+        .await
     }
 }
 
