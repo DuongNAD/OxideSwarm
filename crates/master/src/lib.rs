@@ -23,6 +23,7 @@ pub mod rendezvous;
 pub mod scheduler;
 pub mod server;
 mod session;
+pub mod signpost;
 pub mod speed;
 // LV-4: cfg(unix) libc::geteuid owner check on the master state directory.
 #[allow(unsafe_code)]
@@ -82,6 +83,7 @@ pub use server::{
     write_port_file, MasterHandle, MasterServer, ServerConfig, WaiterMap,
     DEFAULT_MASTER_MAX_BATCH_SIZE, DEFAULT_SESSION_RESUME_HOLD, DEFAULT_SESSION_RESUME_HOLD_SECS,
 };
+pub use signpost::{SignpostConfig, SignpostHandle, SignpostMode, SignpostServer};
 pub use speed::{SpeedBook, SpeedEntry, TaskKey, EMA_WEIGHT, MAX_SPEED_KEYS, MAX_WORKERS_PER_KEY};
 
 pub fn version() -> &'static str {

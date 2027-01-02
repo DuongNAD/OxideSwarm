@@ -10,6 +10,7 @@ pub mod connect;
 pub mod doctor;
 pub(crate) mod etxtbsy_retry;
 pub mod handover;
+pub mod handover_follow;
 // LV-4: Windows console mode / Unix termios calls for no-echo password prompts.
 #[allow(unsafe_code)]
 pub mod join;

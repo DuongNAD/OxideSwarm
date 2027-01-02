@@ -608,6 +608,17 @@ async fn run_master_inner(
             return ExitCode::FAILURE;
         }
     };
+    let cfg_args = (&server_config, secret_outcome.secret(), auth_mode);
+    if let Some(code) = crate::handover_follow::maybe_run_master_handover_guard(
+        state_dir.as_deref(),
+        cfg_args.0,
+        cfg_args.1,
+        cfg_args.2,
+    )
+    .await
+    {
+        return code;
+    }
     // A bare master (no secret, no token) with a loopback dashboard gets local access without a
     // login; the library enforces that this never applies to a non-loopback dashboard. A
     // members-only master reachable beyond loopback has no secret either, but it is not bare:
@@ -779,19 +790,7 @@ async fn run_master_inner(
         master_cfg.as_ref().and_then(|m| m.discovery_port),
     );
     server_config = apply_discovery_port(server_config, discovery_port);
-    if args.dev {
-        server_config = server_config.with_dev_mode(true);
-    }
-    for token_spec in &args.auth_tokens {
-        let parts: Vec<&str> = token_spec.split(':').collect();
-        if parts.len() >= 3 {
-            let token = parts[0];
-            let name = parts[1];
-            let scopes: Vec<rusty_grid_master::auth::AuthScope> =
-                parts[2].split(',').filter_map(|s| s.parse().ok()).collect();
-            server_config.auth_config.add_token(token, name, &scopes);
-        }
-    }
+    let server_config = apply_master_cli_options(server_config, args.dev, &args.auth_tokens);
 
     let reaper_config = ReaperConfig::new(
         Duration::from_secs(reaper_interval),
@@ -943,6 +942,27 @@ fn apply_discovery_port(config: ServerConfig, port: Option<u16>) -> ServerConfig
         Some(0) => config.with_discovery(false),
         Some(p) => config.with_discovery_port(p),
     }
+}
+
+fn apply_master_cli_options(
+    mut server_config: ServerConfig,
+    dev: bool,
+    auth_tokens: &[String],
+) -> ServerConfig {
+    if dev {
+        server_config = server_config.with_dev_mode(true);
+    }
+    for token_spec in auth_tokens {
+        let parts: Vec<&str> = token_spec.split(':').collect();
+        if parts.len() >= 3 {
+            let token = parts[0];
+            let name = parts[1];
+            let scopes: Vec<rusty_grid_master::auth::AuthScope> =
+                parts[2].split(',').filter_map(|s| s.parse().ok()).collect();
+            server_config.auth_config.add_token(token, name, &scopes);
+        }
+    }
+    server_config
 }
 
 #[cfg(test)]
