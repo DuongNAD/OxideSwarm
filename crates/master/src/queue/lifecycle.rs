@@ -1654,8 +1654,15 @@ impl TaskQueue {
         zero_retries: bool,
         reason: &str,
     ) {
-        let hold_until =
-            now_instant + Self::effective_resume_hold(hold_duration, cause, zero_retries);
+        let effective_hold = Self::effective_resume_hold(hold_duration, cause, zero_retries);
+        let hold_until = now_instant + effective_hold;
+        tracing::info!(
+            task_id = %entry.task.id,
+            worker_id = %worker_id,
+            cause = ?cause,
+            hold_secs = effective_hold.as_secs(),
+            "Holding task for disconnected worker to resume"
+        );
         entry.state = TaskState::Queued;
         entry.assigned_worker_id = None;
         entry.assigned_session = None;

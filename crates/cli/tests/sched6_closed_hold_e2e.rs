@@ -1,6 +1,10 @@
 //! End-to-end tests for `SCHED-6` (design 0126): shorter adoption hold after a closed TCP
 //! connection (`T4`, `T5`, and `T6` live-worker survival sweep across 2 s / 5 s / 9 s in both
 //! "closed" and "no packets" proxy modes).
+//!
+//! `T4` and `T5` run in CI. The six `T6` sweep tests (30 live runs total) are measurements and
+//! therefore marked `#[ignore]`. Run them manually with:
+//! `cargo test -p rusty_grid_cli --test sched6_closed_hold_e2e --locked -- --ignored --nocapture`
 
 use std::fs;
 use std::io;
@@ -402,7 +406,7 @@ async fn spawn_sched6_master() -> MasterHandle {
 }
 
 /// SCHED-6 T4 (E2E): a live worker whose TCP connection is closed for 2 s reconnects inside the
-/// 10 s short hold, adopts the running task, charges 0 failovers, and runs it exactly once even
+/// 12 s short hold, adopts the running task, charges 0 failovers, and runs it exactly once even
 /// with a second idle worker online.
 #[tokio::test]
 async fn sched6_e2e_t4_closed_reconnect_inside_short_hold_adopts_without_failover() {
@@ -456,7 +460,7 @@ async fn sched6_e2e_t4_closed_reconnect_inside_short_hold_adopts_without_failove
     let _ = master.shutdown();
 }
 
-/// SCHED-6 T5 (E2E): a live worker whose TCP connection stays closed past the 10 s short hold
+/// SCHED-6 T5 (E2E): a live worker whose TCP connection stays closed past the 12 s short hold
 /// loses the task to the second idle worker, receives `CancelTask` on reconnect, and only one
 /// result is recorded.
 #[tokio::test]
@@ -491,9 +495,10 @@ async fn sched6_e2e_t5_closed_hold_expires_second_worker_finishes_and_first_gets
     let cut_at = Instant::now();
     proxy.cut(CutMode::Closed);
 
-    // Wait until w2 claims the task right after CLOSED_CONNECTION_HOLD (well before the 30 s default).
-    let hold_secs = rusty_grid_master::queue::CLOSED_CONNECTION_HOLD.as_secs_f64();
-    let takeover_deadline = Instant::now() + Duration::from_secs(20);
+    // Wait until w2 claims the task after CLOSED_CONNECTION_HOLD (T1 already verifies the exact
+    // stored deadline; here we verify ordering and print the elapsed time without a tight
+    // wall-clock assertion).
+    let takeover_deadline = Instant::now() + Duration::from_secs(25);
     let takeover_s = loop {
         if let Some(info) = master.queue().get_task(&tid).await {
             if info.assigned_worker_id == Some(w2_id) {
@@ -502,15 +507,12 @@ async fn sched6_e2e_t5_closed_hold_expires_second_worker_finishes_and_first_gets
         }
         assert!(
             Instant::now() < takeover_deadline,
-            "second worker did not take over within 20 s of Closed cut (state={:?})",
+            "second worker did not take over within 25 s of Closed cut (state={:?})",
             master.queue().get_task(&tid).await
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert!(
-        ((hold_secs - 0.5)..=(hold_secs + 6.0)).contains(&takeover_s),
-        "expected w2 takeover right after {hold_secs:.0} s closed hold, got {takeover_s:.2}s"
-    );
+    eprintln!("SCHED6_T5 w2 takeover_s={takeover_s:.2}s");
 
     // Restore proxy so w1 reconnects while w2 is running and receives CancelTask for its stale copy.
     proxy.restore();
@@ -628,24 +630,27 @@ async fn run_t6_sweep(mode: CutMode, cut_secs: u64, runs: usize) -> usize {
 }
 
 #[tokio::test]
+#[ignore = "measurement, see design 0126 T6"]
 async fn sched6_t6_closed_2s_five_runs() {
     let survived = run_t6_sweep(CutMode::Closed, 2, 5).await;
     assert_eq!(
         survived, 5,
-        "2 s closed cut must survive 5/5 within 10 s hold"
+        "2 s closed cut must survive 5/5 within 12 s hold"
     );
 }
 
 #[tokio::test]
+#[ignore = "measurement, see design 0126 T6"]
 async fn sched6_t6_closed_5s_five_runs() {
     let survived = run_t6_sweep(CutMode::Closed, 5, 5).await;
     assert_eq!(
         survived, 5,
-        "5 s closed cut must survive 5/5 within 10 s hold"
+        "5 s closed cut must survive 5/5 within 12 s hold"
     );
 }
 
 #[tokio::test]
+#[ignore = "measurement, see design 0126 T6"]
 async fn sched6_t6_closed_9s_five_runs() {
     let survived = run_t6_sweep(CutMode::Closed, 9, 5).await;
     assert_eq!(
@@ -655,6 +660,7 @@ async fn sched6_t6_closed_9s_five_runs() {
 }
 
 #[tokio::test]
+#[ignore = "measurement, see design 0126 T6"]
 async fn sched6_t6_no_packets_2s_five_runs() {
     let survived = run_t6_sweep(CutMode::NoPackets, 2, 5).await;
     assert_eq!(
@@ -664,6 +670,7 @@ async fn sched6_t6_no_packets_2s_five_runs() {
 }
 
 #[tokio::test]
+#[ignore = "measurement, see design 0126 T6"]
 async fn sched6_t6_no_packets_5s_five_runs() {
     let survived = run_t6_sweep(CutMode::NoPackets, 5, 5).await;
     assert_eq!(
@@ -673,6 +680,7 @@ async fn sched6_t6_no_packets_5s_five_runs() {
 }
 
 #[tokio::test]
+#[ignore = "measurement, see design 0126 T6"]
 async fn sched6_t6_no_packets_9s_five_runs() {
     let survived = run_t6_sweep(CutMode::NoPackets, 9, 5).await;
     assert_eq!(

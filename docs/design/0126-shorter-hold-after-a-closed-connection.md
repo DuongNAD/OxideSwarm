@@ -1,6 +1,6 @@
 # 0126: a shorter hold after a closed connection (SCHED-6)
 
-Status: Implemented (2027-01-02, `mac/sched-6-closed-hold`)
+Status: Accepted for implementation (coordinator, 2027-01-02, on the owner's word to go on with the upgrades)
 
 ## Context
 
@@ -56,14 +56,16 @@ first copy survived 5 of 5 times; after 9 s, 0 of 5 times, because no dial falls
 
 A longer hold would pay for the back-off of the worker with the time of everybody else. So the worker changes too:
 
-- **Worker:** while it holds something to resume (`resume_deadline` is set in `crates/worker/src/client.rs`), the pause
-  before a dial is at most 1 s (`RESUME_DIAL_PAUSE_MAX`), with the jitter as today. Without running tasks, and after the
-  window, the back-off is as today (up to 10 s). The minimum after a refused secret (`delay_hint`) stays. The window is
-  15 s with the defaults, so this is at most about 15 dials, and only from workers with running tasks.
+- **Worker:** in the resume window after a lost connection (`resume_deadline` is set in `crates/worker/src/client.rs`; 15 s
+  with the defaults) the pause before a dial is at most 1 s (`RESUME_DIAL_PAUSE_MAX`), with the jitter as today. This
+  holds for every worker, with or without running tasks: an idle worker is then back soon after a restart or a handover of
+  the master too. After the window the back-off is as today (up to 10 s). The minimum after a refused secret
+  (`delay_hint`) stays. So this is at most about 15 dials for each lost connection.
 - **Master:** 12 s. A worker that was cut off for 9 s dials again at the latest at about 10.2 s; the rest is the handshake.
 
 The time from a kill to the result becomes about 18 s (now 36 s). T6 has to show 5 of 5 for 2 s, 5 s and 9 s. Do not change
-the lengths in T6. A worker of 0.5.1 keeps its long pauses: a cut of up to about 7 s is covered, after that D3 applies.
+the lengths in T6. T6 is a measurement (30 runs): its tests are `#[ignore]`d with the command in a comment, and T4 covers the
+short cut in CI. A worker of 0.5.1 keeps its long pauses: a cut of up to about 7 s is covered, after that D3 applies.
 
 The handover of the master (design 0127) needs the same short pause.
 
@@ -77,10 +79,12 @@ running copy back, as today.
 A wrong guess also charges one failover. A connection that is cut again and again by a proxy uses up `max_failovers`
 sooner than today. The reference entry of `--session-resume-hold-secs` says so.
 
-### D4 Say why a task waits
+### D4 Say why a task waits: left out
 
-`status` of a held task says `waiting up to N s for worker <NAME> to come back`, when the present answer does not say it
-already. Use fields that exist. If that needs a new message field, leave D4 out and write so in the status log.
+The state of a held task stays `Queued`. The first version of the branch wrote the sentence "waiting up to N s for worker X to
+come back" into `state_name`. That field is the `"state"` of `status --json` and of the MCP tools, and programs compare it
+with `Queued`, `Running` and so on; clients of 0.5.1 would get the sentence too. A field of its own is a change of the
+protocol, so it waits for the next one. The master says it in its log.
 
 ## Compatibility
 
@@ -115,7 +119,7 @@ the kill to the result. Repeat the same after the change.
 
 | ID | Item | Files | Done when | Status |
 |---|---|---|---|---|
-| SCHED-6 | The cause of a disconnect decides the hold | `crates/master/src/session.rs`, `reaper.rs`, `server/client_and_members.rs`, `server/tasks_and_blobs.rs`, `queue.rs`, `queue/lifecycle.rs`; the dial pause in `crates/worker/src/client.rs` (D2); `docs/reference.md` (`--session-resume-hold-secs` and its variable); a line in design 0046 | T1 to T6 pass, and the median time from the kill to the result falls from about 36 s to about 18 s | Implemented |
+| SCHED-6 | The cause of a disconnect decides the hold | `crates/master/src/session.rs`, `reaper.rs`, `server/client_and_members.rs`, `server/tasks_and_blobs.rs`, `queue.rs`, `queue/lifecycle.rs`; the dial pause in `crates/worker/src/client.rs` (D2); `docs/reference.md` (`--session-resume-hold-secs` and its variable); a line in design 0046 | T1 to T6 pass, and the median time from the kill to the result falls from about 36 s to about 18 s | Planned |
 
 ## Risks
 
@@ -130,7 +134,5 @@ the kill to the result. Repeat the same after the change.
   the hold is shorter only when the connection was closed.
 - 2027-01-02: `mac-ag` stopped at T6 as asked and reported the table (baseline: median 36.082 s, ten runs). The coordinator
   chose 12 s and a dial pause of at most 1 s while the worker has something to resume (D2). T1 to T5 had passed.
-- 2027-01-02: `mac-ag` implemented `CLOSED_CONNECTION_HOLD = 12 s` + `RESUME_DIAL_PAUSE_MAX = 1 s` + D4 status text on
-  `mac/sched-6-closed-hold`. T1-T5, D1/D4, worker dial-cap unit test, T6 (30/30: 5/5 on 2 s, 5 s, and 9 s for both
-  `closed` and `no-packets`), and all five unchanged regression suites passed. Ten-run `kill -9` median fell from
-  36.082 s (`[36.022, 36.112] s`) to 18.136 s (`[18.123, 18.150] s`).
+- 2027-01-02: Measured at `285be9bc` on macOS: median 18.136 s (before 36.082 s), T6 30 of 30. The coordinator read the
+  branch: D1 and D2 are right. D4 is taken out, and D2 now says that the short pause holds for idle workers too.

@@ -4417,10 +4417,8 @@ mod tests {
         let after_tcp = std::time::Instant::now();
 
         let (_, tcp_until) = queue
-            .get_status_detail(&tcp_tid)
+            .task_adoptable_by(&tcp_tid)
             .await
-            .unwrap()
-            .adoptable_by
             .expect("TCP EOF task must be held");
         assert!(
             tcp_until >= before_tcp + crate::queue::CLOSED_CONNECTION_HOLD
@@ -4477,10 +4475,8 @@ mod tests {
         let after_quic = std::time::Instant::now();
 
         let (_, quic_until) = queue
-            .get_status_detail(&quic_tid)
+            .task_adoptable_by(&quic_tid)
             .await
-            .unwrap()
-            .adoptable_by
             .expect("QUIC EOF task must be held");
         assert!(
             quic_until >= before_quic + full_hold && quic_until <= after_quic + full_hold,

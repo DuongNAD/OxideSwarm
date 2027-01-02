@@ -34,8 +34,7 @@ use super::tasks_and_blobs::{
 use super::WaiterMap;
 
 /// Maps a pre-snapshotted [`TaskStatusDetail`] (or missing entry) into `ClientResponse`.
-async fn task_status_response_from_detail(
-    registry: &WorkerRegistry,
+fn task_status_response_from_detail(
     task_id: TaskId,
     detail: Option<TaskStatusDetail>,
 ) -> ClientResponse {
@@ -57,12 +56,10 @@ async fn task_status_response_from_detail(
                     TaskState::Cancelled => (TaskStatus::Cancelled, info.error_message.clone()),
                 },
             };
-            let state_name =
-                format_task_state_name(registry, info.state, detail.adoptable_by).await;
             ClientResponse::TaskStatusInfo {
                 task_id,
                 status,
-                state_name,
+                state_name: format!("{:?}", info.state),
                 assigned_worker: info.assigned_worker_id,
                 error: err,
             }
@@ -73,42 +70,9 @@ async fn task_status_response_from_detail(
     }
 }
 
-/// Formats `state_name` for `TaskStatusInfo`, explaining an active session-resume adoption hold
-/// (`SCHED-6`, design 0126 D4) without adding a wire field.
-async fn format_task_state_name(
-    registry: &WorkerRegistry,
-    state: TaskState,
-    adoptable_by: Option<(Uuid, std::time::Instant)>,
-) -> String {
-    if state == TaskState::Queued {
-        if let Some((worker_id, hold_until)) = adoptable_by {
-            if let Some(remaining) = hold_until.checked_duration_since(std::time::Instant::now()) {
-                if !remaining.is_zero() {
-                    let secs = remaining.as_millis().div_ceil(1000).max(1);
-                    let worker_name = registry
-                        .get_worker(worker_id)
-                        .await
-                        .map(|w| w.capabilities.name)
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or_else(|| worker_id.to_string());
-                    return format!(
-                        "Queued (waiting up to {secs} s for worker {worker_name} to come back)"
-                    );
-                }
-            }
-        }
-    }
-    format!("{state:?}")
-}
-
 /// Answers `GetTaskStatus`.
-async fn task_status_response(
-    queue: &TaskQueue,
-    registry: &WorkerRegistry,
-    task_id: TaskId,
-) -> ClientResponse {
-    task_status_response_from_detail(registry, task_id, queue.get_status_detail(&task_id).await)
-        .await
+async fn task_status_response(queue: &TaskQueue, task_id: TaskId) -> ClientResponse {
+    task_status_response_from_detail(task_id, queue.get_status_detail(&task_id).await)
 }
 
 /// A worker as `ClusterStatus` and `ListWorkers` report it: its capabilities plus the tags only the
@@ -477,7 +441,7 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                 }
             }
             ClientMessage::GetTaskStatus { task_id } => {
-                let resp = task_status_response(&queue, &registry, task_id).await;
+                let resp = task_status_response(&queue, task_id).await;
                 send_client_response(&mut transport, &resp).await?;
             }
             ClientMessage::CancelTask { task_id } => {
@@ -629,9 +593,9 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
                         result: *result,
                     },
                     Some(TaskResultOrStatus::Status(detail)) => {
-                        task_status_response_from_detail(&registry, task_id, Some(detail)).await
+                        task_status_response_from_detail(task_id, Some(detail))
                     }
-                    None => task_status_response_from_detail(&registry, task_id, None).await,
+                    None => task_status_response_from_detail(task_id, None),
                 };
                 send_client_response(&mut transport, &resp).await?;
             }

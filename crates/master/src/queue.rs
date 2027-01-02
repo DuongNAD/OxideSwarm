@@ -516,7 +516,6 @@ pub struct TaskStatusDetail {
     pub info: TaskInfo,
     pub result_exit_code: Option<i32>,
     pub result_error: Option<String>,
-    pub adoptable_by: Option<(Uuid, Instant)>,
 }
 
 /// Atomic snapshot returned by [`TaskQueue::get_result_or_status`] for `GetTaskResult` (`TEST-128`).

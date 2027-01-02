@@ -141,11 +141,12 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// hammer the Master (which itself delays every failed authentication).
 pub const AUTH_FAILURE_MIN_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Maximum pre-jitter pause before redialing while the worker still holds running or buffered
-/// tasks inside its session-resume window (`SCHED-6`, design 0126 D2; also used during master
-/// handover, design 0127). With a 12 s closed-connection hold on the master, a 1 s cap ensures a
-/// worker cut off for 9 s redials by ~10.2 s while keeping the ordinary 10 s backoff cap when no
-/// tasks are waiting to resume.
+/// Maximum pre-jitter pause before redialing while the worker is inside its session-resume window
+/// (`resume_deadline` set; `SCHED-6`, design 0126 D2; also used during master handover, design
+/// 0127). This applies to every worker in the resume window, with or without running tasks, so
+/// idle workers also reconnect promptly after a master restart or handover. With a 12 s
+/// closed-connection hold on the master, a 1 s cap ensures a worker cut off for 9 s redials by
+/// ~10.2 s while keeping the ordinary 10 s backoff cap once the resume window ends.
 pub const RESUME_DIAL_PAUSE_MAX: Duration = Duration::from_secs(1);
 
 /// Computes the reconnect dial delay for the next attempt, applying [`RESUME_DIAL_PAUSE_MAX`]
