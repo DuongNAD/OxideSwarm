@@ -16,8 +16,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - Dependencies (`Q119`, `DM3`): upgraded `sysinfo` `0.38.4 -> 0.40.5` (locked) on the workspace MSRV `1.96`, in the main and `fuzz/` workspaces; supersedes dependabot pull request 511.
+- Faster failover after a killed or crashed worker (`SCHED-6`, [design 0126](docs/design/0126-shorter-hold-after-a-closed-connection.md)): closed TCP connections use a 12 s adoption hold instead of 30 s, and workers cap their reconnect dial pause at 1 s while keeping running tasks (`JU1`).
+- Updated the ADOPT-1 round-one study kit templates and `scripts/study_timer.py` examples to `0.5.1`, separated the bilingual participant goal sheet from the facilitator solution commands, and added `tests/test_adopt1_kit_parity.py` (`JU9`).
+- Tightened `docs/guides/cut-a-release.md` after the E9 second-person rehearsal: fixed the wire-diff grep, updated stale `0.4.x` examples to `0.5.x` / protocol 12, added missing checklist items, keg-only `openssl@3` `PATH`, and bounded worker readiness polling (`JU3`).
+- Internal (`MAINT-3`): split `run_submit_with_secret_inner` (`crates/cli/src/cli_app/submit.rs`), `tool_submit` (`crates/cli/src/mcp/submit.rs`), and `WorkerClient::handle_assign_task_with_checkpoint` (`crates/worker/src/client/tasks.rs`) into cohesive helpers under 200 lines (`JM4`, `JD3`, `JW4`).
 
 ### Fixed
+
+- CLI `--version` and `--help` usage lines now print the invoked program name (`oxideswarm` or `rusty-grid`) instead of always printing `rusty-grid` (`BUG-180`, `JU14`).
+- `scripts/agent_bridge.py`: `git_output()` now decodes UTF-8 (`encoding="utf-8", errors="replace"`) so `agent_bridge.py claim item` works on Windows non-UTF-8 code pages (`BUG-179`, `JU13`).
+- `scripts/ci_heartbeat.py`: drains child stdout non-blockingly for at most `--post-exit-drain` seconds (default 10 s) after command exit and prints one warning when a leftover descendant keeps the pipe open, preventing 45-minute Windows CI hangs (`TEST-138`, `JU13`).
+- CLI unit tests (`crates/cli/src/{cli_app/logs,cli_app/tasks,mcp/doctor,mcp/shard}.rs`): acquire `test_env_lock::lock_read_async()` in all six tests that connect to a master so parallel `RUSTY_GRID_WIRE_CODEC=xml` tests do not race them (`TEST-137`, `JU13`).
 
 - `oxideswarm update` also replaces `rusty-grid` and `ox-mode` when they stand beside the updated program, with their own backup and `--rollback`. Before, `rusty-grid` kept the old version without a notice. The update from `0.5.1` or older still has this gap, because the old program runs it: run `rusty-grid update` as well, or run the installer again.
 - A workspace task no longer inherits `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` from a worker without `--isolation`. The build output landed outside the workspace without a message. A value given with the task (`--env`) still applies.
