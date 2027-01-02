@@ -667,6 +667,11 @@ async fn update_cli_binary_check_and_non_interactive_guards() {
 
 #[cfg(windows)]
 fn build_test_windows_exe(version: &str) -> Vec<u8> {
+    build_test_windows_program_exe("rusty-grid", version)
+}
+
+#[cfg(windows)]
+fn build_test_windows_program_exe(program: &str, version: &str) -> Vec<u8> {
     let build_dir = tempfile::tempdir().expect("tempdir for test PE helper");
     let src_path = build_dir.path().join("fake_oxideswarm.rs");
     let exe_path = build_dir.path().join("fake_oxideswarm.exe");
@@ -675,14 +680,14 @@ fn build_test_windows_exe(version: &str) -> Vec<u8> {
 fn main() {{
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {{
-        Some("--version") => println!("rusty-grid {version}"),
+        Some("--version") => println!("{program} {version}"),
         Some("--hold-lock") => {{
             println!("LOCKED");
             let _ = io::stdout().flush();
             let mut line = String::new();
             let _ = io::stdin().lock().read_line(&mut line);
         }}
-        _ => println!("rusty-grid {version}"),
+        _ => println!("{program} {version}"),
     }}
 }}
 "#
@@ -991,4 +996,252 @@ async fn update_windows_refuses_reparse_point_parent_exe_and_previous_backup() {
         assert_eq!(err_sym.exit_code(), UPDATE_VERIFY_ERROR_EXIT_CODE);
         let _ = std::fs::remove_file(&sym_exe);
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn update_windows_replaces_rolls_back_and_explains_locked_tray_companion() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exe_path = dir.path().join("oxideswarm.exe");
+    let tray_path = dir.path().join("oxideswarm-tray.exe");
+
+    let cli_048 = build_test_windows_exe("0.4.8");
+    let cli_999 = build_test_windows_exe("9.9.9");
+    let tray_048 = build_test_windows_program_exe("oxideswarm-tray", "0.4.8");
+    let tray_999 = build_test_windows_program_exe("oxideswarm-tray", "9.9.9");
+
+    std::fs::write(&exe_path, &cli_048).expect("write initial oxideswarm.exe");
+    std::fs::write(&tray_path, &tray_048).expect("write initial oxideswarm-tray.exe");
+
+    // 1. Update and rollback with `oxideswarm-tray.exe` beside `oxideswarm.exe`.
+    let mut cfg = FakeReleaseConfig::for_host("9.9.9", cli_999.clone());
+    cfg.extra_programs = vec![("oxideswarm-tray.exe".to_string(), tray_999.clone())];
+    let srv = FakeReleaseServer::start(cfg).await;
+
+    let (report, code) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("Windows update with tray companion should succeed");
+    assert_eq!(code, 0);
+    assert_eq!(std::fs::read(&tray_path).unwrap(), tray_999);
+    assert_eq!(
+        std::fs::read(dir.path().join("oxideswarm-tray.exe.previous")).unwrap(),
+        tray_048
+    );
+    assert!(
+        report
+            .message
+            .contains("Also updated: oxideswarm-tray.exe.")
+            && report
+                .message
+                .contains("close it and start it again to use the updated binary."),
+        "{}",
+        report.message
+    );
+
+    // 2. Rollback blocked by a non-delete-shared handle on `oxideswarm-tray.exe` (FILE_SHARE_READ
+    // only, no FILE_SHARE_DELETE: `--version` runs, while `fs::rename` gets sharing violation).
+    // Main binary still rolls back cleanly, and the message tells the user to close the tray first.
+    let tray_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ (excludes FILE_SHARE_DELETE)
+        .open(&tray_path)
+        .expect("open oxideswarm-tray.exe without delete sharing");
+    let mut rb_args = base_args();
+    rb_args.rollback = true;
+    let (rb_locked_report, rb_locked_code) = run_update_with_options(UpdateOptions {
+        args: rb_args.clone(),
+        current_version: "9.9.9".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: None,
+        pubkey_override: None,
+    })
+    .await
+    .expect("rollback of main binary succeeds even when tray rename is blocked");
+    assert_eq!(rb_locked_code, 0);
+    assert_eq!(std::fs::read(&exe_path).unwrap(), cli_048);
+    assert_eq!(std::fs::read(&tray_path).unwrap(), tray_999);
+    assert!(
+        rb_locked_report
+            .message
+            .contains("Not rolled back: oxideswarm-tray.exe (close the running tray app first"),
+        "{}",
+        rb_locked_report.message
+    );
+    drop(tray_lock);
+
+    // 3. Re-install 0.4.8 tray and hold the same non-delete lock during `update`: main binary
+    // still updates cleanly, and the message tells the user to close the running tray app first.
+    std::fs::write(&tray_path, &tray_048).expect("reset tray to 0.4.8");
+    let tray_lock_upd = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&tray_path)
+        .expect("open oxideswarm-tray.exe without delete sharing for update");
+    let (upd_locked_report, upd_locked_code) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("update of main binary succeeds even when tray rename is blocked");
+    assert_eq!(upd_locked_code, 0);
+    assert_eq!(std::fs::read(&exe_path).unwrap(), cli_999);
+    assert_eq!(std::fs::read(&tray_path).unwrap(), tray_048);
+    assert!(
+        upd_locked_report
+            .message
+            .contains("Not updated: oxideswarm-tray.exe (close the running tray app first"),
+        "{}",
+        upd_locked_report.message
+    );
+    drop(tray_lock_upd);
+
+    // 4. After releasing the lock, rollback restores both `oxideswarm.exe` and `oxideswarm-tray.exe`
+    // (after re-updating cleanly so `.previous` matches `0.4.8`).
+    std::fs::write(&exe_path, &cli_048).expect("reset oxideswarm to 0.4.8");
+    let (_, code_re) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("clean update after tray closed");
+    assert_eq!(code_re, 0);
+    assert_eq!(std::fs::read(&tray_path).unwrap(), tray_999);
+
+    let (rb_ok_report, rb_ok_code) = run_update_with_options(UpdateOptions {
+        args: rb_args,
+        current_version: "9.9.9".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: None,
+        pubkey_override: None,
+    })
+    .await
+    .expect("clean rollback after tray closed");
+    assert_eq!(rb_ok_code, 0);
+    assert_eq!(std::fs::read(&exe_path).unwrap(), cli_048);
+    assert_eq!(std::fs::read(&tray_path).unwrap(), tray_048);
+    assert!(
+        rb_ok_report
+            .message
+            .contains("Also rolled back: oxideswarm-tray.exe."),
+        "{}",
+        rb_ok_report.message
+    );
+}
+
+/// `oxideswarm-tray` standing beside `oxideswarm` updates, rolls back, and survives archives that lack it.
+#[cfg(unix)]
+#[tokio::test]
+#[cfg_attr(
+    all(target_os = "linux", not(target_arch = "x86_64")),
+    ignore = "skipped: no release archive for this platform"
+)]
+async fn update_unix_replaces_and_rolls_back_tray_companion_and_handles_older_archives() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake_tray =
+        |version: &str| format!("#!/bin/sh\necho \"oxideswarm-tray {version}\"\n").into_bytes();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exe_path = dir.path().join("oxideswarm");
+    let tray_path = dir.path().join("oxideswarm-tray");
+    std::fs::write(&exe_path, fake_unix_binary_bytes("0.4.8")).unwrap();
+    std::fs::set_permissions(&exe_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&tray_path, fake_tray("0.4.8")).unwrap();
+    std::fs::set_permissions(&tray_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Archive with `oxideswarm-tray` replaces and backs up the tray companion.
+    let mut cfg = FakeReleaseConfig::for_host("9.9.9", fake_unix_binary_bytes("9.9.9"));
+    cfg.extra_programs = vec![("oxideswarm-tray".to_string(), fake_tray("9.9.9"))];
+    let srv = FakeReleaseServer::start(cfg).await;
+
+    let (report, code) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv.base_url()),
+        pubkey_override: Some(srv.pubkey()),
+    })
+    .await
+    .expect("update with tray companion");
+    assert_eq!(code, 0);
+    assert_eq!(std::fs::read(&tray_path).unwrap(), fake_tray("9.9.9"));
+    assert_eq!(
+        std::fs::read(dir.path().join("oxideswarm-tray.previous")).unwrap(),
+        fake_tray("0.4.8")
+    );
+    assert!(
+        report.message.contains("Also updated: oxideswarm-tray.")
+            && report
+                .message
+                .contains("close it and start it again to use the updated binary."),
+        "{}",
+        report.message
+    );
+
+    // 2. Rollback restores `oxideswarm-tray` alongside `oxideswarm`.
+    let mut rb_args = base_args();
+    rb_args.rollback = true;
+    let (rb_report, rb_code) = run_update_with_options(UpdateOptions {
+        args: rb_args,
+        current_version: "9.9.9".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: None,
+        pubkey_override: None,
+    })
+    .await
+    .expect("rollback with tray companion");
+    assert_eq!(rb_code, 0);
+    assert_eq!(std::fs::read(&tray_path).unwrap(), fake_tray("0.4.8"));
+    assert!(
+        rb_report
+            .message
+            .contains("Also rolled back: oxideswarm-tray.")
+            && rb_report
+                .message
+                .contains("close it and start it again to use the restored binary."),
+        "{}",
+        rb_report.message
+    );
+
+    // 3. Archive without `oxideswarm-tray` still updates `oxideswarm` without blaming a running tray.
+    let srv_no_tray = FakeReleaseServer::start(FakeReleaseConfig::for_host(
+        "9.9.9",
+        fake_unix_binary_bytes("9.9.9"),
+    ))
+    .await;
+    let (report_no_tray, code_no_tray) = run_update_with_options(UpdateOptions {
+        args: base_args(),
+        current_version: "0.4.8".into(),
+        current_exe: Some(exe_path.clone()),
+        base_url_override: Some(srv_no_tray.base_url()),
+        pubkey_override: Some(srv_no_tray.pubkey()),
+    })
+    .await
+    .expect("update succeeds when archive lacks tray");
+    assert_eq!(code_no_tray, 0);
+    assert_eq!(std::fs::read(&tray_path).unwrap(), fake_tray("0.4.8"));
+    assert!(
+        report_no_tray
+            .message
+            .contains("Not updated: oxideswarm-tray (")
+            && !report_no_tray
+                .message
+                .contains("close the running tray app first"),
+        "{}",
+        report_no_tray.message
+    );
 }

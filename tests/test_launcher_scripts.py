@@ -5925,9 +5925,24 @@ class Adopt3StaticChecks(unittest.TestCase):
             self.assertNotIn("systemctl", joined, path)
             self.assertNotIn("New-Service", joined, path)
             self.assertNotIn("sc.exe", joined, path)
+            self.assertNotIn("CurrentVersion\\Run", joined, path)
+            self.assertNotIn("LaunchAgents", joined, path)
+            self.assertNotIn("schtasks", joined, path)
+            self.assertNotIn("Register-ScheduledTask", joined, path)
             self.assertNotIn(".oxideswarm", joined, path)
             self.assertIn("OXIDESWARM_DOWNLOAD_BASE", text, path)
             self.assertIn("gh attestation verify", text, path)
+
+        release_yml = read(os.path.join(ROOT, ".github", "workflows", "release.yml"))
+        self.assertIn("-p oxideswarm_tray", release_yml)
+        self.assertIn("oxideswarm-tray", release_yml)
+        pkg_section = release_yml.split("- name: Package", 1)[1].split("actions/upload-artifact", 1)[0]
+        win_block = pkg_section.split("*windows*)", 1)[1].split(";;", 1)[0]
+        mac_block = pkg_section.split("*apple-darwin)", 1)[1].split(";;", 1)[0]
+        linux_block = pkg_section.split("\n            *)", 1)[1].split(";;", 1)[0]
+        self.assertIn("oxideswarm-tray", win_block)
+        self.assertIn("oxideswarm-tray", mac_block)
+        self.assertNotIn("oxideswarm-tray", linux_block)
 
         if not IS_WINDOWS and shutil.which("bash"):
             res = subprocess.run(
@@ -6022,7 +6037,7 @@ class InstallShTests(unittest.TestCase):
         self.assertIsNone(shutil.which("gh", path=res))
         return res
 
-    def _build_release_routes(self, version, target, marker, gpu=False, corrupt_sum=False):
+    def _build_release_routes(self, version, target, marker, gpu=False, corrupt_sum=False, include_tray=False):
         stem = "oxideswarm-%s-%s%s" % (version, target, "-gpu" if gpu else "")
         archive_name = stem + ".tar.gz"
         files = {
@@ -6030,6 +6045,8 @@ class InstallShTests(unittest.TestCase):
             "rusty-grid": ("#!/bin/sh\necho rusty-grid-%s\n" % marker).encode("utf-8"),
             "ox-mode": ("#!/bin/sh\necho ox-mode-%s\n" % marker).encode("utf-8"),
         }
+        if include_tray:
+            files["oxideswarm-tray"] = ("#!/bin/sh\necho oxideswarm-tray-%s\n" % marker).encode("utf-8")
         tgz = _make_tar_gz_bytes(stem, files)
         digest = hashlib.sha256(tgz).hexdigest()
         if corrupt_sum:
@@ -6075,7 +6092,31 @@ class InstallShTests(unittest.TestCase):
         self.assertIn("attestation verify", gh_calls)
         self.assertIn("--repo DuongNAD/OxideSwarm", gh_calls)
         self.assertIn("--source-ref refs/tags/v0.4.4", gh_calls)
+        self.assertIn("Provenance attestation verified", res.stdout)
         self.assertIn("oxideswarm master", res.stdout)
+        self.assertFalse(os.path.exists(os.path.join(dest, "oxideswarm-tray")))
+        self.assertNotIn("Tray app installed", res.stdout)
+
+    def test_archive_with_tray_installs_tray_and_prints_manual_start_line(self):
+        target, shim = self._detect_target_or_shim()
+        gh_dir, gh_log = self._make_fake_gh(0)
+        path = os.pathsep.join([p for p in (gh_dir, shim, os.environ.get("PATH", "/usr/bin:/bin")) if p])
+        routes = self._build_release_routes("0.5.2", target, "TRAY_V1", include_tray=True)
+        dest = os.path.join(self.tmp, "dest_tray")
+        with _FakeReleaseServer(routes) as srv:
+            res = self._run(
+                ["--version", "0.5.2", "--dir", dest],
+                {"PATH": path, "OXIDESWARM_DOWNLOAD_BASE": srv.base_url, "FAKE_GH_LOG": gh_log, "FAKE_GH_EXIT": "0"},
+            )
+        self.assertEqual(res.returncode, 0, res.stdout)
+        tray = os.path.join(dest, "oxideswarm-tray")
+        self.assertTrue(os.path.isfile(tray), tray)
+        self.assertTrue(os.access(tray, os.X_OK), tray)
+        self.assertIn("TRAY_V1", read(tray))
+        self.assertIn("Tray app installed", res.stdout)
+        self.assertIn("oxideswarm-tray", res.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".oxideswarm")))
+        self.assertFalse(os.path.exists(os.path.join(self.home, "Library", "LaunchAgents")))
 
     def test_without_gh_installs_after_sha256_and_prints_notice(self):
         target, shim = self._detect_target_or_shim()
@@ -6089,7 +6130,11 @@ class InstallShTests(unittest.TestCase):
                 {"PATH": path, "OXIDESWARM_DOWNLOAD_BASE": srv.base_url},
             )
         self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("Warning:", res.stdout)
         self.assertIn("skipping provenance attestation", res.stdout)
+        self.assertIn("release origin not checked", res.stdout)
+        self.assertNotIn("Provenance attestation verified", res.stdout)
+        self.assertNotIn("release origin checked", res.stdout)
         self.assertTrue(os.path.isfile(os.path.join(dest, "oxideswarm")))
 
     def test_unauthenticated_gh_skips_attestation_with_warning(self):
@@ -6123,11 +6168,15 @@ class InstallShTests(unittest.TestCase):
             )
         self.assertEqual(dry.returncode, 0, dry.stdout)
         self.assertIn("not authenticated", dry.stdout)
+        self.assertIn("release origin not checked", dry.stdout)
         self.assertFalse(os.path.exists(dest_dry))
         self.assertEqual(res.returncode, 0, res.stdout)
         self.assertIn("Warning:", res.stdout)
         self.assertIn("not authenticated", res.stdout)
         self.assertIn("skipping provenance attestation", res.stdout)
+        self.assertIn("release origin not checked", res.stdout)
+        self.assertNotIn("Provenance attestation verified", res.stdout)
+        self.assertNotIn("release origin checked", res.stdout)
         self.assertEqual(read(gh_log).strip(), "", "unauthenticated gh must not call gh attestation verify")
         for b in ("oxideswarm", "rusty-grid", "ox-mode"):
             self.assertTrue(os.path.isfile(os.path.join(dest, b)))
@@ -6311,7 +6360,7 @@ class InstallPs1Tests(unittest.TestCase):
         self.assertIsNone(shutil.which("gh", path=res))
         return res
 
-    def _build_release_routes(self, version, marker, gpu=False, corrupt_sum=False):
+    def _build_release_routes(self, version, marker, gpu=False, corrupt_sum=False, include_tray=False):
         stem = "oxideswarm-%s-x86_64-pc-windows-msvc%s" % (version, "-gpu" if gpu else "")
         archive_name = stem + ".zip"
         files = {
@@ -6319,6 +6368,8 @@ class InstallPs1Tests(unittest.TestCase):
             "rusty-grid.exe": ("OX_FAKE_RUSTY_GRID_" + marker).encode("ascii"),
             "ox-mode.exe": ("OX_FAKE_OX_MODE_" + marker).encode("ascii"),
         }
+        if include_tray:
+            files["oxideswarm-tray.exe"] = ("OX_FAKE_TRAY_" + marker).encode("ascii")
         zdata = _make_zip_bytes(stem, files)
         digest = hashlib.sha256(zdata).hexdigest()
         if corrupt_sum:
@@ -6375,7 +6426,32 @@ class InstallPs1Tests(unittest.TestCase):
         self.assertIn("attestation verify", gh_calls)
         self.assertIn("--repo DuongNAD/OxideSwarm", gh_calls)
         self.assertIn("--source-ref refs/tags/v0.4.4", gh_calls)
+        self.assertIn("Provenance attestation verified", res.stdout)
         self.assertIn("oxideswarm master", res.stdout)
+        self.assertFalse(os.path.exists(os.path.join(dest, "oxideswarm-tray.exe")))
+        self.assertNotIn("Tray app installed", res.stdout)
+
+    def test_archive_with_tray_installs_tray_and_prints_manual_start_line(self):
+        gh_dir, gh_log = self._make_fake_gh(0)
+        routes = self._build_release_routes("0.5.2", "WIN_TRAY_V1", include_tray=True)
+        dest = os.path.join(self.tmp, "dest_tray")
+        with _FakeReleaseServer(routes) as srv:
+            res = self._run(
+                ["--version", "0.5.2", "--dir", dest],
+                {
+                    "PATH": gh_dir + os.pathsep + os.environ.get("PATH", ""),
+                    "OXIDESWARM_DOWNLOAD_BASE": srv.base_url,
+                    "FAKE_GH_LOG": gh_log,
+                    "FAKE_GH_EXIT": "0",
+                },
+            )
+        self.assertEqual(res.returncode, 0, res.stdout)
+        tray = os.path.join(dest, "oxideswarm-tray.exe")
+        self.assertTrue(os.path.isfile(tray), tray)
+        self.assertIn("WIN_TRAY_V1", read(tray))
+        self.assertIn("Tray app installed", res.stdout)
+        self.assertIn("oxideswarm-tray.exe", res.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".oxideswarm")))
 
     def test_without_gh_installs_after_sha256_and_prints_notice(self):
         routes = self._build_release_routes("0.4.4", "WIN_NOGH")
@@ -6386,7 +6462,11 @@ class InstallPs1Tests(unittest.TestCase):
                 {"PATH": self._no_gh_path(), "OXIDESWARM_DOWNLOAD_BASE": srv.base_url},
             )
         self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("Warning:", res.stdout)
         self.assertIn("skipping provenance attestation", res.stdout)
+        self.assertIn("release origin not checked", res.stdout)
+        self.assertNotIn("Provenance attestation verified", res.stdout)
+        self.assertNotIn("release origin checked", res.stdout)
         self.assertTrue(os.path.isfile(os.path.join(dest, "oxideswarm.exe")))
 
     def test_unauthenticated_gh_skips_attestation_with_warning(self):
@@ -6407,11 +6487,15 @@ class InstallPs1Tests(unittest.TestCase):
             res = self._run(["--version", "0.4.4", "--dir", dest], env_extra)
         self.assertEqual(dry.returncode, 0, dry.stdout)
         self.assertIn("not authenticated", dry.stdout)
+        self.assertIn("release origin not checked", dry.stdout)
         self.assertFalse(os.path.exists(dest_dry))
         self.assertEqual(res.returncode, 0, res.stdout)
         self.assertIn("Warning:", res.stdout)
         self.assertIn("not authenticated", res.stdout)
         self.assertIn("skipping provenance attestation", res.stdout)
+        self.assertIn("release origin not checked", res.stdout)
+        self.assertNotIn("Provenance attestation verified", res.stdout)
+        self.assertNotIn("release origin checked", res.stdout)
         self.assertEqual(read(gh_log).strip(), "", "unauthenticated gh must not call gh attestation verify")
         for b in ("oxideswarm.exe", "rusty-grid.exe", "ox-mode.exe"):
             self.assertTrue(os.path.isfile(os.path.join(dest, b)))
