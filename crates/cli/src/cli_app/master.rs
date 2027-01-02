@@ -815,6 +815,23 @@ async fn run_master_inner(
         Duration::from_secs(heartbeat_timeout),
     );
 
+    let effective_handover_settings = build_effective_handover_settings(
+        &listen_addr_str,
+        &server_config,
+        &sched_config,
+        heartbeat_timeout,
+        reaper_interval,
+        default_retry_max,
+        auth_mode,
+        insecure,
+        dashboard_port,
+        discovery_port,
+        max_retained_mb,
+        blob_store_mb,
+        action_cache_mb,
+        session_resume_hold_secs,
+    );
+
     let exit_code = run_master_lifecycle_loop(
         server_config,
         sched_config,
@@ -824,6 +841,7 @@ async fn run_master_inner(
         auth_mode,
         enable_p2p,
         p2p_ticket_file.as_deref(),
+        &effective_handover_settings,
         &mut shutdown_signals,
     )
     .await;
@@ -832,6 +850,94 @@ async fn run_master_inner(
         otel.shutdown().await;
     }
     exit_code
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_effective_handover_settings(
+    listen_addr_str: &str,
+    server_config: &ServerConfig,
+    sched_config: &SchedulerConfig,
+    heartbeat_timeout_secs: u64,
+    reaper_interval_secs: u64,
+    default_retry_max: u32,
+    auth_mode: rusty_grid_master::server::AuthMode,
+    insecure: bool,
+    dashboard_port: Option<u16>,
+    discovery_port: Option<u16>,
+    max_retained_mb: u64,
+    blob_store_mb: u64,
+    action_cache_mb: u64,
+    session_resume_hold_secs: u64,
+) -> crate::handover::HandoverMasterSettings {
+    let listen_port = listen_addr_str
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .filter(|&p| p != 0);
+    let wire_codec = match server_config.wire_codec {
+        rusty_grid_core::protocol::WireCodec::Bincode => "bincode",
+        rusty_grid_core::protocol::WireCodec::Json => "json",
+    };
+    crate::handover::HandoverMasterSettings {
+        listen_port,
+        heartbeat_timeout_secs: Some(heartbeat_timeout_secs),
+        reaper_interval_secs: Some(reaper_interval_secs),
+        heartbeat_interval_secs: Some(server_config.heartbeat_interval_secs),
+        max_queue_size: server_config.max_queue_size,
+        default_retry_max: Some(default_retry_max),
+        scheduler_policy: Some(sched_config.policy.as_str().to_string()),
+        max_host_cpu_pct: Some(sched_config.max_host_cpu_pct),
+        preserve_gpu: Some(sched_config.preserve_gpu_for_gpu_tasks),
+        fail_unfulfillable_tasks: Some(sched_config.fail_unfulfillable_tasks),
+        speed_hold_factor: Some(sched_config.speed_hold_factor),
+        p2p: Some(server_config.enable_p2p),
+        relay_url: server_config.p2p_relay_url.clone(),
+        wire_codec: Some(wire_codec.to_string()),
+        dashboard_port,
+        discovery_port,
+        max_retained_tasks: Some(server_config.max_terminal_tasks),
+        max_retained_mb: Some(max_retained_mb),
+        max_active_mb: Some((server_config.max_active_bytes as u64) / MIB),
+        max_live_output_mb: Some((server_config.max_live_output_bytes as u64) / MIB),
+        mapreduce_parallelism: Some(server_config.mapreduce_parallelism),
+        max_connections: Some(server_config.max_connections),
+        max_pending_handshakes: Some(server_config.max_pending_handshakes),
+        blob_store_mb: Some(blob_store_mb),
+        action_cache_mb: Some(action_cache_mb),
+        session_resume_hold_secs: Some(session_resume_hold_secs),
+        insecure: Some(insecure),
+        auth: Some(auth_mode.as_str().to_string()),
+        max_batch_size: Some(sched_config.max_batch_size),
+    }
+}
+
+fn persist_live_handover_settings(
+    state_dir: Option<&std::path::Path>,
+    settings: &crate::handover::HandoverMasterSettings,
+) {
+    let Some(dir) = state_dir else {
+        return;
+    };
+    let path = dir.join(crate::handover::HANDOVER_SETTINGS_FILE);
+    match serde_json::to_vec_pretty(settings) {
+        Ok(bytes) => {
+            if let Err(e) = crate::handover::write_private_durable(&path, &bytes) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Failed to write effective master settings for handover"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to serialize effective master settings for handover");
+        }
+    }
+}
+
+fn remove_live_handover_settings(state_dir: Option<&std::path::Path>) {
+    if let Some(dir) = state_dir {
+        let _ = std::fs::remove_file(dir.join(crate::handover::HANDOVER_SETTINGS_FILE));
+    }
 }
 
 enum MasterStopReason {
@@ -849,6 +955,7 @@ async fn run_master_lifecycle_loop(
     auth_mode: rusty_grid_master::server::AuthMode,
     enable_p2p: bool,
     p2p_ticket_file: Option<&str>,
+    effective_handover_settings: &crate::handover::HandoverMasterSettings,
     shutdown_signals: &mut super::ShutdownSignals,
 ) -> ExitCode {
     let mut is_resume = false;
@@ -875,6 +982,10 @@ async fn run_master_lifecycle_loop(
             }
             None => return ExitCode::SUCCESS,
         };
+        // Persist effective non-path runtime settings (flags + env + config) into `--state-dir`
+        // while this process holds `store.lock`, so `handover give` always observes the real
+        // active settings with zero race when `handover.request` arrives.
+        persist_live_handover_settings(state_dir, effective_handover_settings);
         // Pin the concrete bound port so a post-handover signpost or rollback resume rebinds the
         // exact address workers already know (essential when `--listen ...:0` was used).
         server_config.bind_addr = handle.server_addr();
@@ -882,7 +993,10 @@ async fn run_master_lifecycle_loop(
 
         let reason = await_master_shutdown(shutdown_signals, &handle).await;
         match reason {
-            MasterStopReason::Signal => return ExitCode::SUCCESS,
+            MasterStopReason::Signal => {
+                remove_live_handover_settings(state_dir);
+                return ExitCode::SUCCESS;
+            }
             MasterStopReason::HandoverRequest => {
                 let Some(dir) = state_dir else {
                     return ExitCode::SUCCESS;
@@ -995,6 +1109,8 @@ async fn print_master_startup_banner(
             if let Ok(ticket) = tokio::fs::read_to_string(tf).await {
                 println!("P2P Connection Ticket: {}", ticket.trim());
             }
+        } else if let Some(ticket) = handle.p2p_ticket() {
+            println!("P2P Connection Ticket: {}", ticket.trim());
         }
     }
 }
@@ -1045,12 +1161,20 @@ async fn wait_for_handover_giver_lock_cycle(
         }
     }
 
-    // Phase 2: once `give` holds `store.lock`, wait until it releases it (commit or rollback).
-    if saw_giver_lock {
-        let release_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
-        while tokio::time::Instant::now() < release_deadline {
+    // Phase 2: once `give` holds `store.lock`, wait without a fixed timeout for as long as the
+    // lock remains held (the OS releases `store.lock` automatically if `give` exits or crashes),
+    // printing one progress line per minute and still honoring shutdown signals.
+    if saw_giver_lock || try_probe_store_lock_held(state_dir) {
+        let wait_started = tokio::time::Instant::now();
+        let mut last_announced_min = 0u64;
+        loop {
             if !try_probe_store_lock_held(state_dir) {
                 break;
+            }
+            let mins = wait_started.elapsed().as_secs() / 60;
+            if mins > last_announced_min {
+                last_announced_min = mins;
+                println!("Still waiting for handover transfer to complete ({mins} min elapsed)...");
             }
             tokio::select! {
                 biased;

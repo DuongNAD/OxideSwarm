@@ -673,3 +673,234 @@ async fn hand2_live_binary_closed_taker_port_resumes_old_master_and_finishes_20s
     assert_marker_ran_once(&marker);
     let _ = &cluster.worker_home;
 }
+
+/// Real-binary scenario (c): old master started with `--auth members --p2p` as CLI flags and NO
+/// config file. After `give` + `take`, the new master started inside `take` must preserve BOTH
+/// `--auth members` (refusing v2 shared-secret peers) AND `--p2p` (preserving the cluster P2P
+/// node identity without copying any file paths).
+#[tokio::test]
+async fn hand2_live_binary_transfers_cli_flag_auth_members_and_p2p_without_config_file() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let giver_home = root.path().join("giver-home");
+    let taker_home = root.path().join("taker-home");
+    let giver_state = root.path().join("giver-state");
+    let taker_state = root.path().join("taker-state");
+    for d in [&giver_home, &taker_home, &giver_state] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let old_port_file = root.path().join("old_flags.port");
+    let mut old_master_child = base_cmd(&giver_home)
+        .env("RUSTY_GRID_P2P_MINIMAL", "1")
+        .args([
+            "master",
+            "--state-dir",
+            &giver_state.display().to_string(),
+            "--listen",
+            "127.0.0.1:0",
+            "--port-file",
+            &old_port_file.display().to_string(),
+            "--auth",
+            "members",
+            "--p2p",
+            "--dashboard-port",
+            "0",
+            "--discovery-port",
+            "0",
+            "--reaper-interval",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn old master with --auth members --p2p");
+    let old_stdout = old_master_child.stdout.take().expect("old stdout");
+    let old_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let old_lines_bg = Arc::clone(&old_lines);
+    let _old_reader = thread::spawn(move || {
+        let reader = BufReader::new(old_stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            old_lines_bg.lock().unwrap().push(line);
+        }
+    });
+    let mut old_master = ChildGuard::new("old-flags-master", old_master_child);
+    let old_port = wait_for_port_file(&old_port_file, Duration::from_secs(20));
+    let old_addr = format!("127.0.0.1:{old_port}");
+
+    // Wait for old master to announce both `--auth members` and P2P ticket on stdout.
+    let old_ticket = wait_for_stdout_ticket(&old_lines, Duration::from_secs(15));
+    let old_out = old_lines.lock().unwrap().join("\n");
+    assert!(
+        old_out.contains("members only"),
+        "expected old master members-only banner, got:\n{old_out}"
+    );
+
+    // Run `give` (no config file, no secret file).
+    let mut give_child = base_cmd(&giver_home)
+        .args([
+            "handover",
+            "give",
+            "--state-dir",
+            &giver_state.display().to_string(),
+            "--listen",
+            &old_addr,
+            "--host",
+            "127.0.0.1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn give");
+    if let Some(mut stdin) = give_child.stdin.take() {
+        stdin.write_all(b"y\n").expect("write y");
+        stdin.flush().expect("flush");
+    }
+    let give_stdout = give_child.stdout.take().expect("give stdout");
+    let give_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let give_lines_bg = Arc::clone(&give_lines);
+    let give_reader = thread::spawn(move || {
+        let reader = BufReader::new(give_stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            give_lines_bg.lock().unwrap().push(line);
+        }
+    });
+
+    let (code, host_hint) = wait_for_give_code_and_host(&give_lines, Duration::from_secs(15));
+
+    // Run `take` (no config file, no --auth or --p2p flags; it must inherit both from old master!).
+    let new_port_file = root.path().join("new_flags.port");
+    let mut take_child = base_cmd(&taker_home)
+        .env("RUSTY_GRID_P2P_MINIMAL", "1")
+        .env("RUSTY_GRID_PORT_FILE", &new_port_file)
+        .args([
+            "handover",
+            "take",
+            &code,
+            "--state-dir",
+            &taker_state.display().to_string(),
+            "--host",
+            &host_hint,
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn take");
+    let take_stdout = take_child.stdout.take().expect("take stdout");
+    let take_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let take_lines_bg = Arc::clone(&take_lines);
+    let _take_reader = thread::spawn(move || {
+        let reader = BufReader::new(take_stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            take_lines_bg.lock().unwrap().push(line);
+        }
+    });
+    let mut take_master = ChildGuard::new("take-flags-master", take_child);
+
+    let give_status = give_child.wait().expect("wait give");
+    let _ = give_reader.join();
+    assert!(
+        give_status.success(),
+        "give failed:\n{}",
+        give_lines.lock().unwrap().join("\n")
+    );
+
+    let new_port = wait_for_port_file(&new_port_file, Duration::from_secs(20));
+    let new_addr = format!("127.0.0.1:{new_port}");
+    assert!(take_master.is_alive(), "take must keep running as master");
+    assert!(
+        old_master.is_alive(),
+        "old master must keep running as signpost"
+    );
+
+    // Verify new master reports BOTH `--auth members` AND `--p2p` with the SAME P2P identity!
+    let new_ticket = wait_for_stdout_ticket(&take_lines, Duration::from_secs(15));
+    let take_out = take_lines.lock().unwrap().join("\n");
+    assert!(
+        take_out.contains("members only"),
+        "new master must inherit --auth members from old master flags, got:\n{take_out}"
+    );
+    let old_p2p_addr =
+        rusty_grid_core::transport::parse_p2p_ticket(&old_ticket).expect("parse old P2P ticket");
+    let new_p2p_addr =
+        rusty_grid_core::transport::parse_p2p_ticket(&new_ticket).expect("parse new P2P ticket");
+    assert_eq!(
+        old_p2p_addr.id, new_p2p_addr.id,
+        "new master must keep the exact same P2P node identity (master_key.bin)"
+    );
+
+    // Verify `--auth members` is actually enforced on the wire: a v2 shared-secret peer MUST fail.
+    let bogus_secret = ClusterSecret::generate().expect("bogus secret");
+    let stream = TcpStream::connect(&new_addr)
+        .await
+        .expect("connect new master");
+    let mut transport = MessageTransport::with_codec(stream, WireCodec::Bincode);
+    let v2_res = client_handshake(&mut transport, &bogus_secret).await;
+    assert!(
+        v2_res.is_err(),
+        "new members-only master must reject v2 shared-secret peers"
+    );
+
+    // Verify transferred TOML config records auth/p2p settings and zero file paths from old host.
+    let cfg_text = fs::read_to_string(taker_home.join(".oxideswarm").join("rusty-grid.toml"))
+        .expect("read taker rusty-grid.toml");
+    assert!(cfg_text.contains("auth = \"members\""), "cfg={cfg_text}");
+    assert!(cfg_text.contains("p2p = true"), "cfg={cfg_text}");
+    assert!(!cfg_text.contains("state_dir"), "cfg={cfg_text}");
+    assert!(!cfg_text.contains("p2p_ticket_file"), "cfg={cfg_text}");
+}
+
+fn wait_for_stdout_ticket(lines: &Arc<Mutex<Vec<String>>>, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        {
+            let guard = lines.lock().unwrap();
+            for line in guard.iter() {
+                if let Some(rest) = line.strip_prefix("P2P Connection Ticket:") {
+                    let ticket = rest.trim();
+                    if !ticket.is_empty() {
+                        return ticket.to_string();
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "timed out waiting for P2P Connection Ticket in stdout:\n{}",
+        lines.lock().unwrap().join("\n")
+    );
+}
+
+fn wait_for_give_code_and_host(
+    lines: &Arc<Mutex<Vec<String>>>,
+    timeout: Duration,
+) -> (String, String) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let mut code = None;
+        let mut host_hint = None;
+        {
+            let guard = lines.lock().unwrap();
+            for line in guard.iter() {
+                if let Some(rest) = line.strip_prefix("Handover code:") {
+                    code = Some(rest.trim().to_string());
+                }
+                if let Some(pos) = line.find("--host ") {
+                    let tail = &line[pos + "--host ".len()..];
+                    host_hint = Some(tail.trim_end_matches(')').trim().to_string());
+                }
+            }
+        }
+        if let (Some(c), Some(h)) = (code, host_hint) {
+            return (c, h);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "timed out waiting for Handover code / --host in give stdout:\n{}",
+        lines.lock().unwrap().join("\n")
+    );
+}

@@ -27,10 +27,12 @@ use crate::join::parse_yes_no_confirmation;
 use crate::secret_cmd::SecretOpts;
 use crate::wordlist::PairCode;
 
+pub(crate) use self::bundle::write_private_durable;
 use self::bundle::{
     read_handover_seen_workers, resolve_master_paths, SeenWorkerRecord, HANDOVER_SEEN_FILE,
 };
 use self::give::{format_give_host_hint, run_give_with_hooks, GiveOptions};
+pub(crate) use self::protocol::{HandoverMasterSettings, HANDOVER_SETTINGS_FILE};
 use self::take::{list_sibling_incoming_dirs, run_take_finish, run_take_with_hooks, TakeOptions};
 
 /// Arguments for `oxideswarm handover`.
@@ -753,6 +755,7 @@ where
         state_dir.join(ACTION_CACHE_FILE),
         state_dir.join(HANDOVER_SEEN_FILE),
         state_dir.join(HANDOVER_REQUEST_FILE),
+        state_dir.join(HANDOVER_SETTINGS_FILE),
         state_dir.join(rusty_grid_core::handover::HANDOVER_STATE_FILE),
     ];
     for p in files_to_delete {

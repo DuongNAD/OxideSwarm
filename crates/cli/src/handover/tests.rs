@@ -1382,6 +1382,124 @@ async fn handover_succeeds_when_old_master_local_host_key_is_revoked() {
 }
 
 #[tokio::test]
+async fn handover_refuses_foreign_taker_secret_when_giver_has_no_secret_and_renames_on_replace() {
+    // 1. Giver has NO cluster.secret (members-only), taker HAS a foreign cluster.secret -> MUST
+    //    be refused in step 2 without `--replace`, leaving foreign secret untouched!
+    {
+        let fx = make_fixture();
+        fs::remove_file(&fx.giver_secret_file).unwrap();
+        let foreign_secret = ClusterSecret::generate().unwrap();
+        let foreign_hex = foreign_secret.to_hex();
+        foreign_secret
+            .save_file(&fx.taker_secret_file, true)
+            .unwrap();
+
+        let (rg, rt) = run_pair_for_test(&fx, None, None, Duration::ZERO).await;
+        let g_err = rg.unwrap_err().to_string();
+        assert!(
+            g_err.contains("no cluster.secret"),
+            "expected step-2 refusal for foreign secret when giver has none, got: {g_err}"
+        );
+        assert!(rt.is_err());
+        assert_eq!(
+            ClusterSecret::load_file(&fx.taker_secret_file)
+                .unwrap()
+                .to_hex(),
+            foreign_hex
+        );
+        assert!(!fx.taker_state.exists());
+    }
+
+    // 2. With `--replace`, handover succeeds, foreign secret is renamed aside (never overwritten
+    //    or deleted), and taker_secret_file is absent so the new master cannot adopt it!
+    {
+        let fx = make_fixture();
+        fs::remove_file(&fx.giver_secret_file).unwrap();
+        let foreign_secret = ClusterSecret::generate().unwrap();
+        let foreign_hex = foreign_secret.to_hex();
+        foreign_secret
+            .save_file(&fx.taker_secret_file, true)
+            .unwrap();
+
+        let code = PairCode::generate().unwrap();
+        let (a_tx, a_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+        let a_tx = Mutex::new(Some(a_tx));
+        let secret_opts = SecretOpts {
+            value: None,
+            file: Some(fx.giver_secret_file.clone()),
+        };
+        let g = run_give_with_hooks(
+            GiveOptions {
+                state_dir: fx.giver_state.clone(),
+                blob_dir: Some(fx.giver_state.join("blobs")),
+                p2p_key_file: Some(fx.giver_p2p_key.clone()),
+                node_key_path: Some(fx.giver_node_key.clone()),
+                secret_file_path: Some(fx.giver_secret_file.clone()),
+                old_master_listen: None,
+                stop_timeout: Duration::from_secs(5),
+                control_accept_timeout: Duration::from_secs(5),
+                data_step_timeout: Duration::from_secs(5),
+                code_override: Some(code),
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                post_commit_grace: Duration::ZERO,
+                fault: None,
+            },
+            Some(&fx.config_file),
+            &secret_opts,
+            move |_, addr| {
+                if let Some(tx) = a_tx.lock().unwrap().take() {
+                    let _ = tx.send(addr);
+                }
+            },
+            |_| Ok(true),
+            || {},
+        );
+        let t = async {
+            let addr = a_rx.await.unwrap();
+            run_take_with_hooks(
+                &code,
+                TakeOptions {
+                    state_dir: fx.taker_state.clone(),
+                    p2p_key_path: Some(fx.taker_p2p_key.clone()),
+                    secret_file_path: Some(fx.taker_secret_file.clone()),
+                    node_key_path: Some(fx.taker_node_key.clone()),
+                    config_path: Some(fx.taker_config.clone()),
+                    host: Some(addr.to_string()),
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    advertise_addr: None,
+                    replace: true,
+                    bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    udp_port_override: Some(0),
+                    free_disk_override: None,
+                    commit_poll_timeout: Duration::from_millis(200),
+                    commit_poll_interval: Duration::from_millis(50),
+                    fault: None,
+                },
+                |_| {},
+            )
+            .await
+        };
+        let (rg, rt) = tokio::join!(g, t);
+        assert!(rg.unwrap().committed);
+        let take_ok = rt.unwrap();
+        let backup = take_ok
+            .replaced_key_backups
+            .iter()
+            .find(|p| p.to_string_lossy().contains("cluster.secret.replaced-"))
+            .expect("foreign cluster.secret must be renamed aside");
+        assert_eq!(
+            ClusterSecret::load_file(backup).unwrap().to_hex(),
+            foreign_hex
+        );
+        assert!(
+            !fx.taker_secret_file.exists(),
+            "foreign cluster.secret must not remain at active secret path when giver has no secret"
+        );
+    }
+}
+
+#[tokio::test]
 async fn handover_never_overwrites_other_cluster_keys_without_replace_and_allows_same_cluster() {
     // 1. Different cluster.secret on taker MUST be refused in step 2 without `--replace`.
     {

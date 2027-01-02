@@ -871,17 +871,21 @@ struct PromoteResult {
 
 fn check_home_key_install_allowed(
     dst: &Path,
-    incoming_bytes: &[u8],
+    incoming_bytes: Option<&[u8]>,
     is_secret: bool,
     replace: bool,
 ) -> GridResult<()> {
     let Some(existing) = read_optional_regular(dst, 64 * 1024)? else {
         return Ok(());
     };
-    let same = if is_secret {
-        secret_bytes_blake3_hex(&existing) == secret_bytes_blake3_hex(incoming_bytes)
-    } else {
-        existing == incoming_bytes
+    let same = match incoming_bytes {
+        Some(incoming) if is_secret => {
+            secret_bytes_blake3_hex(&existing) == secret_bytes_blake3_hex(incoming)
+        }
+        Some(incoming) => existing == incoming,
+        // Incoming cluster has NO key of this kind, so any existing file on taker belongs to
+        // another cluster and must never be adopted silently.
+        None => false,
     };
     if same || replace {
         return Ok(());
@@ -892,18 +896,20 @@ fn check_home_key_install_allowed(
     )))
 }
 
-fn install_home_key_file(
+fn install_or_clear_home_key_file(
     dst: &Path,
-    incoming_bytes: &[u8],
+    incoming_bytes: Option<&[u8]>,
     is_secret: bool,
     replace: bool,
 ) -> GridResult<Option<PathBuf>> {
     let mut backup = None;
     if let Some(existing) = read_optional_regular(dst, 64 * 1024)? {
-        let same = if is_secret {
-            secret_bytes_blake3_hex(&existing) == secret_bytes_blake3_hex(incoming_bytes)
-        } else {
-            existing == incoming_bytes
+        let same = match incoming_bytes {
+            Some(incoming) if is_secret => {
+                secret_bytes_blake3_hex(&existing) == secret_bytes_blake3_hex(incoming)
+            }
+            Some(incoming) => existing == incoming,
+            None => false,
         };
         if same {
             return Ok(None);
@@ -918,7 +924,9 @@ fn install_home_key_file(
         fs::rename(dst, &renamed).map_err(GridError::Io)?;
         backup = Some(renamed);
     }
-    write_private_durable(dst, incoming_bytes).map_err(GridError::Io)?;
+    if let Some(incoming) = incoming_bytes {
+        write_private_durable(dst, incoming).map_err(GridError::Io)?;
+    }
     Ok(backup)
 }
 
@@ -944,15 +952,11 @@ fn promote_incoming_dir_to_active(
         .or_else(ClusterSecret::default_path);
 
     if let Some(ref m) = meta {
-        if let (Some(bytes), Some(dst)) = (m.p2p_key_bytes.as_deref(), resolved_p2p_dst.as_deref())
-        {
-            check_home_key_install_allowed(dst, bytes, false, replace)?;
+        if let Some(dst) = resolved_p2p_dst.as_deref() {
+            check_home_key_install_allowed(dst, m.p2p_key_bytes.as_deref(), false, replace)?;
         }
-        if let (Some(bytes), Some(dst)) = (
-            m.cluster_secret_bytes.as_deref(),
-            resolved_secret_dst.as_deref(),
-        ) {
-            check_home_key_install_allowed(dst, bytes, true, replace)?;
+        if let Some(dst) = resolved_secret_dst.as_deref() {
+            check_home_key_install_allowed(dst, m.cluster_secret_bytes.as_deref(), true, replace)?;
         }
     }
 
@@ -976,21 +980,25 @@ fn promote_incoming_dir_to_active(
     }
 
     // Install home-level identity files (`master_key.bin`, `cluster.secret`) safely (no-op on
-    // identical bytes, rename aside on `--replace`, never overwrite another cluster's keys).
+    // identical bytes, rename aside on `--replace`, never overwrite or silently adopt another
+    // cluster's keys).
     let mut replaced_key_backups = Vec::new();
     let mut master_settings = None;
     if let Some(ref m) = meta {
-        if let (Some(bytes), Some(dst)) = (m.p2p_key_bytes.as_deref(), resolved_p2p_dst.as_deref())
-        {
-            if let Some(b) = install_home_key_file(dst, bytes, false, replace)? {
+        if let Some(dst) = resolved_p2p_dst.as_deref() {
+            if let Some(b) =
+                install_or_clear_home_key_file(dst, m.p2p_key_bytes.as_deref(), false, replace)?
+            {
                 replaced_key_backups.push(b);
             }
         }
-        if let (Some(bytes), Some(dst)) = (
-            m.cluster_secret_bytes.as_deref(),
-            resolved_secret_dst.as_deref(),
-        ) {
-            if let Some(b) = install_home_key_file(dst, bytes, true, replace)? {
+        if let Some(dst) = resolved_secret_dst.as_deref() {
+            if let Some(b) = install_or_clear_home_key_file(
+                dst,
+                m.cluster_secret_bytes.as_deref(),
+                true,
+                replace,
+            )? {
                 replaced_key_backups.push(b);
             }
         }

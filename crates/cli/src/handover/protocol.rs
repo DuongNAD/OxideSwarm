@@ -17,6 +17,11 @@ use crate::config::MasterFileConfig;
 /// Handover control-protocol version.
 pub const HANDOVER_PROTOCOL_VERSION: u8 = 1;
 
+/// Private file inside `--state-dir` written by a live `oxideswarm master` holding its effective
+/// non-path runtime settings (resolved from CLI flags, env vars, and config) so `handover give`
+/// transfers settings passed via flags/env rather than only the config file (design 0127 D1/D4).
+pub(crate) const HANDOVER_SETTINGS_FILE: &str = "handover.settings.json";
+
 /// UDP port for handover short-code discovery (distinct JSON `kind` from `oxs-pair`).
 pub const HANDOVER_UDP_PORT: u16 = 8087;
 

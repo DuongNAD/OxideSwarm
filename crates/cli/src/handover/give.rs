@@ -38,9 +38,9 @@ use super::channel::{
     send_giver_control_reply, GiverSpakeOutcome,
 };
 use super::protocol::{
-    DataMessage, FaultInjection, FaultSide, GiverControlReply, TakerHello,
+    DataMessage, FaultInjection, FaultSide, GiverControlReply, HandoverMasterSettings, TakerHello,
     DISK_SAFETY_MARGIN_BYTES, HANDOVER_BURN_MESSAGE, HANDOVER_CONTROL_STEP_TIMEOUT,
-    HANDOVER_DATA_STEP_TIMEOUT, MAX_METADATA_FILE_BYTES,
+    HANDOVER_DATA_STEP_TIMEOUT, HANDOVER_SETTINGS_FILE, MAX_METADATA_FILE_BYTES,
 };
 
 /// Options controlling `handover give` (CLI and library/test entrypoints).
@@ -359,6 +359,7 @@ where
         recovered,
         paths,
         next_epoch,
+        master_was_running,
         config_file,
         secret_opts,
         &auth_creds,
@@ -622,25 +623,43 @@ fn check_taker_cluster_key_conflicts(
         return Ok(());
     }
     if let Some(ref taker_secret_hash) = hello.existing_secret_blake3 {
-        if let Ok(Some(giver_secret)) = resolve_giver_secret_bytes(paths, config_file, secret_opts)
-        {
-            if secret_bytes_blake3_hex(&giver_secret) != *taker_secret_hash {
+        match resolve_giver_secret_bytes(paths, config_file, secret_opts) {
+            Ok(Some(giver_secret)) => {
+                if secret_bytes_blake3_hex(&giver_secret) != *taker_secret_hash {
+                    return Err(
+                        "target machine already has a different cluster.secret belonging to another cluster; pass --replace on the taker to rename it aside (it is never overwritten or deleted)"
+                            .into(),
+                    );
+                }
+            }
+            Ok(None) => {
                 return Err(
-                    "target machine already has a different cluster.secret belonging to another cluster; pass --replace on the taker to rename it aside (it is never overwritten or deleted)"
+                    "target machine already has a cluster.secret belonging to another cluster, whereas this cluster has no cluster.secret; pass --replace on the taker to rename it aside so the new master does not adopt the foreign secret"
                         .into(),
                 );
             }
+            Err(_) => {}
         }
     }
     if let Some(ref taker_p2p_hash) = hello.existing_p2p_key_blake3 {
-        if let Some(p2p_path) = paths.p2p_key_path.as_deref() {
-            if let Ok(Some(giver_p2p)) = read_optional_regular(p2p_path, 64 * 1024) {
-                if raw_bytes_blake3_hex(&giver_p2p) != *taker_p2p_hash {
+        let giver_p2p = match paths.p2p_key_path.as_deref() {
+            Some(p2p_path) => read_optional_regular(p2p_path, 64 * 1024).ok().flatten(),
+            None => None,
+        };
+        match giver_p2p {
+            Some(giver_bytes) => {
+                if raw_bytes_blake3_hex(&giver_bytes) != *taker_p2p_hash {
                     return Err(
                         "target machine already has a different master_key.bin belonging to another cluster; pass --replace on the taker to rename it aside (it is never overwritten or deleted)"
                             .into(),
                     );
                 }
+            }
+            None => {
+                return Err(
+                    "target machine already has a master_key.bin belonging to another cluster, whereas this cluster has no master_key.bin; pass --replace on the taker to rename it aside"
+                        .into(),
+                );
             }
         }
     }
@@ -748,6 +767,33 @@ async fn start_moving_listener_if_configured(
     )
 }
 
+/// Reads and removes `<state_dir>/handover.settings.json` written by a live running master before
+/// it released `store.lock`. When no master was running (`!master_was_running`), removes any stale
+/// copy and returns `None` so the config file is used instead.
+fn consume_live_handover_settings(
+    state_dir: &Path,
+    master_was_running: bool,
+) -> GridResult<Option<HandoverMasterSettings>> {
+    let path = state_dir.join(HANDOVER_SETTINGS_FILE);
+    let raw = read_optional_regular(&path, MAX_METADATA_FILE_BYTES)?;
+    let _ = fs::remove_file(&path);
+    if !master_was_running {
+        return Ok(None);
+    }
+    match raw {
+        Some(bytes) => {
+            let parsed: HandoverMasterSettings = serde_json::from_slice(&bytes).map_err(|e| {
+                GridError::Config(format!(
+                    "invalid live master settings in {}: {e}",
+                    path.display()
+                ))
+            })?;
+            Ok(Some(parsed))
+        }
+        None => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_steps_4_and_5(
     data_tx: &mut rusty_grid_core::protocol::MessageTransport<tokio::net::TcpStream>,
@@ -755,6 +801,7 @@ async fn run_steps_4_and_5(
     recovered: rusty_grid_master::store::Recovered,
     paths: &ResolvedMasterPaths,
     next_epoch: u64,
+    master_was_running: bool,
     config_file: Option<&ConfigFile>,
     secret_opts: &SecretOpts,
     auth_creds: &GiverAuthCreds,
@@ -782,6 +829,8 @@ async fn run_steps_4_and_5(
     )
     .await?;
 
+    let effective_settings = consume_live_handover_settings(&paths.state_dir, master_was_running)?;
+
     // Generate a fresh ephemeral keypair for the step-5 identity probe so handover never depends
     // on the old machine's `local-host` key still being enrolled (CT0 finding) and step 5 admits
     // only this probe.
@@ -794,6 +843,7 @@ async fn run_steps_4_and_5(
         config_file,
         secret_opts,
         Some(step5_probe_kp.public_key().to_hex()),
+        effective_settings,
     )?;
     send_data_msg(
         data_tx,

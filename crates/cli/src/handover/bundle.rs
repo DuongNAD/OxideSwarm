@@ -309,6 +309,7 @@ pub(crate) fn resolve_giver_secret_bytes(
 }
 
 /// Builds the complete step-4 [`HandoverBundle`] from the compacted snapshot and master paths (D1).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_handover_bundle(
     paths: &ResolvedMasterPaths,
     epoch: u64,
@@ -317,6 +318,7 @@ pub(crate) fn build_handover_bundle(
     config_file: Option<&ConfigFile>,
     secret_opts: &SecretOpts,
     step5_verify_pubkey_hex: Option<String>,
+    effective_settings_override: Option<HandoverMasterSettings>,
 ) -> GridResult<HandoverBundle> {
     let mut cold_results = Vec::with_capacity(cold_ids.len());
     for task_id in cold_ids {
@@ -343,9 +345,11 @@ pub(crate) fn build_handover_bundle(
     // Include `cluster.secret` when one is configured/present (D1).
     let cluster_secret_bytes = resolve_giver_secret_bytes(paths, config_file, secret_opts)?;
 
-    let master_settings = config_file
-        .and_then(|c| c.master.as_ref())
-        .map(HandoverMasterSettings::from_master_file_config);
+    let master_settings = effective_settings_override.or_else(|| {
+        config_file
+            .and_then(|c| c.master.as_ref())
+            .map(HandoverMasterSettings::from_master_file_config)
+    });
 
     let old_hostname = sysinfo::System::host_name().unwrap_or_else(|_| "old-master".to_string());
     let snapshot_json = serde_json::to_vec(&snapshot)?;
