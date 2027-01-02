@@ -268,83 +268,93 @@ pub(super) async fn run_master_with_otel(
     .await
 }
 
-async fn run_master_inner(
-    args: MasterArgs,
-    config_file: Option<ConfigFile>,
-    secret_opts: SecretOpts,
-    #[cfg(feature = "otel")] otel_handle: Option<rusty_grid_master::otel::OtlpExporterHandle>,
-) -> ExitCode {
-    // Installed first, so a stop that arrives during start-up is handled as a clean shutdown
-    // once the master is up instead of killing it with the default action.
-    let mut shutdown_signals = super::ShutdownSignals::install();
-    let master_cfg = config_file.as_ref().and_then(|c| c.master.clone());
+struct MasterNetworkResolved {
+    server_config: ServerConfig,
+    listen_addr_str: String,
+    heartbeat_timeout: u64,
+    reaper_interval: u64,
+    max_host_cpu: f32,
+    preserve_gpu: bool,
+    fail_unfulfillable_tasks: bool,
+    default_retry_max: u32,
+    enable_p2p: bool,
+    ephemeral_key: bool,
+    p2p_key_file: Option<String>,
+    p2p_ticket_file: Option<String>,
+    has_web_ui_addr: bool,
+}
 
+fn resolve_master_network_config(
+    args: &mut MasterArgs,
+    config_file: Option<&ConfigFile>,
+    master_cfg: Option<&MasterFileConfig>,
+) -> Result<MasterNetworkResolved, ExitCode> {
     let rendezvous_url =
         match crate::connect::resolve_and_validate_rendezvous_url(args.rendezvous.as_deref()) {
             Ok(url) => url,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         };
 
     // Loopback by default: a bare `master` works with a bare `worker` on the same machine, and
     // reaching other machines is an explicit `--listen 0.0.0.0:8088` that brings in the secret policy.
     let listen_addr_str = resolve_string(
-        args.listen,
+        args.listen.take(),
         &["RUSTY_GRID_MASTER_LISTEN", "RUSTY_GRID_LISTEN"],
-        master_cfg.as_ref().and_then(|m| m.listen.clone()),
+        master_cfg.and_then(|m| m.listen.clone()),
         DEFAULT_MASTER_ADDR,
     );
 
     let port_file = resolve_opt_string(
-        args.port_file.map(|p| p.display().to_string()),
+        args.port_file.take().map(|p| p.display().to_string()),
         &["RUSTY_GRID_PORT_FILE"],
-        master_cfg.as_ref().and_then(|m| m.port_file.clone()),
+        master_cfg.and_then(|m| m.port_file.clone()),
     );
 
     let heartbeat_interval = resolve_u64(
         args.heartbeat_interval_secs,
         &["RUSTY_GRID_HEARTBEAT_INTERVAL_SECS"],
-        master_cfg.as_ref().and_then(|m| m.heartbeat_interval_secs),
+        master_cfg.and_then(|m| m.heartbeat_interval_secs),
         3,
     );
 
     let heartbeat_timeout = resolve_u64(
         args.heartbeat_timeout_secs,
         &["RUSTY_GRID_HEARTBEAT_TIMEOUT_SECS"],
-        master_cfg.as_ref().and_then(|m| m.heartbeat_timeout_secs),
+        master_cfg.and_then(|m| m.heartbeat_timeout_secs),
         10,
     );
 
     let reaper_interval = resolve_u64(
         args.reaper_interval_secs,
         &["RUSTY_GRID_REAPER_INTERVAL_SECS"],
-        master_cfg.as_ref().and_then(|m| m.reaper_interval_secs),
+        master_cfg.and_then(|m| m.reaper_interval_secs),
         1,
     );
 
     let max_host_cpu = resolve_f32(
         args.max_host_cpu_pct,
         &["RUSTY_GRID_MAX_HOST_CPU_PCT"],
-        master_cfg.as_ref().and_then(|m| m.max_host_cpu_pct),
+        master_cfg.and_then(|m| m.max_host_cpu_pct),
         85.0,
     );
 
     let preserve_gpu = resolve_bool(
         args.preserve_gpu,
         &["RUSTY_GRID_PRESERVE_GPU"],
-        master_cfg.as_ref().and_then(|m| m.preserve_gpu),
+        master_cfg.and_then(|m| m.preserve_gpu),
         true,
     );
 
     let fail_unfulfillable_tasks =
-        resolve_fail_unfulfillable_tasks(args.fail_unfulfillable_tasks, master_cfg.as_ref());
+        resolve_fail_unfulfillable_tasks(args.fail_unfulfillable_tasks, master_cfg);
 
     let p2p_ticket_file = resolve_opt_string(
-        args.p2p_ticket_file.map(|p| p.display().to_string()),
+        args.p2p_ticket_file.take().map(|p| p.display().to_string()),
         &["RUSTY_GRID_P2P_TICKET_FILE"],
-        master_cfg.as_ref().and_then(|m| m.p2p_ticket_file.clone()),
+        master_cfg.and_then(|m| m.p2p_ticket_file.clone()),
     );
 
     let ephemeral_key = resolve_bool(
@@ -355,15 +365,15 @@ async fn run_master_inner(
     );
 
     let mut p2p_key_file = resolve_opt_string(
-        args.p2p_key_file.map(|p| p.display().to_string()),
+        args.p2p_key_file.take().map(|p| p.display().to_string()),
         &["RUSTY_GRID_P2P_KEY_FILE"],
-        master_cfg.as_ref().and_then(|m| m.p2p_key_file.clone()),
+        master_cfg.and_then(|m| m.p2p_key_file.clone()),
     );
 
     let mut enable_p2p = resolve_bool(
         if args.p2p { Some(true) } else { None },
         &["RUSTY_GRID_P2P"],
-        master_cfg.as_ref().and_then(|m| m.p2p),
+        master_cfg.and_then(|m| m.p2p),
         false,
     );
 
@@ -381,27 +391,27 @@ async fn run_master_inner(
         Ok(c) => c,
         Err(e) => {
             eprintln!("Invalid listen address '{listen_addr_str}': {e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
 
     let default_retry_max = resolve_u32(
         args.default_retry_max,
         &["RUSTY_GRID_DEFAULT_RETRY_MAX", "RUSTY_GRID_MAX_RETRIES"],
-        master_cfg.as_ref().and_then(|m| m.default_retry_max),
+        master_cfg.and_then(|m| m.default_retry_max),
         3,
     );
 
     let p2p_minimal = resolve_p2p_minimal();
     let relay_url = match resolve_relay_url(
-        args.relay_url,
-        config_file.as_ref().and_then(|c| c.master_relay_url()),
+        args.relay_url.take(),
+        config_file.and_then(|c| c.master_relay_url()),
         p2p_minimal,
     ) {
         Ok(url) => url,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
 
@@ -424,96 +434,132 @@ async fn run_master_inner(
         server_config = server_config.with_rendezvous_url(r_url);
     }
 
+    let has_web_ui_addr = args.web_ui_addr.is_some();
     server_config = match apply_web_ui_addr(server_config, args.web_ui_addr.as_deref()) {
         Ok(config) => config,
         Err(message) => {
             eprintln!("{message}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
 
+    Ok(MasterNetworkResolved {
+        server_config,
+        listen_addr_str,
+        heartbeat_timeout,
+        reaper_interval,
+        max_host_cpu,
+        preserve_gpu,
+        fail_unfulfillable_tasks,
+        default_retry_max,
+        enable_p2p,
+        ephemeral_key,
+        p2p_key_file,
+        p2p_ticket_file,
+        has_web_ui_addr,
+    })
+}
+
+struct MasterLimitsAndStorageResolved {
+    server_config: ServerConfig,
+    sched_config: SchedulerConfig,
+    state_dir: Option<PathBuf>,
+    max_retained_mb: u64,
+    blob_store_mb: u64,
+    action_cache_mb: u64,
+    session_resume_hold_secs: u64,
+}
+
+fn apply_master_limits_and_storage(
+    mut server_config: ServerConfig,
+    args: &mut MasterArgs,
+    master_cfg: Option<&MasterFileConfig>,
+    preserve_gpu: bool,
+    max_host_cpu: f32,
+    fail_unfulfillable_tasks: bool,
+) -> Result<MasterLimitsAndStorageResolved, ExitCode> {
     let max_retained_tasks = resolve_usize(
         args.max_retained_tasks,
         &["RUSTY_GRID_MAX_RETAINED_TASKS"],
-        master_cfg.as_ref().and_then(|m| m.max_retained_tasks),
+        master_cfg.and_then(|m| m.max_retained_tasks),
         rusty_grid_master::queue::DEFAULT_MAX_TERMINAL_TASKS,
     );
     let max_retained_mb = resolve_u64(
         args.max_retained_mb,
         &["RUSTY_GRID_MAX_RETAINED_MB"],
-        master_cfg.as_ref().and_then(|m| m.max_retained_mb),
+        master_cfg.and_then(|m| m.max_retained_mb),
         (rusty_grid_master::queue::DEFAULT_MAX_TERMINAL_BYTES / (1024 * 1024)) as u64,
     );
     let mapreduce_parallelism = resolve_usize(
         args.mapreduce_parallelism,
         &["RUSTY_GRID_MAPREDUCE_PARALLELISM"],
-        master_cfg.as_ref().and_then(|m| m.mapreduce_parallelism),
+        master_cfg.and_then(|m| m.mapreduce_parallelism),
         rusty_grid_master::mapreduce::DEFAULT_MAPREDUCE_PARALLELISM,
     );
     let max_connections = resolve_usize(
         args.max_connections,
         &["RUSTY_GRID_MAX_CONNECTIONS"],
-        master_cfg.as_ref().and_then(|m| m.max_connections),
+        master_cfg.and_then(|m| m.max_connections),
         rusty_grid_master::server::DEFAULT_MAX_CONNECTIONS,
     );
     let max_pending_handshakes = resolve_usize(
         args.max_pending_handshakes,
         &["RUSTY_GRID_MAX_PENDING_HANDSHAKES"],
-        master_cfg.as_ref().and_then(|m| m.max_pending_handshakes),
+        master_cfg.and_then(|m| m.max_pending_handshakes),
         rusty_grid_master::server::DEFAULT_MAX_PENDING_HANDSHAKES,
     );
     server_config = match apply_max_active_mb(
         server_config,
         args.max_active_mb,
-        master_cfg.as_ref().and_then(|m| m.max_active_mb),
+        master_cfg.and_then(|m| m.max_active_mb),
     ) {
         Ok(cfg) => cfg,
         Err(message) => {
             eprintln!("{message}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     server_config = apply_max_live_output_mb(
         server_config,
         args.max_live_output_mb,
-        master_cfg.as_ref().and_then(|m| m.max_live_output_mb),
+        master_cfg.and_then(|m| m.max_live_output_mb),
     );
     server_config = match apply_max_queue_size(
         server_config,
         args.max_queue_size,
-        master_cfg.as_ref().and_then(|m| m.max_queue_size),
+        master_cfg.and_then(|m| m.max_queue_size),
     ) {
         Ok(cfg) => cfg,
         Err(message) => {
             eprintln!("{message}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     let sched_config = match build_master_scheduler_config(
-        args.scheduler_policy,
-        master_cfg.as_ref().and_then(|m| m.scheduler_policy.clone()),
+        args.scheduler_policy.take(),
+        master_cfg.and_then(|m| m.scheduler_policy.clone()),
         preserve_gpu,
         max_host_cpu,
         fail_unfulfillable_tasks,
-        args.speed_hold_factor,
-        master_cfg.as_ref().and_then(|m| m.speed_hold_factor),
-        args.max_batch_size,
-        master_cfg.as_ref().and_then(|m| m.max_batch_size),
+        args.speed_hold_factor.take(),
+        master_cfg.and_then(|m| m.speed_hold_factor),
+        args.max_batch_size.take(),
+        master_cfg.and_then(|m| m.max_batch_size),
     ) {
         Ok(cfg) => cfg,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     let wire_codec = match resolve_wire_codec(
-        args.wire_codec,
-        master_cfg.as_ref().and_then(|w| w.wire_codec.clone()),
+        args.wire_codec.take(),
+        master_cfg.and_then(|w| w.wire_codec.clone()),
     ) {
         Ok(codec) => codec,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     server_config = server_config
@@ -527,9 +573,9 @@ async fn run_master_inner(
         .with_max_pending_handshakes(max_pending_handshakes);
 
     let state_dir = resolve_state_dir_value(
-        args.state_dir,
+        args.state_dir.take(),
         std::env::var("RUSTY_GRID_STATE_DIR").ok().as_deref(),
-        master_cfg.as_ref().and_then(|m| m.state_dir.as_deref()),
+        master_cfg.and_then(|m| m.state_dir.as_deref()),
     );
     if let Some(ref dir) = state_dir {
         // Before anything is written there (`master_noise.key` and `members.json` come next): a
@@ -539,14 +585,14 @@ async fn run_master_inner(
             rusty_grid_core::private_file::ensure_volume_keeps_permissions(dir, "state directory")
         {
             eprintln!("Refusing to start the master: {msg}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
         server_config = server_config.with_state_dir(dir);
     }
     let requested_hold_secs = resolve_u64(
         args.session_resume_hold_secs,
         &["RUSTY_GRID_SESSION_RESUME_HOLD_SECS"],
-        master_cfg.as_ref().and_then(|m| m.session_resume_hold_secs),
+        master_cfg.and_then(|m| m.session_resume_hold_secs),
         rusty_grid_master::DEFAULT_SESSION_RESUME_HOLD_SECS,
     );
     let max_hold_secs = rusty_grid_core::protocol::master_features::MAX_SESSION_RESUME_HOLD_SECS;
@@ -565,21 +611,20 @@ async fn run_master_inner(
     let blob_store_mb = resolve_u64(
         args.blob_store_mb,
         &["RUSTY_GRID_BLOB_STORE_MB"],
-        master_cfg.as_ref().and_then(|m| m.blob_store_mb),
+        master_cfg.and_then(|m| m.blob_store_mb),
         rusty_grid_master::DEFAULT_BLOB_STORE_MAX_BYTES / MIB,
     );
     let blob_dir = resolve_opt_string(
-        args.blob_dir.map(|p| p.display().to_string()),
+        args.blob_dir.take().map(|p| p.display().to_string()),
         &["RUSTY_GRID_BLOB_DIR"],
-        master_cfg.as_ref().and_then(|m| m.blob_dir.clone()),
+        master_cfg.and_then(|m| m.blob_dir.clone()),
     )
     .map(PathBuf::from)
     .or_else(|| state_dir.as_ref().map(|dir| dir.join("blobs")))
     .or_else(|| crate::config::default_oxideswarm_dir().map(|dir| dir.join("blobs")));
     match &blob_dir {
         Some(dir) => {
-            server_config =
-                server_config.with_blob_store(dir, blob_store_mb.saturating_mul(MIB));
+            server_config = server_config.with_blob_store(dir, blob_store_mb.saturating_mul(MIB));
         }
         None => eprintln!(
             "Warning: no home directory to keep the blob store in; tasks with input or output files will be refused (pass --blob-dir DIR)"
@@ -589,31 +634,63 @@ async fn run_master_inner(
     let action_cache_mb = resolve_u64(
         args.action_cache_mb,
         &["RUSTY_GRID_ACTION_CACHE_MB"],
-        master_cfg.as_ref().and_then(|m| m.action_cache_mb),
+        master_cfg.and_then(|m| m.action_cache_mb),
         rusty_grid_master::DEFAULT_ACTION_CACHE_MAX_BYTES / MIB,
     );
     server_config = server_config.with_action_cache_max_bytes(action_cache_mb.saturating_mul(MIB));
 
+    Ok(MasterLimitsAndStorageResolved {
+        server_config,
+        sched_config,
+        state_dir,
+        max_retained_mb,
+        blob_store_mb,
+        action_cache_mb,
+        session_resume_hold_secs,
+    })
+}
+
+struct MasterAuthResolved {
+    server_config: ServerConfig,
+    auth_mode: rusty_grid_master::server::AuthMode,
+    insecure: bool,
+    secret_outcome: crate::secret_cmd::MasterSecretOutcome,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn configure_master_auth_and_v3(
+    mut server_config: ServerConfig,
+    args: &mut MasterArgs,
+    config_file: Option<&ConfigFile>,
+    master_cfg: Option<&MasterFileConfig>,
+    secret_opts: &SecretOpts,
+    state_dir: Option<&std::path::Path>,
+    listen_addr_str: &str,
+    enable_p2p: bool,
+    ephemeral_key: bool,
+    p2p_key_file: Option<&str>,
+    shutdown_signals: &mut super::ShutdownSignals,
+) -> Result<MasterAuthResolved, ExitCode> {
     // Cluster secret policy: a master reachable beyond this machine (non-loopback listener, or
     // the P2P listener, since an iroh ticket is an address and not a credential) must
     // authenticate its peers. Resolve the secret, generate the default file if nothing resolves,
     // or honour the explicit --insecure escape hatch.
     let auth_mode =
-        match resolve_auth_mode(args.auth, master_cfg.as_ref().and_then(|m| m.auth.clone())) {
+        match resolve_auth_mode(args.auth.take(), master_cfg.and_then(|m| m.auth.clone())) {
             Ok(mode) => mode,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         };
     let insecure = resolve_bool(
         if args.insecure { Some(true) } else { None },
         &["RUSTY_GRID_INSECURE"],
-        master_cfg.as_ref().and_then(|m| m.insecure),
+        master_cfg.and_then(|m| m.insecure),
         false,
     );
     let secret_outcome = match secret_opts
-        .resolve(config_file.as_ref(), SecretSection::Master)
+        .resolve(config_file, SecretSection::Master)
         .and_then(|resolved| {
             let exposed = (!server_config.bind_addr.ip().is_loopback() || enable_p2p)
                 && auth_mode.allows_secret();
@@ -622,20 +699,20 @@ async fn run_master_inner(
         Ok(outcome) => outcome,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     };
     let cfg_args = (&server_config, secret_outcome.secret(), auth_mode);
     if let Some(code) = crate::handover_follow::maybe_run_master_handover_guard(
-        state_dir.as_deref(),
+        state_dir,
         cfg_args.0,
         cfg_args.1,
         cfg_args.2,
-        &mut shutdown_signals,
+        shutdown_signals,
     )
     .await
     {
-        return code;
+        return Err(code);
     }
     // A bare master (no secret, no token) with a loopback dashboard gets local access without a
     // login; the library enforces that this never applies to a non-loopback dashboard. A
@@ -652,28 +729,28 @@ async fn run_master_inner(
     let members = if disable_v3_disk {
         rusty_grid_master::server::MemberStore::new()
     } else {
-        match rusty_grid_master::server::MemberStore::load_from_dir(state_dir.as_deref()) {
+        match rusty_grid_master::server::MemberStore::load_from_dir(state_dir) {
             Ok(store) => store,
             Err(e) => {
                 eprintln!("Failed to load members.json: {e}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         }
     };
     let key_path = if disable_v3_disk {
         None
     } else {
-        rusty_grid_core::noise_auth::master_noise_key_path(state_dir.as_deref())
+        rusty_grid_core::noise_auth::master_noise_key_path(state_dir)
     };
     let members_path = if disable_v3_disk {
         None
     } else {
-        rusty_grid_master::server::MemberStore::resolve_path(state_dir.as_deref())
+        rusty_grid_master::server::MemberStore::resolve_path(state_dir)
     };
     let local_node_key_path = if disable_v3_disk {
         None
     } else if cfg!(test) && std::env::var_os("OXIDESWARM_HOME").is_none() {
-        state_dir.as_deref().map(|d| d.join("node.key"))
+        state_dir.map(|d| d.join("node.key"))
     } else {
         rusty_grid_core::noise_auth::default_node_key_path()
     };
@@ -687,8 +764,7 @@ async fn run_master_inner(
     // ever loaded or written; under `--auth both` with an explicit `--secret` / `--secret-file`,
     // `--insecure`, or bare loopback without existing v3 files, `master_noise.key`, `members.json`,
     // and `local-host` are persisted on demand only if `CreateInvite` is called.
-    let has_explicit_secret =
-        secret_opts.has_explicit_secret(config_file.as_ref(), SecretSection::Master);
+    let has_explicit_secret = secret_opts.has_explicit_secret(config_file, SecretSection::Master);
     let uses_default_secret = matches!(
         secret_outcome,
         crate::secret_cmd::MasterSecretOutcome::Generated { .. }
@@ -710,7 +786,7 @@ async fn run_master_inner(
             Ok(kp) => kp,
             Err(e) => {
                 eprintln!("Failed to generate master_noise.key: {e}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         }
     } else if let Some(ref kp_path) = key_path {
@@ -718,7 +794,7 @@ async fn run_master_inner(
             Ok((kp, _)) => kp,
             Err(e) => {
                 eprintln!("Failed to load or generate {}: {e}", kp_path.display());
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         }
     } else {
@@ -726,7 +802,7 @@ async fn run_master_inner(
             Ok(kp) => kp,
             Err(e) => {
                 eprintln!("Failed to generate master_noise.key: {e}");
-                return ExitCode::FAILURE;
+                return Err(ExitCode::FAILURE);
             }
         }
     };
@@ -740,7 +816,7 @@ async fn run_master_inner(
                         true,
                     ) {
                         eprintln!("Failed to enrol local master host in members.json: {e}");
-                        return ExitCode::FAILURE;
+                        return Err(ExitCode::FAILURE);
                     }
                 }
                 Err(e) => {
@@ -748,7 +824,7 @@ async fn run_master_inner(
                         "Failed to load or generate {}: {e}",
                         node_key_path.display()
                     );
-                    return ExitCode::FAILURE;
+                    return Err(ExitCode::FAILURE);
                 }
             }
         }
@@ -762,37 +838,51 @@ async fn run_master_inner(
     if auth_mode == rusty_grid_master::server::AuthMode::Members {
         println!("Cluster authentication: members only (enrolled machines via OXS-AUTH v3)");
     } else {
-        announce_master_secret(&secret_outcome, &listen_addr_str, insecure);
+        announce_master_secret(&secret_outcome, listen_addr_str, insecure);
     }
     if let Some(secret) = secret_outcome.secret() {
         server_config = server_config.with_cluster_secret(secret.clone());
     }
 
-    if let Some(ref kf) = p2p_key_file {
+    if let Some(kf) = p2p_key_file {
         server_config = server_config.with_p2p_key_file(kf);
     }
 
+    Ok(MasterAuthResolved {
+        server_config,
+        auth_mode,
+        insecure,
+        secret_outcome,
+    })
+}
+
+fn apply_master_dashboard_and_discovery(
+    mut server_config: ServerConfig,
+    args: &mut MasterArgs,
+    master_cfg: Option<&MasterFileConfig>,
+    has_web_ui_addr: bool,
+) -> (ServerConfig, Option<u16>, Option<u16>) {
     let dashboard_port = resolve_opt_u16(
         args.dashboard_port,
         &["RUSTY_GRID_DASHBOARD_PORT", "OXIDE_SWARM_DASHBOARD_PORT"],
-        master_cfg.as_ref().and_then(|m| m.dashboard_port),
+        master_cfg.and_then(|m| m.dashboard_port),
     );
 
     let dashboard_port_file = resolve_opt_string(
-        args.dashboard_port_file.map(|p| p.display().to_string()),
+        args.dashboard_port_file
+            .take()
+            .map(|p| p.display().to_string()),
         &[
             "RUSTY_GRID_DASHBOARD_PORT_FILE",
             "OXIDE_SWARM_DASHBOARD_PORT_FILE",
         ],
-        master_cfg
-            .as_ref()
-            .and_then(|m| m.dashboard_port_file.clone()),
+        master_cfg.and_then(|m| m.dashboard_port_file.clone()),
     );
 
     // `--web-ui-addr` (a flag, so it outranks the environment and the config file) names the whole
     // dashboard address; a `dashboard_port` from RUSTY_GRID_DASHBOARD_PORT or the config file
     // would otherwise take over and quietly put the dashboard back on loopback.
-    match (dashboard_port, args.web_ui_addr.is_some()) {
+    match (dashboard_port, has_web_ui_addr) {
         (Some(dp), true) => eprintln!(
             "Note: ignoring dashboard_port {dp} from the environment or the config file: --web-ui-addr names the dashboard address"
         ),
@@ -805,42 +895,99 @@ async fn run_master_inner(
     let discovery_port = resolve_opt_u16(
         args.discovery_port,
         &["RUSTY_GRID_DISCOVERY_PORT"],
-        master_cfg.as_ref().and_then(|m| m.discovery_port),
+        master_cfg.and_then(|m| m.discovery_port),
     );
     server_config = apply_discovery_port(server_config, discovery_port);
     let server_config = apply_master_cli_options(server_config, args.dev, &args.auth_tokens);
+    (server_config, dashboard_port, discovery_port)
+}
+
+async fn run_master_inner(
+    mut args: MasterArgs,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+    #[cfg(feature = "otel")] otel_handle: Option<rusty_grid_master::otel::OtlpExporterHandle>,
+) -> ExitCode {
+    // Installed first, so a stop that arrives during start-up is handled as a clean shutdown
+    // once the master is up instead of killing it with the default action.
+    let mut shutdown_signals = super::ShutdownSignals::install();
+    let master_cfg = config_file.as_ref().and_then(|c| c.master.clone());
+
+    let net =
+        match resolve_master_network_config(&mut args, config_file.as_ref(), master_cfg.as_ref()) {
+            Ok(net) => net,
+            Err(code) => return code,
+        };
+
+    let storage = match apply_master_limits_and_storage(
+        net.server_config,
+        &mut args,
+        master_cfg.as_ref(),
+        net.preserve_gpu,
+        net.max_host_cpu,
+        net.fail_unfulfillable_tasks,
+    ) {
+        Ok(storage) => storage,
+        Err(code) => return code,
+    };
+
+    let auth = match configure_master_auth_and_v3(
+        storage.server_config,
+        &mut args,
+        config_file.as_ref(),
+        master_cfg.as_ref(),
+        &secret_opts,
+        storage.state_dir.as_deref(),
+        &net.listen_addr_str,
+        net.enable_p2p,
+        net.ephemeral_key,
+        net.p2p_key_file.as_deref(),
+        &mut shutdown_signals,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(code) => return code,
+    };
+
+    let (server_config, dashboard_port, discovery_port) = apply_master_dashboard_and_discovery(
+        auth.server_config,
+        &mut args,
+        master_cfg.as_ref(),
+        net.has_web_ui_addr,
+    );
 
     let reaper_config = ReaperConfig::new(
-        Duration::from_secs(reaper_interval),
-        Duration::from_secs(heartbeat_timeout),
+        Duration::from_secs(net.reaper_interval),
+        Duration::from_secs(net.heartbeat_timeout),
     );
 
     let effective_handover_settings = build_effective_handover_settings(
-        &listen_addr_str,
+        &net.listen_addr_str,
         &server_config,
-        &sched_config,
-        heartbeat_timeout,
-        reaper_interval,
-        default_retry_max,
-        auth_mode,
-        insecure,
+        &storage.sched_config,
+        net.heartbeat_timeout,
+        net.reaper_interval,
+        net.default_retry_max,
+        auth.auth_mode,
+        auth.insecure,
         dashboard_port,
         discovery_port,
-        max_retained_mb,
-        blob_store_mb,
-        action_cache_mb,
-        session_resume_hold_secs,
+        storage.max_retained_mb,
+        storage.blob_store_mb,
+        storage.action_cache_mb,
+        storage.session_resume_hold_secs,
     );
 
     let exit_code = run_master_lifecycle_loop(
         server_config,
-        sched_config,
+        storage.sched_config,
         reaper_config,
-        state_dir.as_deref(),
-        secret_outcome.secret(),
-        auth_mode,
-        enable_p2p,
-        p2p_ticket_file.as_deref(),
+        storage.state_dir.as_deref(),
+        auth.secret_outcome.secret(),
+        auth.auth_mode,
+        net.enable_p2p,
+        net.p2p_ticket_file.as_deref(),
         &effective_handover_settings,
         &mut shutdown_signals,
     )
