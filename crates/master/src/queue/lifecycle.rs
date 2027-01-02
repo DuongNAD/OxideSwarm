@@ -404,6 +404,7 @@ impl TaskQueue {
                 entry.assigned_session = session_id;
                 entry.assigned_session_live = None;
                 entry.started_instant = Some(now_instant);
+                entry.started_at_utc = Some(now_epoch);
                 entry.adoptable_by = None;
                 entry.readoptable_by = None;
                 entry.fail_if_not_adopted = false;
@@ -479,6 +480,7 @@ impl TaskQueue {
                     entry.state = spec.state;
                     entry.scheduled_instant = Some(spec.scheduled_instant);
                     entry.started_instant = spec.started_instant;
+                    entry.started_at_utc = spec.started_at_utc;
                     entry.resumed_from_checkpoint = false;
                     Some((spec.state, Some((spec.worker_id, spec.state))))
                 } else {
@@ -675,6 +677,7 @@ impl TaskQueue {
                         entry.assigned_session_live = None;
                         entry.scheduled_instant = None;
                         entry.started_instant = None;
+                        entry.started_at_utc = None;
                         ready_key_to_insert = Some(QueueOrderKey {
                             priority_rev: Reverse(entry.priority),
                             sequence: entry.sequence,
@@ -985,6 +988,7 @@ impl TaskQueue {
                     entry.state = spec.state;
                     entry.scheduled_instant = Some(spec.scheduled_instant);
                     entry.started_instant = spec.started_instant;
+                    entry.started_at_utc = spec.started_at_utc;
                     entry.resumed_from_checkpoint = false;
                     Some((spec.worker_id, spec.state))
                 } else {
@@ -1223,6 +1227,7 @@ impl TaskQueue {
                     entry.state = spec.state;
                     entry.scheduled_instant = Some(spec.scheduled_instant);
                     entry.started_instant = spec.started_instant;
+                    entry.started_at_utc = spec.started_at_utc;
                     entry.resumed_from_checkpoint = false;
                     records.push(JournalRecord::TaskDispatched {
                         task_id,
@@ -1275,6 +1280,7 @@ impl TaskQueue {
                     entry.assigned_session_live = None;
                     entry.scheduled_instant = None;
                     entry.started_instant = None;
+                    entry.started_at_utc = None;
                     entry.retry_after_instant = None;
                     ready_to_insert.push(QueueOrderKey {
                         priority_rev: Reverse(entry.priority),
@@ -1317,6 +1323,7 @@ impl TaskQueue {
                         entry.state = TaskState::Queued;
                         entry.scheduled_instant = None;
                         entry.started_instant = None;
+                        entry.started_at_utc = None;
                         entry.retry_after_instant = None;
                         ready_to_insert.push(QueueOrderKey {
                             priority_rev: Reverse(entry.priority),
@@ -1689,6 +1696,7 @@ impl TaskQueue {
                 entry.state = spec.state;
                 entry.scheduled_instant = Some(spec.scheduled_instant);
                 entry.started_instant = spec.started_instant;
+                entry.started_at_utc = spec.started_at_utc;
                 entry.resumed_from_checkpoint = false;
                 records.push(JournalRecord::TaskDispatched {
                     task_id,
@@ -1716,6 +1724,7 @@ impl TaskQueue {
                 entry.assigned_session_live = None;
                 entry.scheduled_instant = None;
                 entry.started_instant = None;
+                entry.started_at_utc = None;
                 entry.retry_after_instant = None;
                 entry.adoptable_by = Some((*worker_id, hold_until));
                 entry.readoptable_by = None;
@@ -1759,6 +1768,7 @@ impl TaskQueue {
                     entry.state = TaskState::Queued;
                     entry.scheduled_instant = None;
                     entry.started_instant = None;
+                    entry.started_at_utc = None;
                     entry.retry_after_instant = None;
                     ready_to_insert.push(QueueOrderKey {
                         priority_rev: Reverse(entry.priority),

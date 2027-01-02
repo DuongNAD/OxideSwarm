@@ -209,6 +209,7 @@ impl TaskQueue {
                 queued_instant: now_instant,
                 scheduled_instant: None,
                 started_instant: None,
+                started_at_utc: None,
                 retry_after_instant: None,
                 retry_count: 0,
                 failover_count: 0,
@@ -447,6 +448,7 @@ impl TaskQueue {
                 queued_instant: now_instant,
                 scheduled_instant: None,
                 started_instant: None,
+                started_at_utc: None,
                 retry_after_instant: None,
                 retry_count: 0,
                 failover_count: 0,
@@ -618,6 +620,7 @@ impl TaskQueue {
                 queued_instant: now_instant,
                 scheduled_instant: Some(now_instant),
                 started_instant: Some(now_instant),
+                started_at_utc: Some(now_epoch),
                 retry_after_instant: None,
                 retry_count: 0,
                 failover_count: 0,
@@ -1598,6 +1601,7 @@ impl TaskQueue {
                     if let Some(ref mut spec) = entry.speculative {
                         spec.state = TaskState::Running;
                         spec.started_instant = Some(Instant::now());
+                        spec.started_at_utc = Some(crate::now_utc_secs());
                     }
                 }
                 return Ok(());
@@ -1607,6 +1611,7 @@ impl TaskQueue {
             if let Some(entry) = inner.tasks.get_mut(task_id) {
                 entry.state = TaskState::Running;
                 entry.started_instant = Some(Instant::now());
+                entry.started_at_utc = Some(crate::now_utc_secs());
                 run_attempt = Some(i64::from(entry.retry_count));
             }
             inner.output_broker.begin_attempt(*task_id);
@@ -1718,6 +1723,7 @@ impl TaskQueue {
                 session_live: Arc::new(AtomicBool::new(true)),
                 scheduled_instant: Instant::now(),
                 started_instant: None,
+                started_at_utc: None,
                 state: TaskState::Scheduled,
             });
             entry.task.clone()
@@ -1781,6 +1787,7 @@ impl TaskQueue {
                 session_live,
                 scheduled_instant: Instant::now(),
                 started_instant: None,
+                started_at_utc: None,
                 state: TaskState::Scheduled,
             });
         }

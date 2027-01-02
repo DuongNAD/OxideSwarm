@@ -12,7 +12,9 @@ use crate::connect::{connect_master, report_master_failure, DEFAULT_MASTER_ADDR}
 use crate::members_cmd::sanitize_terminal_text;
 use crate::secret_cmd::{client_secret, peer_insecure, SecretOpts};
 
-use super::{exchange, resolve_relay_url, CancelArgs, ResultArgs, StatusArgs, WorkersArgs};
+use super::{
+    exchange, resolve_relay_url, CancelArgs, ResultArgs, StatusArgs, TasksArgs, WorkersArgs,
+};
 
 const BLOB_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const BLOB_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -773,6 +775,156 @@ pub(super) async fn run_workers(
         insecure: args.insecure,
     };
     run_status(status_args, config_file, secret_opts).await
+}
+
+pub(super) async fn run_tasks(
+    args: TasksArgs,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+) -> ExitCode {
+    let relay_url = match resolve_relay_url(
+        args.relay_url.clone(),
+        config_file.as_ref().and_then(|c| c.status_relay_url()),
+        crate::connect::client_p2p_minimal_requested(),
+    ) {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    crate::connect::with_client_prefer_local_v3(
+        true,
+        crate::connect::with_client_relay_url(
+            relay_url,
+            run_tasks_inner(args, config_file, secret_opts),
+        ),
+    )
+    .await
+}
+
+async fn run_tasks_inner(
+    args: TasksArgs,
+    config_file: Option<ConfigFile>,
+    secret_opts: SecretOpts,
+) -> ExitCode {
+    use rusty_grid_core::protocol::{TaskListFilter, MAX_TASK_LIST_LIMIT};
+
+    let status_cfg = config_file.as_ref().and_then(|c| c.status.clone());
+    let master_addr = resolve_string(
+        args.master,
+        CLIENT_MASTER_ENV_VARS,
+        status_cfg.as_ref().and_then(|s| s.target_master()),
+        DEFAULT_MASTER_ADDR,
+    );
+    let secret = match client_secret(
+        &secret_opts,
+        config_file.as_ref(),
+        SecretSection::Status,
+        &master_addr,
+        peer_insecure(args.insecure, status_cfg.as_ref().and_then(|s| s.insecure)),
+    ) {
+        Ok(secret) => secret,
+        Err(code) => return code,
+    };
+    let had_secret = secret.is_some();
+    let mut transport = match connect_master(&master_addr, secret.as_ref()).await {
+        Ok(t) => t,
+        Err(e) => {
+            return report_master_failure(
+                &master_addr,
+                had_secret,
+                "Failed to connect to Master",
+                &e,
+            )
+        }
+    };
+
+    let filter = if args.finished {
+        TaskListFilter::Finished
+    } else {
+        TaskListFilter::Active
+    };
+    let limit = args.limit.unwrap_or(MAX_TASK_LIST_LIMIT);
+    let msg = ClientMessage::ListTasks {
+        filter,
+        before: None,
+        limit,
+    };
+    let code = match exchange(
+        &mut transport,
+        &master_addr,
+        had_secret,
+        &msg,
+        "Failed to list tasks",
+    )
+    .await
+    {
+        Err(code) => code,
+        Ok(ClientResponse::TasksList { tasks, next }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "filter": filter.as_str(),
+                        "tasks": tasks,
+                        "next": next,
+                    })
+                );
+            } else if tasks.is_empty() {
+                println!("No {} tasks.", filter.as_str());
+            } else {
+                for t in &tasks {
+                    let program = t
+                        .program
+                        .as_deref()
+                        .map(sanitize_terminal_text)
+                        .unwrap_or_else(|| "-".into());
+                    let worker = t
+                        .worker_name
+                        .as_deref()
+                        .map(sanitize_terminal_text)
+                        .unwrap_or_else(|| "-".into());
+                    let submitter = t
+                        .submitter_member_name
+                        .as_deref()
+                        .map(sanitize_terminal_text)
+                        .unwrap_or_else(|| "-".into());
+                    let started = t
+                        .started_at_utc
+                        .map(|ts| ts.to_string())
+                        .unwrap_or_else(|| "-".into());
+                    println!(
+                        "{}  state={:?}  kind={}  program={}  worker={}  submitter={}  tries={}  gpu={}  submitted_at={}  started_at={}",
+                        t.task_id,
+                        t.state,
+                        sanitize_terminal_text(&t.kind),
+                        program,
+                        worker,
+                        submitter,
+                        t.tries,
+                        t.gpu,
+                        t.submitted_at_utc,
+                        started,
+                    );
+                }
+                if next.is_some() {
+                    println!("(more {} tasks available)", filter.as_str());
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(ClientResponse::Error { message }) => {
+            eprintln!("Error: {}", sanitize_terminal_text(&message));
+            ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("Unexpected response from Master: {other:?}");
+            ExitCode::FAILURE
+        }
+    };
+    let _ = tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, transport.close()).await;
+    code
 }
 
 #[cfg(test)]

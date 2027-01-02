@@ -647,6 +647,7 @@ impl TaskQueue {
                     queued_instant: now,
                     scheduled_instant: None,
                     started_instant: None,
+                    started_at_utc: None,
                     retry_after_instant: None,
                     retry_count: p.retry_count,
                     failover_count: p.failover_count,
@@ -960,6 +961,7 @@ impl TaskQueue {
                         entry.assigned_session = Some(session_id);
                         entry.assigned_session_live = None;
                         entry.started_instant = Some(now);
+                        entry.started_at_utc = Some(now_epoch);
                         entry.retry_after_instant = None;
                         entry.adoptable_by = None;
                         entry.readoptable_by = None;

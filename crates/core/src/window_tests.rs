@@ -27,14 +27,36 @@ const PREVIOUS: u32 = 12;
 /// Entries of the current layout that differ from the previous release's, with the reason. A
 /// new entry that changes without being listed fails the test, and so does a listed one that no
 /// longer differs (design 0083 D7.3).
-const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[(
-    "ClientResponse::Hello",
-    "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (12 in protocol 13 vs 11 in protocol 12); wire layout is unchanged",
-)];
+const DIFFERS_FROM_PREVIOUS: &[(&str, &str)] = &[
+    (
+        "ClientMessage::ListOwners",
+        "added in protocol 13 (P13-C, design 0131 D3); refused for protocol 12 peers",
+    ),
+    (
+        "ClientMessage::ListTasks",
+        "added in protocol 13 (P13-B, design 0131 D2); refused for protocol 12 peers",
+    ),
+    (
+        "ClientResponse::Hello",
+        "canonical sample carries PROTOCOL_VERSION_MIN_COMPATIBLE (12 in protocol 13 vs 11 in protocol 12); wire layout is unchanged",
+    ),
+    (
+        "ClientResponse::OwnersList",
+        "added in protocol 13 (P13-C, design 0131 D3); degrades to Error for protocol 12 peers",
+    ),
+    (
+        "ClientResponse::TasksList",
+        "added in protocol 13 (P13-B, design 0131 D2); degrades to Error for protocol 12 peers",
+    ),
+];
 
 /// Message variants introduced in protocol 13 that did not exist in the frozen v12 layout.
-/// Protocol 13 base (P13-A, design 0131 D1) introduces no new messages yet.
-const ADDED_IN_CURRENT: &[&str] = &[];
+const ADDED_IN_CURRENT: &[&str] = &[
+    "ClientMessage::ListTasks",
+    "ClientMessage::ListOwners",
+    "ClientResponse::TasksList",
+    "ClientResponse::OwnersList",
+];
 
 fn previous_text() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PREVIOUS_WIRE_LAYOUT_FILE);

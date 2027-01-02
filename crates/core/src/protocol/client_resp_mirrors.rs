@@ -4,7 +4,10 @@ use uuid::Uuid;
 use crate::capabilities::WorkerCapabilities;
 use crate::task::{Bytes as TaskBytes, TaskId, TaskResult, TaskStatus, WorkspaceAffinity};
 
-use super::{default_protocol_version, ClientResponse, OutputStream, PROTOCOL_VERSION_CURRENT};
+use super::{
+    default_protocol_version, ClientResponse, OutputStream, TaskListCursor, TaskListEntry,
+    PROTOCOL_VERSION_CURRENT,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -192,6 +195,19 @@ pub(super) enum HumanClientResponse {
         #[serde(default = "default_protocol_version")]
         protocol_version: u32,
     },
+    TasksList {
+        tasks: Vec<TaskListEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<TaskListCursor>,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
+    OwnersList {
+        member_ids: Vec<String>,
+        you_are_owner: bool,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -342,6 +358,16 @@ pub(super) enum BinaryClientResponse {
         task_id: TaskId,
         dropped_bytes: u64,
         terminal_status: Option<TaskStatus>,
+        protocol_version: u32,
+    },
+    TasksList {
+        tasks: Vec<TaskListEntry>,
+        next: Option<TaskListCursor>,
+        protocol_version: u32,
+    },
+    OwnersList {
+        member_ids: Vec<String>,
+        you_are_owner: bool,
         protocol_version: u32,
     },
 }
@@ -748,6 +774,19 @@ impl HumanClientResponse {
                 terminal_status,
                 protocol_version,
             },
+            ClientResponse::TasksList { tasks, next } => HumanClientResponse::TasksList {
+                tasks,
+                next,
+                protocol_version,
+            },
+            ClientResponse::OwnersList {
+                member_ids,
+                you_are_owner,
+            } => HumanClientResponse::OwnersList {
+                member_ids,
+                you_are_owner,
+                protocol_version,
+            },
         }
     }
 
@@ -833,6 +872,12 @@ impl HumanClientResponse {
                 protocol_version, ..
             }
             | Self::TaskOutputEnd {
+                protocol_version, ..
+            }
+            | Self::TasksList {
+                protocol_version, ..
+            }
+            | Self::OwnersList {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -1055,6 +1100,19 @@ impl BinaryClientResponse {
                 terminal_status,
                 protocol_version,
             },
+            ClientResponse::TasksList { tasks, next } => BinaryClientResponse::TasksList {
+                tasks,
+                next,
+                protocol_version,
+            },
+            ClientResponse::OwnersList {
+                member_ids,
+                you_are_owner,
+            } => BinaryClientResponse::OwnersList {
+                member_ids,
+                you_are_owner,
+                protocol_version,
+            },
         }
     }
 
@@ -1140,6 +1198,12 @@ impl BinaryClientResponse {
                 protocol_version, ..
             }
             | Self::TaskOutputEnd {
+                protocol_version, ..
+            }
+            | Self::TasksList {
+                protocol_version, ..
+            }
+            | Self::OwnersList {
                 protocol_version, ..
             } => *protocol_version,
         }
@@ -1323,6 +1387,17 @@ impl From<HumanClientResponse> for ClientResponse {
                 dropped_bytes,
                 terminal_status,
             },
+            HumanClientResponse::TasksList { tasks, next, .. } => {
+                ClientResponse::TasksList { tasks, next }
+            }
+            HumanClientResponse::OwnersList {
+                member_ids,
+                you_are_owner,
+                ..
+            } => ClientResponse::OwnersList {
+                member_ids,
+                you_are_owner,
+            },
         }
     }
 }
@@ -1500,6 +1575,17 @@ impl From<BinaryClientResponse> for ClientResponse {
                 dropped_bytes,
                 terminal_status,
             },
+            BinaryClientResponse::TasksList { tasks, next, .. } => {
+                ClientResponse::TasksList { tasks, next }
+            }
+            BinaryClientResponse::OwnersList {
+                member_ids,
+                you_are_owner,
+                ..
+            } => ClientResponse::OwnersList {
+                member_ids,
+                you_are_owner,
+            },
         }
     }
 }
@@ -1559,10 +1645,10 @@ pub(super) fn serialize_client_response_for_peer(
     peer_version: u32,
     codec: super::WireCodec,
 ) -> Result<bytes::Bytes, super::ProtocolError> {
-    if peer_version >= super::PROTOCOL_VERSION_LIVE_OUTPUT_SINCE {
-        return serialize_client_response_with_version(msg, peer_version, codec);
-    }
     let adapted = msg.for_peer(peer_version);
+    if peer_version >= super::PROTOCOL_VERSION_LIVE_OUTPUT_SINCE {
+        return serialize_client_response_with_version(&adapted, peer_version, codec);
+    }
     if matches!(adapted, ClientResponse::Error { .. }) {
         return serialize_client_response_with_version(
             &adapted,

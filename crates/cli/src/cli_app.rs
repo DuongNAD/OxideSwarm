@@ -172,6 +172,9 @@ pub enum Commands {
     /// Inspect or follow live stdout/stderr output for a task by ID
     Logs(LogsArgs),
 
+    /// List active or finished tasks in the cluster (requires admin role, protocol 13)
+    Tasks(TasksArgs),
+
     /// List active worker nodes in the grid
     Workers(WorkersArgs),
 
@@ -1308,6 +1311,30 @@ pub struct LogsArgs {
 }
 
 #[derive(Parser, Debug, Clone)]
+pub struct TasksArgs {
+    #[arg(
+        long,
+        help = "Address of the Master's grid port (default 127.0.0.1:8088); a bare host gets :8088; 'auto' discovers it on the LAN; a P2P ticket dials over QUIC"
+    )]
+    pub master: Option<String>,
+
+    #[arg(long, value_name = "URL", help = RELAY_URL_HELP)]
+    pub relay_url: Option<String>,
+
+    #[arg(long, help = "List finished tasks instead of active tasks")]
+    pub finished: bool,
+
+    #[arg(long, value_name = "N", help = "Maximum tasks per page (at most 200)")]
+    pub limit: Option<u32>,
+
+    #[arg(long, help = "Format output as JSON")]
+    pub json: bool,
+
+    #[arg(long, help = INSECURE_PEER_HELP)]
+    pub insecure: bool,
+}
+
+#[derive(Parser, Debug, Clone)]
 pub struct WorkersArgs {
     #[arg(
         long,
@@ -1606,6 +1633,7 @@ pub async fn run_cli_with(cli: Cli) -> ExitCode {
         Commands::Cancel(args) => Box::pin(run_cancel(args, config_file, secret_opts)).await,
         Commands::Result(args) => Box::pin(run_result(args, config_file, secret_opts)).await,
         Commands::Logs(args) => Box::pin(logs::run_logs(args, config_file, secret_opts)).await,
+        Commands::Tasks(args) => Box::pin(tasks::run_tasks(args, config_file, secret_opts)).await,
         Commands::Workers(args) => {
             Box::pin(tasks::run_workers(args, config_file, secret_opts)).await
         }

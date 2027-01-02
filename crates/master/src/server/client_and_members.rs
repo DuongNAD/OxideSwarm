@@ -646,7 +646,9 @@ pub(crate) async fn handle_client_connection<S: AsyncRead + AsyncWrite + Unpin +
             | ClientMessage::RejectEnrollment { .. }
             | ClientMessage::RevokeMember { .. }
             | ClientMessage::RenameMember { .. }
-            | ClientMessage::ReleaseWorkerId { .. }) => {
+            | ClientMessage::ReleaseWorkerId { .. }
+            | ClientMessage::ListTasks { .. }
+            | ClientMessage::ListOwners) => {
                 handle_member_admin_message(
                     &mut transport,
                     msg,
@@ -1609,63 +1611,16 @@ where
             expires_in_secs,
             require_approval,
         } => {
-            if !auth_ctx.auth_mode.allows_members() {
-                send_client_response(
-                    transport,
-                    &ClientResponse::Error {
-                        message:
-                            "cannot create an invite when the master is configured with --auth secret"
-                                .into(),
-                    },
-                )
-                .await?;
-                return Ok(());
-            }
-            let auth_ctx_cloned = auth_ctx.clone();
-            let create_res = run_member_store_blocking(move || {
-                let pk = auth_ctx_cloned.ensure_v3_key_persisted()?;
-                let rec = auth_ctx_cloned.members.create_invite(
-                    roles,
-                    max_uses,
-                    expires_in_secs,
-                    require_approval,
-                    caller,
-                )?;
-                Ok((pk, rec))
-            })
-            .await;
-            match create_res {
-                Ok((master_key_pub, rec)) => {
-                    info!(
-                        invite_id = %rec.invite_id,
-                        roles = ?rec.roles,
-                        max_uses = rec.max_uses,
-                        expires_at = rec.expires_at,
-                        require_approval = rec.require_approval,
-                        "Created cluster invite"
-                    );
-                    let resp = ClientResponse::InviteCreated {
-                        invite_id: rec.invite_id,
-                        invite_secret: rec.invite_secret,
-                        roles: rec.roles,
-                        max_uses: rec.max_uses,
-                        expires_at: rec.expires_at,
-                        require_approval: rec.require_approval,
-                        master_key: master_key_pub,
-                        p2p_ticket: auth_ctx.p2p_ticket.clone(),
-                    };
-                    send_client_response(transport, &resp).await?;
-                }
-                Err(e) => {
-                    send_client_response(
-                        transport,
-                        &ClientResponse::Error {
-                            message: e.to_string(),
-                        },
-                    )
-                    .await?;
-                }
-            }
+            handle_create_invite(
+                transport,
+                auth_ctx,
+                caller,
+                roles,
+                max_uses,
+                expires_in_secs,
+                require_approval,
+            )
+            .await?;
         }
         ClientMessage::ListInvites => {
             let invites = auth_ctx.members.list_invites();
@@ -1877,7 +1832,209 @@ where
                 }
             }
         }
+        ClientMessage::ListTasks {
+            filter,
+            before,
+            limit,
+        } => {
+            handle_list_tasks(transport, auth_ctx, registry, queue, filter, before, limit).await?;
+        }
+        ClientMessage::ListOwners => {
+            handle_list_owners(transport, auth_ctx, caller).await?;
+        }
         _ => unreachable!("non-admin ClientMessage passed to handle_member_admin_message"),
     }
+    Ok(())
+}
+
+async fn handle_create_invite<S>(
+    transport: &mut MessageTransport<S>,
+    auth_ctx: &MasterAuthContext,
+    caller: members::AdminCaller,
+    roles: Vec<rusty_grid_core::noise_auth::MemberRole>,
+    max_uses: u32,
+    expires_in_secs: u64,
+    require_approval: bool,
+) -> GridResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    if !auth_ctx.auth_mode.allows_members() {
+        send_client_response(
+            transport,
+            &ClientResponse::Error {
+                message: "cannot create an invite when the master is configured with --auth secret"
+                    .into(),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    let auth_ctx_cloned = auth_ctx.clone();
+    let create_res = run_member_store_blocking(move || {
+        let pk = auth_ctx_cloned.ensure_v3_key_persisted()?;
+        let rec = auth_ctx_cloned.members.create_invite(
+            roles,
+            max_uses,
+            expires_in_secs,
+            require_approval,
+            caller,
+        )?;
+        Ok((pk, rec))
+    })
+    .await;
+    match create_res {
+        Ok((master_key_pub, rec)) => {
+            info!(
+                invite_id = %rec.invite_id,
+                roles = ?rec.roles,
+                max_uses = rec.max_uses,
+                expires_at = rec.expires_at,
+                require_approval = rec.require_approval,
+                "Created cluster invite"
+            );
+            let resp = ClientResponse::InviteCreated {
+                invite_id: rec.invite_id,
+                invite_secret: rec.invite_secret,
+                roles: rec.roles,
+                max_uses: rec.max_uses,
+                expires_at: rec.expires_at,
+                require_approval: rec.require_approval,
+                master_key: master_key_pub,
+                p2p_ticket: auth_ctx.p2p_ticket.clone(),
+            };
+            send_client_response(transport, &resp).await?;
+        }
+        Err(e) => {
+            send_client_response(
+                transport,
+                &ClientResponse::Error {
+                    message: e.to_string(),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_list_tasks<S>(
+    transport: &mut MessageTransport<S>,
+    auth_ctx: &MasterAuthContext,
+    registry: &WorkerRegistry,
+    queue: &TaskQueue,
+    filter: rusty_grid_core::protocol::TaskListFilter,
+    before: Option<rusty_grid_core::protocol::TaskListCursor>,
+    limit: u32,
+) -> GridResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let min_v = rusty_grid_core::protocol::PROTOCOL_VERSION_TASKS_AND_OWNERS_SINCE;
+    if let Some(version) = transport.last_peer_version() {
+        if version < min_v {
+            send_client_response(
+                transport,
+                &ClientResponse::Error {
+                    message: format!(
+                        "ListTasks requires protocol version {min_v} or newer (peer sent v{version})"
+                    ),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    let (rows, next) = queue.list_tasks_page(filter, before, limit).await;
+    let worker_names: HashMap<Uuid, String> = if rows.iter().any(|r| r.assigned_worker_id.is_some())
+    {
+        registry
+            .list_workers()
+            .await
+            .into_iter()
+            .filter_map(|w| {
+                rusty_grid_core::protocol::sanitize_task_list_label(&w.capabilities.name)
+                    .map(|name| (w.worker_id, name))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let member_names: HashMap<String, String> =
+        if rows.iter().any(|r| r.submitter_member_id.is_some()) {
+            auth_ctx
+                .members
+                .list_members()
+                .into_iter()
+                .filter_map(|m| {
+                    rusty_grid_core::protocol::sanitize_task_list_label(&m.name)
+                        .map(|name| (m.id, name))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+    let tasks = rows
+        .into_iter()
+        .map(|row| rusty_grid_core::protocol::TaskListEntry {
+            task_id: row.task_id,
+            state: row.state,
+            kind: row.kind,
+            program: row.program,
+            worker_name: row
+                .assigned_worker_id
+                .and_then(|wid| worker_names.get(&wid).cloned()),
+            submitter_member_name: row
+                .submitter_member_id
+                .as_deref()
+                .and_then(|mid| member_names.get(mid).cloned()),
+            submitted_at_utc: row.submitted_at_utc,
+            started_at_utc: row.started_at_utc,
+            tries: row.tries,
+            gpu: row.gpu,
+        })
+        .collect();
+    send_client_response(transport, &ClientResponse::TasksList { tasks, next }).await?;
+    Ok(())
+}
+
+async fn handle_list_owners<S>(
+    transport: &mut MessageTransport<S>,
+    auth_ctx: &MasterAuthContext,
+    caller: members::AdminCaller,
+) -> GridResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let min_v = rusty_grid_core::protocol::PROTOCOL_VERSION_TASKS_AND_OWNERS_SINCE;
+    if let Some(version) = transport.last_peer_version() {
+        if version < min_v {
+            send_client_response(
+                transport,
+                &ClientResponse::Error {
+                    message: format!(
+                        "ListOwners requires protocol version {min_v} or newer (peer sent v{version})"
+                    ),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    let owner_keys = auth_ctx.members.owner_keys();
+    let member_ids = owner_keys.iter().map(|pk| pk.member_id()).collect();
+    let you_are_owner =
+        matches!(caller, members::AdminCaller::Member(pk) if owner_keys.contains(&pk));
+    send_client_response(
+        transport,
+        &ClientResponse::OwnersList {
+            member_ids,
+            you_are_owner,
+        },
+    )
+    .await?;
     Ok(())
 }

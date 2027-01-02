@@ -343,6 +343,7 @@ pub struct SpeculativeAttempt {
     pub session_live: Arc<AtomicBool>,
     pub scheduled_instant: Instant,
     pub started_instant: Option<Instant>,
+    pub started_at_utc: Option<u64>,
     pub state: TaskState,
 }
 
@@ -369,6 +370,8 @@ pub struct TaskEntry {
     pub queued_instant: Instant,
     pub scheduled_instant: Option<Instant>,
     pub started_instant: Option<Instant>,
+    /// Wall-clock Unix timestamp (seconds) when the current/last attempt began running.
+    pub started_at_utc: Option<u64>,
     pub retry_after_instant: Option<Instant>,
     /// Total re-dispatches of this task: execution retries plus `failover_count`.
     pub retry_count: u32,
@@ -471,6 +474,22 @@ impl TaskEntry {
             error_message: self.error_message.clone(),
         }
     }
+}
+
+/// Lightweight in-memory row extracted under one short queue read lock for
+/// `ClientMessage::ListTasks` without reading cold results (P13-B, design 0131 D2).
+#[derive(Debug, Clone)]
+pub struct RawTaskListRow {
+    pub task_id: TaskId,
+    pub state: TaskStatus,
+    pub kind: String,
+    pub program: Option<String>,
+    pub assigned_worker_id: Option<Uuid>,
+    pub submitter_member_id: Option<String>,
+    pub submitted_at_utc: u64,
+    pub started_at_utc: Option<u64>,
+    pub tries: u32,
+    pub gpu: bool,
 }
 
 /// Public serializable summary of task status and execution metrics.

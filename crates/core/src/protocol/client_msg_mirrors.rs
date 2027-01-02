@@ -3,7 +3,10 @@ use uuid::Uuid;
 
 use crate::task::{Task, TaskId};
 
-use super::{default_protocol_version, ClientMessage, PROTOCOL_VERSION_CURRENT};
+use super::{
+    default_protocol_version, ClientMessage, TaskListCursor, TaskListFilter,
+    PROTOCOL_VERSION_CURRENT,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -127,6 +130,18 @@ pub(super) enum HumanClientMessage {
         #[serde(default = "default_protocol_version")]
         protocol_version: u32,
     },
+    ListTasks {
+        filter: TaskListFilter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<TaskListCursor>,
+        limit: u32,
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
+    ListOwners {
+        #[serde(default = "default_protocol_version")]
+        protocol_version: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -223,6 +238,15 @@ pub(super) enum BinaryClientMessage {
         task_id: TaskId,
         after_seq: Option<u64>,
         follow: bool,
+        protocol_version: u32,
+    },
+    ListTasks {
+        filter: TaskListFilter,
+        before: Option<TaskListCursor>,
+        limit: u32,
+        protocol_version: u32,
+    },
+    ListOwners {
         protocol_version: u32,
     },
 }
@@ -484,6 +508,17 @@ impl HumanClientMessage {
                 follow,
                 protocol_version,
             },
+            ClientMessage::ListTasks {
+                filter,
+                before,
+                limit,
+            } => HumanClientMessage::ListTasks {
+                filter,
+                before,
+                limit,
+                protocol_version,
+            },
+            ClientMessage::ListOwners => HumanClientMessage::ListOwners { protocol_version },
         }
     }
 
@@ -540,7 +575,11 @@ impl HumanClientMessage {
             }
             | Self::SubscribeTaskOutput {
                 protocol_version, ..
-            } => *protocol_version,
+            }
+            | Self::ListTasks {
+                protocol_version, ..
+            }
+            | Self::ListOwners { protocol_version } => *protocol_version,
         }
     }
 }
@@ -651,6 +690,17 @@ impl BinaryClientMessage {
                 follow,
                 protocol_version,
             },
+            ClientMessage::ListTasks {
+                filter,
+                before,
+                limit,
+            } => BinaryClientMessage::ListTasks {
+                filter,
+                before,
+                limit,
+                protocol_version,
+            },
+            ClientMessage::ListOwners => BinaryClientMessage::ListOwners { protocol_version },
         }
     }
 
@@ -707,7 +757,11 @@ impl BinaryClientMessage {
             }
             | Self::SubscribeTaskOutput {
                 protocol_version, ..
-            } => *protocol_version,
+            }
+            | Self::ListTasks {
+                protocol_version, ..
+            }
+            | Self::ListOwners { protocol_version } => *protocol_version,
         }
     }
 }
@@ -805,6 +859,17 @@ impl From<HumanClientMessage> for ClientMessage {
                 after_seq,
                 follow,
             },
+            HumanClientMessage::ListTasks {
+                filter,
+                before,
+                limit,
+                ..
+            } => ClientMessage::ListTasks {
+                filter,
+                before,
+                limit,
+            },
+            HumanClientMessage::ListOwners { .. } => ClientMessage::ListOwners,
         }
     }
 }
@@ -904,6 +969,17 @@ impl From<BinaryClientMessage> for ClientMessage {
                 after_seq,
                 follow,
             },
+            BinaryClientMessage::ListTasks {
+                filter,
+                before,
+                limit,
+                ..
+            } => ClientMessage::ListTasks {
+                filter,
+                before,
+                limit,
+            },
+            BinaryClientMessage::ListOwners { .. } => ClientMessage::ListOwners,
         }
     }
 }

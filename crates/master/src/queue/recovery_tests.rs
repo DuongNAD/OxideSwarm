@@ -142,6 +142,7 @@ async fn test_attach_store_and_replay_recovers_all_d2_5_states_and_preserves_cou
                     queued_instant: now_sub,
                     scheduled_instant: None,
                     started_instant: None,
+                    started_at_utc: None,
                     retry_after_instant: None,
                     retry_count: 0,
                     failover_count: 0,

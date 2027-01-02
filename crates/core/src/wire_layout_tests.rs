@@ -739,6 +739,18 @@ pub(crate) fn client_messages() -> Vec<(&'static str, ClientMessage)> {
                 follow: true,
             },
         ),
+        (
+            "ListTasks",
+            ClientMessage::ListTasks {
+                filter: crate::protocol::TaskListFilter::Finished,
+                before: Some(crate::protocol::TaskListCursor {
+                    submitted_at_utc: EPOCH_SECS + 100,
+                    task_id: task_id(),
+                }),
+                limit: 50,
+            },
+        ),
+        ("ListOwners", ClientMessage::ListOwners),
     ];
     check_instances("ClientMessage", &all, |msg| match msg {
         ClientMessage::SubmitTask { .. } => "SubmitTask",
@@ -763,6 +775,8 @@ pub(crate) fn client_messages() -> Vec<(&'static str, ClientMessage)> {
         ClientMessage::RenameMember { .. } => "RenameMember",
         ClientMessage::ReleaseWorkerId { .. } => "ReleaseWorkerId",
         ClientMessage::SubscribeTaskOutput { .. } => "SubscribeTaskOutput",
+        ClientMessage::ListTasks { .. } => "ListTasks",
+        ClientMessage::ListOwners => "ListOwners",
     });
     all
 }
@@ -1000,6 +1014,34 @@ pub(crate) fn client_responses() -> Vec<(&'static str, ClientResponse)> {
                 terminal_status: Some(TaskStatus::Completed),
             },
         ),
+        (
+            "TasksList",
+            ClientResponse::TasksList {
+                tasks: vec![crate::protocol::TaskListEntry {
+                    task_id: task_id(),
+                    state: TaskStatus::Running,
+                    kind: "command".into(),
+                    program: Some("python3".into()),
+                    worker_name: Some("gpu-worker-1".into()),
+                    submitter_member_name: Some("owner-phone".into()),
+                    submitted_at_utc: EPOCH_SECS + 50,
+                    started_at_utc: Some(EPOCH_SECS + 55),
+                    tries: 2,
+                    gpu: true,
+                }],
+                next: Some(crate::protocol::TaskListCursor {
+                    submitted_at_utc: EPOCH_SECS + 50,
+                    task_id: task_id(),
+                }),
+            },
+        ),
+        (
+            "OwnersList",
+            ClientResponse::OwnersList {
+                member_ids: vec!["0123456789abcdef".into()],
+                you_are_owner: true,
+            },
+        ),
     ];
     check_instances("ClientResponse", &all, |msg| match msg {
         ClientResponse::TaskSubmitted { .. } => "TaskSubmitted",
@@ -1030,6 +1072,8 @@ pub(crate) fn client_responses() -> Vec<(&'static str, ClientResponse)> {
         ClientResponse::WorkerIdReleased { .. } => "WorkerIdReleased",
         ClientResponse::TaskOutputChunk { .. } => "TaskOutputChunk",
         ClientResponse::TaskOutputEnd { .. } => "TaskOutputEnd",
+        ClientResponse::TasksList { .. } => "TasksList",
+        ClientResponse::OwnersList { .. } => "OwnersList",
     });
     all
 }

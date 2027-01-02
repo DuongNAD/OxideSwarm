@@ -168,7 +168,9 @@ pub(super) fn check_v3_client_message_role(
         | ClientMessage::RejectEnrollment { .. }
         | ClientMessage::RevokeMember { .. }
         | ClientMessage::RenameMember { .. }
-        | ClientMessage::ReleaseWorkerId { .. } => {
+        | ClientMessage::ReleaseWorkerId { .. }
+        | ClientMessage::ListTasks { .. }
+        | ClientMessage::ListOwners => {
             if member.has_admin_role() {
                 Ok(())
             } else {

@@ -8,8 +8,8 @@ use rusty_grid_core::task::{Task, TaskId, TaskResult};
 use crate::cold_results::ColdResultSummary;
 
 use super::{
-    QueueStats, RetryAttempt, TaskEntry, TaskInfo, TaskQueue, TaskResultOrStatus, TaskState,
-    TaskStatusDetail,
+    QueueStats, RawTaskListRow, RetryAttempt, TaskEntry, TaskInfo, TaskQueue, TaskResultOrStatus,
+    TaskState, TaskStatusDetail,
 };
 
 fn entry_status_detail(entry: &TaskEntry) -> TaskStatusDetail {
@@ -132,6 +132,83 @@ impl TaskQueue {
     pub async fn list_tasks(&self) -> Vec<TaskInfo> {
         let inner = self.inner.read().await;
         inner.tasks.values().map(|e| e.to_info()).collect()
+    }
+
+    /// Builds one newest-first page of task metadata for `ClientMessage::ListTasks` under a
+    /// single short read lock without ever touching `cold_results` (P13-B, design 0131 D2).
+    pub async fn list_tasks_page(
+        &self,
+        filter: rusty_grid_core::protocol::TaskListFilter,
+        before: Option<rusty_grid_core::protocol::TaskListCursor>,
+        limit: u32,
+    ) -> (
+        Vec<RawTaskListRow>,
+        Option<rusty_grid_core::protocol::TaskListCursor>,
+    ) {
+        use rusty_grid_core::protocol::{
+            task_spec_kind_and_program, TaskListCursor, TaskListFilter, MAX_TASK_LIST_LIMIT,
+        };
+
+        let eff_limit = if limit == 0 {
+            MAX_TASK_LIST_LIMIT
+        } else {
+            limit.min(MAX_TASK_LIST_LIMIT)
+        } as usize;
+
+        let inner = self.inner.read().await;
+        let mut matching: Vec<&TaskEntry> = inner
+            .tasks
+            .values()
+            .filter(|e| match filter {
+                TaskListFilter::Active => !e.state.is_terminal(),
+                TaskListFilter::Finished => e.state.is_terminal(),
+            })
+            .filter(|e| match before {
+                Some(cursor) => {
+                    (e.submitted_at_utc, e.task.id.0) < (cursor.submitted_at_utc, cursor.task_id.0)
+                }
+                None => true,
+            })
+            .collect();
+
+        matching.sort_unstable_by_key(|e| (Reverse(e.submitted_at_utc), Reverse(e.task.id.0)));
+        let has_more = matching.len() > eff_limit;
+        let rows: Vec<RawTaskListRow> = matching
+            .into_iter()
+            .take(eff_limit)
+            .map(|e| {
+                let (kind, program) = task_spec_kind_and_program(&e.task.spec);
+                let attempted = e.state.is_active()
+                    || (e.state.is_terminal()
+                        && (e.assigned_worker_id.is_some() || e.started_at_utc.is_some()));
+                let tries = if attempted {
+                    e.retry_count.saturating_add(1)
+                } else {
+                    e.retry_count
+                };
+                RawTaskListRow {
+                    task_id: e.task.id,
+                    state: e.state.into(),
+                    kind: kind.to_string(),
+                    program,
+                    assigned_worker_id: e.assigned_worker_id,
+                    submitter_member_id: e.submitter_member_id.clone(),
+                    submitted_at_utc: e.submitted_at_utc,
+                    started_at_utc: e.started_at_utc,
+                    tries,
+                    gpu: e.task.requirements.gpu_required || e.task.spec.requires_gpu(),
+                }
+            })
+            .collect();
+        let next = if has_more {
+            rows.last().map(|r| TaskListCursor {
+                submitted_at_utc: r.submitted_at_utc,
+                task_id: r.task_id,
+            })
+        } else {
+            None
+        };
+        (rows, next)
     }
 
     /// A page of the tasks `filter` accepts, newest submission first (`offset` entries skipped,

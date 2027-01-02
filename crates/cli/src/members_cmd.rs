@@ -1274,7 +1274,8 @@ async fn run_members_inner(
 
     match transport.recv_msg::<ClientResponse>().await {
         Ok(Some(ClientResponse::MembersList { members })) => {
-            render_members_list(&members, json);
+            let owners = fetch_owners_if_supported(&mut transport).await;
+            render_members_list(&members, owners.as_ref(), json);
             ExitCode::SUCCESS
         }
         Ok(Some(ClientResponse::PendingEnrollmentsList { pending })) => {
@@ -1634,12 +1635,58 @@ async fn run_members_owner(args: MembersOwnerArgs, config_file: Option<&ConfigFi
     }
 }
 
-fn render_members_list(members: &[MemberEntry], json: bool) {
+async fn fetch_owners_if_supported(
+    transport: &mut rusty_grid_core::protocol::MessageTransport<crate::connect::ClientStream>,
+) -> Option<std::collections::HashSet<String>> {
+    let version = transport.last_peer_version().unwrap_or(0);
+    if version < rusty_grid_core::protocol::PROTOCOL_VERSION_TASKS_AND_OWNERS_SINCE {
+        return None;
+    }
+    if transport
+        .send_msg(&ClientMessage::ListOwners)
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    match transport.recv_msg::<ClientResponse>().await {
+        Ok(Some(ClientResponse::OwnersList { member_ids, .. })) => {
+            Some(member_ids.into_iter().collect())
+        }
+        _ => None,
+    }
+}
+
+fn render_members_list(
+    members: &[MemberEntry],
+    owner_ids: Option<&std::collections::HashSet<String>>,
+    json: bool,
+) {
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(members).unwrap_or_else(|_| "[]".into())
-        );
+        if let Some(owners) = owner_ids {
+            let enriched: Vec<serde_json::Value> = members
+                .iter()
+                .map(|m| {
+                    let mut v = serde_json::to_value(m).unwrap_or_else(|_| serde_json::json!({}));
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "owner".into(),
+                            serde_json::Value::Bool(owners.contains(&m.id)),
+                        );
+                    }
+                    v
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&enriched).unwrap_or_else(|_| "[]".into())
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(members).unwrap_or_else(|_| "[]".into())
+            );
+        }
         return;
     }
     if members.is_empty() {
@@ -1657,15 +1704,21 @@ fn render_members_list(members: &[MemberEntry], json: bool) {
             .unwrap_or_else(|| "never".into());
         let invite = sanitize_terminal_text(m.via_invite.as_deref().unwrap_or("-"));
         let safe_name = sanitize_terminal_text(&m.name);
+        let owner_suffix = if owner_ids.is_some_and(|set| set.contains(&m.id)) {
+            "  owner"
+        } else {
+            ""
+        };
         println!(
-            "{}  name={}  roles={}  fingerprint={}  enrolled_at={}  last_seen={}  invite={}",
+            "{}  name={}  roles={}  fingerprint={}  enrolled_at={}  last_seen={}  invite={}{}",
             m.id,
             safe_name,
             format_roles(&m.roles),
             m.public_key.fingerprint(),
             enrolled_at,
             last_seen,
-            invite
+            invite,
+            owner_suffix
         );
     }
 }

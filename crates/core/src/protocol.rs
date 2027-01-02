@@ -11,7 +11,14 @@ use crate::task::{
 mod client_msg_mirrors;
 mod client_resp_mirrors;
 mod codec;
+mod task_list;
 mod worker_master_mirrors;
+
+pub use task_list::{
+    sanitize_program_basename, sanitize_task_list_label, task_spec_kind_and_program,
+    TaskListCursor, TaskListEntry, TaskListFilter, MAX_TASK_LIST_LIMIT,
+    MAX_TASK_LIST_PROGRAM_CHARS,
+};
 
 #[cfg(test)]
 mod tests;
@@ -67,6 +74,9 @@ pub const PROTOCOL_VERSION_CANCELLED_TASKS_SINCE: u32 = 11;
 /// [`PROTOCOL_VERSION_CURRENT`] so protocol-12 (`v0.5.1`) peers keep live output and `cached`
 /// under protocol 13+ masters (design 0131 D1).
 pub const PROTOCOL_VERSION_LIVE_OUTPUT_SINCE: u32 = 12;
+/// Protocol version that introduced `ListTasks`/`TasksList` (P13-B, design 0131 D2) and
+/// `ListOwners`/`OwnersList` (P13-C, design 0131 D3).
+pub const PROTOCOL_VERSION_TASKS_AND_OWNERS_SINCE: u32 = 13;
 /// Protocol version assumed when a JSON peer omits `protocol_version`.
 pub const LEGACY_UNVERSIONED_PROTOCOL_VERSION: u32 = 2;
 
@@ -777,6 +787,17 @@ pub enum ClientMessage {
         after_seq: Option<u64>,
         follow: bool,
     },
+    /// Lists active or finished tasks newest-first (P13-B, design 0131 D2, protocol 13; `admin`
+    /// role only). Appended last so existing positional indices do not move.
+    ListTasks {
+        filter: TaskListFilter,
+        before: Option<TaskListCursor>,
+        limit: u32,
+    },
+    /// Lists enrolled owner-device member IDs and whether the caller is an owner (P13-C,
+    /// design 0131 D3, protocol 13; `admin` role only). Appended last so existing positional
+    /// indices do not move.
+    ListOwners,
 }
 
 /// Responses sent from the Master node to the CLI client.
@@ -926,23 +947,49 @@ pub enum ClientResponse {
         dropped_bytes: u64,
         terminal_status: Option<TaskStatus>,
     },
+    /// Answer to `ClientMessage::ListTasks` (P13-B, design 0131 D2, protocol 13). Appended last so
+    /// existing positional indices do not move.
+    TasksList {
+        tasks: Vec<TaskListEntry>,
+        next: Option<TaskListCursor>,
+    },
+    /// Answer to `ClientMessage::ListOwners` (P13-C, design 0131 D3, protocol 13). Appended last so
+    /// existing positional indices do not move.
+    OwnersList {
+        member_ids: Vec<String>,
+        you_are_owner: bool,
+    },
 }
 
 impl ClientResponse {
     /// Returns the response payload adapted for a peer speaking protocol `version`.
     ///
-    /// Protocol 12 (`v0.5.0`/`v0.5.1`, design 0123, CACHE-1 design 0100, AX-3 design 0109)
-    /// introduced `TaskResult::cached` and live output streaming (`TaskOutputChunk`,
-    /// `TaskOutputEnd`). Protocol 13 (design 0131 D1) adds new variants at the end of enums without
-    /// changing any existing message or struct, so `version >= PROTOCOL_VERSION_LIVE_OUTPUT_SINCE`
-    /// (`>= 12`, including `v0.5.1` peers inside the `12..=13` window) keeps `cached` and live
-    /// output streaming intact.
+    /// Protocol 13 (design 0131 D1) adds new variants (`TasksList`, `OwnersList`) at the end of
+    /// enums without changing any existing message or struct: for `version < 13`, protocol-13-only
+    /// responses degrade to an explicit error so a v12 (`v0.5.1`) peer never receives a variant it
+    /// cannot decode, while keeping protocol-12 features (`TaskResult::cached`, `TaskOutputChunk`,
+    /// `TaskOutputEnd`) intact for `version >= PROTOCOL_VERSION_LIVE_OUTPUT_SINCE` (`>= 12`).
     ///
     /// For `version < PROTOCOL_VERSION_LIVE_OUTPUT_SINCE` (`< 12`), live output streaming degrades
     /// to an explicit protocol-12 error and `TaskCompleted` folds `cached = false`. For
     /// `version < PROTOCOL_VERSION_CANCELLED_TASKS_SINCE` (`< 11`), `ClusterStatus` also folds
     /// `cancelled_tasks` into `failed_tasks`.
     pub fn for_peer(&self, version: u32) -> Self {
+        if version < PROTOCOL_VERSION_TASKS_AND_OWNERS_SINCE {
+            match self {
+                Self::TasksList { .. } => {
+                    return Self::Error {
+                        message: "Listing tasks requires protocol 13 or newer".to_string(),
+                    };
+                }
+                Self::OwnersList { .. } => {
+                    return Self::Error {
+                        message: "Listing owners requires protocol 13 or newer".to_string(),
+                    };
+                }
+                _ => {}
+            }
+        }
         if version >= PROTOCOL_VERSION_LIVE_OUTPUT_SINCE {
             return self.clone();
         }
