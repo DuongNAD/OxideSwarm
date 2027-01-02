@@ -602,8 +602,12 @@ async fn p13f_live_binary_non_empty_target_returns_abort_reason_not_timeout() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("--replace") || stderr.contains("already exists"),
-        "owner must see the target's real refusal reason via DataMessage::Abort, got stderr={stderr}"
+        stderr.contains("the folder for the master on this machine is not empty:"),
+        "owner must see the actionable target refusal reason via DataMessage::Abort, got stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("--replace"),
+        "remote refusal shown to owner must never suggest --replace: stderr={stderr}"
     );
     assert!(
         !stderr.to_lowercase().contains("timed out"),

@@ -348,8 +348,16 @@ fn prepare_remote_taker_preflight(
     local_data_ip: IpAddr,
     next_epoch: u64,
 ) -> GridResult<(NodeKeypair, TakerHello, PathBuf)> {
-    check_taker_target_state_dir(&opts.state_dir, opts.replace)?;
-    check_taker_config_state_dir(opts.config_path.as_deref(), &opts.state_dir, opts.replace)?;
+    check_taker_target_state_dir_inner(&opts.state_dir, opts.replace, true)?;
+    if check_taker_config_state_dir(opts.config_path.as_deref(), &opts.state_dir, opts.replace)
+        .is_err()
+    {
+        return Err(GridError::Config(format!(
+            "the config file on this machine points [master].state_dir to another folder; \
+             update or clear [master].state_dir there before moving ({})",
+            opts.state_dir.display()
+        )));
+    }
     let node_key = load_or_create_taker_node_key(opts.node_key_path.as_deref())?;
     let advertised = if let Some(ref explicit) = opts.advertise_addr {
         validate_target_addr(explicit).map_err(|e| GridError::Config(e.to_string()))?;
@@ -817,6 +825,14 @@ pub(crate) fn list_sibling_incoming_dirs(state_dir: &Path) -> GridResult<Vec<(Pa
 }
 
 fn check_taker_target_state_dir(state_dir: &Path, replace: bool) -> GridResult<()> {
+    check_taker_target_state_dir_inner(state_dir, replace, false)
+}
+
+fn check_taker_target_state_dir_inner(
+    state_dir: &Path,
+    replace: bool,
+    remote_mode: bool,
+) -> GridResult<()> {
     rusty_grid_core::private_file::ensure_volume_keeps_permissions(state_dir, "state directory")
         .map_err(GridError::Config)?;
     if !state_dir.exists() {
@@ -838,17 +854,35 @@ fn check_taker_target_state_dir(state_dir: &Path, replace: bool) -> GridResult<(
     ]
     .iter()
     .any(|name| state_dir.join(name).exists());
-    if has_master_state && !replace {
-        return Err(GridError::Config(format!(
-            "state directory {} already belongs to another master; pass --replace to rename the old directory aside (it is never deleted)",
-            state_dir.display()
-        )));
-    }
     let has_any_entry = fs::read_dir(state_dir)
         .map_err(GridError::Io)?
         .next()
         .is_some();
-    if has_any_entry && !replace {
+    if !replace && (has_master_state || has_any_entry) {
+        if remote_mode {
+            // Design 0131 D6a rule 4: a refusal shown on an owner device names what to do at
+            // the target machine, never a CLI flag (`--replace`) the caller did not type.
+            let is_moved = state_dir
+                .join(rusty_grid_core::handover::HANDOVER_STATE_FILE)
+                .is_file()
+                && HandoverState::load(state_dir).is_ok_and(|s| s.role == HandoverRole::Moved);
+            if is_moved {
+                return Err(GridError::Config(
+                    "this machine still holds the state of an earlier move; run `oxideswarm handover retire` there"
+                        .to_string(),
+                ));
+            }
+            return Err(GridError::Config(format!(
+                "the folder for the master on this machine is not empty: {}",
+                state_dir.display()
+            )));
+        }
+        if has_master_state {
+            return Err(GridError::Config(format!(
+                "state directory {} already belongs to another master; pass --replace to rename the old directory aside (it is never deleted)",
+                state_dir.display()
+            )));
+        }
         return Err(GridError::Config(format!(
             "target state directory {} is not empty; pass --replace to rename it aside (it is never deleted)",
             state_dir.display()
