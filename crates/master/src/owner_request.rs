@@ -491,7 +491,7 @@ impl crate::server::MemberStore {
                     request_id: req.request_id,
                     ok: true,
                     member_id: Some(entry.id),
-                    name: Some(entry.name),
+                    name: (!entry.name.is_empty()).then_some(entry.name),
                     message: None,
                     owner_keys: self.owner_keys(),
                 }

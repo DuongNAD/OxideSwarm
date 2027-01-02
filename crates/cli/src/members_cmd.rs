@@ -26,7 +26,7 @@ use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 use crate::config::{resolve_string, ConfigFile, SecretSection, CLIENT_MASTER_ENV_VARS};
 use crate::connect::{
     connect_master, is_p2p_ticket, normalize_master_addr, report_master_failure,
-    with_client_relay_url, DEFAULT_MASTER_ADDR,
+    with_client_prefer_local_v3, with_client_relay_url, DEFAULT_MASTER_ADDR,
 };
 use crate::secret_cmd::{client_secret, peer_insecure, SecretOpts};
 
@@ -571,10 +571,22 @@ pub async fn run_invite(
         }
     };
 
-    with_client_relay_url(relay_url, async move {
-        run_invite_inner(args, config_file, secret_opts).await
-    })
+    with_client_prefer_local_v3(
+        true,
+        with_client_relay_url(relay_url, async move {
+            run_invite_inner(args, config_file, secret_opts).await
+        }),
+    )
     .await
+}
+
+fn client_has_credential(has_cluster_secret: bool) -> bool {
+    has_cluster_secret
+        || crate::connect::active_client_v3_auth()
+            .ok()
+            .flatten()
+            .is_some()
+        || crate::connect::active_client_local_v3_fallback().is_some()
 }
 
 async fn run_invite_inner(
@@ -594,11 +606,7 @@ async fn run_invite_inner(
         Ok(secret) => secret,
         Err(code) => return code,
     };
-    let had_credential = cluster_secret.is_some()
-        || crate::connect::active_client_v3_auth()
-            .ok()
-            .flatten()
-            .is_some();
+    let had_credential = client_has_credential(cluster_secret.is_some());
 
     if args.code {
         return crate::pair::run_invite_code(args, config_file, secret_opts).await;
@@ -1029,6 +1037,12 @@ pub struct MembersOwnerArgs {
 
     #[arg(
         long,
+        help = "Update members.json directly on disk when the master is stopped (never use while a master is running)"
+    )]
+    pub offline: bool,
+
+    #[arg(
+        long,
         value_name = "DIR",
         help = "Master state directory holding members.json (default: RUSTY_GRID_STATE_DIR, [master].state_dir, or ~/.oxideswarm)"
     )]
@@ -1078,9 +1092,12 @@ pub async fn run_members(
         }
     };
 
-    with_client_relay_url(relay_url, async move {
-        run_members_inner(args, config_file, secret_opts).await
-    })
+    with_client_prefer_local_v3(
+        true,
+        with_client_relay_url(relay_url, async move {
+            run_members_inner(args, config_file, secret_opts).await
+        }),
+    )
     .await
 }
 
@@ -1127,11 +1144,7 @@ async fn run_members_inner(
         Ok(secret) => secret,
         Err(code) => return code,
     };
-    let had_credential = cluster_secret.is_some()
-        || crate::connect::active_client_v3_auth()
-            .ok()
-            .flatten()
-            .is_some();
+    let had_credential = client_has_credential(cluster_secret.is_some());
 
     let mut transport = match connect_master(&connect_addr, cluster_secret.as_ref()).await {
         Ok(t) => t,
@@ -1407,6 +1420,7 @@ pub(crate) async fn apply_owner_request_local(
     state_dir: &std::path::Path,
     action: rusty_grid_master::owner_request::OwnerAction,
     target: &str,
+    offline: bool,
     wait_timeout: std::time::Duration,
 ) -> GridResult<rusty_grid_master::owner_request::OwnerRequestOutcome> {
     use rusty_grid_master::owner_request::{
@@ -1424,6 +1438,22 @@ pub(crate) async fn apply_owner_request_local(
     }
 
     let request_id = uuid::Uuid::new_v4().to_string();
+    if offline {
+        let store = MemberStore::load_file(&members_path)?;
+        let entry = match action {
+            OwnerAction::Set => store.set_owner(target)?,
+            OwnerAction::Clear => store.clear_owner(target)?,
+        };
+        return Ok(OwnerRequestOutcome {
+            request_id,
+            ok: true,
+            member_id: Some(entry.id),
+            name: (!entry.name.is_empty()).then_some(entry.name),
+            message: None,
+            owner_keys: store.owner_keys(),
+        });
+    }
+
     clear_stale_owner_result(state_dir)?;
     write_owner_request(
         state_dir,
@@ -1461,20 +1491,9 @@ pub(crate) async fn apply_owner_request_local(
         ));
     }
 
-    // No running master picked up `owner.request`; update `members.json` directly on disk.
-    let store = MemberStore::load_file(&members_path)?;
-    let entry = match action {
-        OwnerAction::Set => store.set_owner(target)?,
-        OwnerAction::Clear => store.clear_owner(target)?,
-    };
-    Ok(OwnerRequestOutcome {
-        request_id,
-        ok: true,
-        member_id: Some(entry.id),
-        name: Some(entry.name),
-        message: None,
-        owner_keys: store.owner_keys(),
-    })
+    Err(GridError::Config(
+        "no running master answered; if it is stopped, repeat with --offline".into(),
+    ))
 }
 
 fn render_owner_list(store: &rusty_grid_master::server::MemberStore, json: bool) {
@@ -1567,7 +1586,7 @@ async fn run_members_owner(args: MembersOwnerArgs, config_file: Option<&ConfigFi
         OwnerAction::Set
     };
     let wait_timeout = std::time::Duration::from_millis(2_500);
-    match apply_owner_request_local(&state_dir, action, &target, wait_timeout).await {
+    match apply_owner_request_local(&state_dir, action, &target, args.offline, wait_timeout).await {
         Ok(outcome) if outcome.ok => {
             let member_id = outcome.member_id.unwrap_or_default();
             let safe_name = sanitize_terminal_text(outcome.name.as_deref().unwrap_or(""));
@@ -1577,12 +1596,18 @@ async fn run_members_owner(args: MembersOwnerArgs, config_file: Option<&ConfigFi
                     serde_json::json!({
                         "action": action,
                         "member_id": member_id,
-                        "name": safe_name,
+                        "name": (!safe_name.is_empty()).then_some(&safe_name),
                         "owner_keys": outcome.owner_keys,
                     })
                 );
             } else if args.clear {
-                println!("Cleared owner mark from {safe_name} ({member_id})");
+                if safe_name.is_empty() {
+                    println!("Cleared owner mark from {member_id}");
+                } else {
+                    println!("Cleared owner mark from {safe_name} ({member_id})");
+                }
+            } else if safe_name.is_empty() {
+                println!("Marked {member_id} as an owner device");
             } else {
                 println!("Marked {safe_name} ({member_id}) as an owner device");
             }
@@ -2089,6 +2114,7 @@ mod tests {
             MembersAction::Owner(MembersOwnerArgs {
                 target: None,
                 clear: false,
+                offline: false,
                 ..
             })
         ));
@@ -2105,6 +2131,7 @@ mod tests {
             MembersAction::Owner(a) => {
                 assert_eq!(a.target.as_deref(), Some("phone"));
                 assert!(!a.clear);
+                assert!(!a.offline);
                 assert_eq!(
                     a.state_dir.as_deref(),
                     Some(std::path::Path::new("/tmp/ox"))
@@ -2114,11 +2141,13 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
         let clear =
-            MembersCliArgs::try_parse_from(["members", "owner", "--clear", "phone"]).unwrap();
+            MembersCliArgs::try_parse_from(["members", "owner", "--clear", "--offline", "phone"])
+                .unwrap();
         match clear.action {
             MembersAction::Owner(a) => {
                 assert_eq!(a.target.as_deref(), Some("phone"));
                 assert!(a.clear);
+                assert!(a.offline);
             }
             other => panic!("unexpected action: {other:?}"),
         }
@@ -2168,6 +2197,7 @@ mod tests {
             dir.path(),
             OwnerAction::Set,
             "phone",
+            false,
             Duration::from_secs(2),
         )
         .await
@@ -2176,13 +2206,34 @@ mod tests {
         assert_eq!(master.members().owner_keys(), vec![*phone_kp.public_key()]);
         assert!(!dir.path().join("owner.request").exists());
 
-        // 2. Stopped/offline master: CLI reclaims `owner.request` and updates `members.json` directly.
+        // 2. Stopped master without `--offline`: reclaims `owner.request`, fails with `--offline`
+        //    guidance, and leaves `members.json` untouched so a busy live master cannot lose edits.
         let _ = master.shutdown();
         tokio::time::sleep(Duration::from_millis(80)).await;
+        let err = apply_owner_request_local(
+            dir.path(),
+            OwnerAction::Clear,
+            "phone",
+            false,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("no running master answered; if it is stopped, repeat with --offline"),
+            "unexpected offline-required error: {err}"
+        );
+        assert!(!dir.path().join("owner.request").exists());
+        let still_marked = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+        assert_eq!(still_marked.owner_keys(), vec![*phone_kp.public_key()]);
+
+        // 3. Stopped master with `--offline`: updates `members.json` directly on disk.
         let clear_outcome = apply_owner_request_local(
             dir.path(),
             OwnerAction::Clear,
             "phone",
+            true,
             Duration::from_millis(150),
         )
         .await

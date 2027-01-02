@@ -1196,6 +1196,18 @@ impl MemberStore {
                     );
                     continue;
                 }
+                if !guard
+                    .state
+                    .by_pubkey
+                    .get(&pk)
+                    .is_some_and(MemberEntry::has_admin_role)
+                {
+                    tracing::warn!(
+                        member_id = %pk.member_id(),
+                        "Dropped owner_keys entry without an enrolled admin member while loading members.json"
+                    );
+                    continue;
+                }
                 if !deduped_owners.contains(&pk) {
                     deduped_owners.push(pk);
                 }
@@ -1342,12 +1354,21 @@ impl MemberStore {
         )
     }
 
-    /// Clears the owner-device mark from an enrolled member (design 0130 D2). Must only be
-    /// invoked locally at the machine of the master.
+    #[cfg(test)]
+    pub(crate) fn insert_raw_owner_key_for_test(&self, pubkey: PublicKey) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.state.owner_keys.contains(&pubkey) {
+            guard.state.owner_keys.push(pubkey);
+        }
+    }
+
+    /// Clears the owner-device mark from an enrolled member, or by member ID / prefix / public
+    /// key hex for an orphaned owner mark that has no enrolled member (design 0130 D2). Must only
+    /// be invoked locally at the machine of the master.
     pub fn clear_owner(&self, target: &str) -> GridResult<MemberEntry> {
         self.run_admin_mutation(
             |guard| {
-                let id = resolve_id_prefix_or_name(
+                let resolved_member = resolve_id_prefix_or_name(
                     target,
                     guard
                         .state
@@ -1355,20 +1376,65 @@ impl MemberStore {
                         .values()
                         .map(|m| (m.id.as_str(), m.name.as_str())),
                     "member",
-                )?;
-                let (pubkey, entry) = guard
-                    .state
-                    .by_pubkey
-                    .iter()
-                    .find(|(_, m)| m.id == id)
-                    .map(|(k, m)| (*k, m.clone()))
-                    .ok_or_else(|| GridError::Config(format!("no member '{target}'")))?;
-                if !guard.state.owner_keys.contains(&pubkey) {
-                    return Err(GridError::Config(format!(
-                        "member '{}' ({}) is not marked as an owner device",
-                        entry.name, entry.id
-                    )));
-                }
+                );
+                let (pubkey, entry) = match resolved_member {
+                    Ok(id) => {
+                        let (pk, entry) = guard
+                            .state
+                            .by_pubkey
+                            .iter()
+                            .find(|(_, m)| m.id == id)
+                            .map(|(k, m)| (*k, m.clone()))
+                            .ok_or_else(|| GridError::Config(format!("no member '{target}'")))?;
+                        if !guard.state.owner_keys.contains(&pk) {
+                            return Err(GridError::Config(format!(
+                                "member '{}' ({}) is not marked as an owner device",
+                                entry.name, entry.id
+                            )));
+                        }
+                        (pk, entry)
+                    }
+                    Err(member_err) => {
+                        let trimmed = target.trim();
+                        let orphan_keys: Vec<(String, PublicKey)> = guard
+                            .state
+                            .owner_keys
+                            .iter()
+                            .filter(|pk| !guard.state.by_pubkey.contains_key(*pk))
+                            .map(|pk| (pk.member_id(), *pk))
+                            .collect();
+                        if orphan_keys.is_empty() {
+                            return Err(member_err);
+                        }
+                        let matched_pk = orphan_keys
+                            .iter()
+                            .find(|(_, pk)| pk.to_hex().eq_ignore_ascii_case(trimmed))
+                            .map(|(_, pk)| *pk)
+                            .or_else(|| {
+                                let id = resolve_id_or_prefix(
+                                    trimmed,
+                                    orphan_keys.iter().map(|(id, _)| id.as_str()),
+                                    "owner mark",
+                                )
+                                .ok()?;
+                                orphan_keys
+                                    .iter()
+                                    .find(|(oid, _)| *oid == id)
+                                    .map(|(_, pk)| *pk)
+                            })
+                            .ok_or(member_err)?;
+                        let synthetic = MemberEntry {
+                            id: matched_pk.member_id(),
+                            name: String::new(),
+                            public_key: matched_pk,
+                            roles: Vec::new(),
+                            enrolled_at: None,
+                            last_seen: None,
+                            via_invite: None,
+                        };
+                        (matched_pk, synthetic)
+                    }
+                };
                 let mut staged = guard.state.clone();
                 staged.owner_keys.retain(|k| *k != pubkey);
                 Ok(AdminMutationPlan::Persist {
@@ -2219,7 +2285,11 @@ impl MemberStore {
                     match rebuilt {
                         Some(prev) => {
                             let has_worker = prev.has_worker_role();
+                            let has_admin = prev.has_admin_role();
                             guard.state.by_pubkey.insert(rollback.public_key, prev);
+                            if !has_admin {
+                                guard.state.owner_keys.retain(|k| *k != rollback.public_key);
+                            }
                             if !has_worker {
                                 guard.state.worker_owners.retain(|wid, owner| {
                                     if *owner == rollback.member_id {
@@ -2236,6 +2306,7 @@ impl MemberStore {
                         }
                         None => {
                             guard.state.by_pubkey.remove(&rollback.public_key);
+                            guard.state.owner_keys.retain(|k| *k != rollback.public_key);
                             guard.state.worker_owners.retain(|wid, owner| {
                                 if *owner == rollback.member_id {
                                     released.push(*wid);
@@ -6877,5 +6948,199 @@ mod v11_security_error_path_tests {
         assert!(outcome.ok);
         assert!(outcome.owner_keys.is_empty());
         assert!(reloaded.owner_keys().is_empty());
+    }
+
+    #[test]
+    fn ct1_orphan_owner_mark_dropped_on_rollback_and_load_and_clearable_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+        let host_kp = NodeKeypair::generate().unwrap();
+        store
+            .ensure_local_host_admin(*host_kp.public_key(), "local-host", true)
+            .unwrap();
+
+        // 1. Mark an unconfirmed new admin as owner, then roll back when joiner declines:
+        //    the member disappears AND its key is dropped from `owner_keys`.
+        let unconfirmed_kp = NodeKeypair::generate().unwrap();
+        let inv1 = store
+            .create_invite(
+                vec![MemberRole::Admin],
+                1,
+                3600,
+                true,
+                AdminCaller::LocalHost,
+            )
+            .unwrap();
+        let h1 = [0x51u8; KEY_LEN];
+        let p1 = compute_enroll_proof(&inv1.invite_secret.0, &h1);
+        let (pid1, mut rx1) = match store
+            .handle_enroll_request(
+                *unconfirmed_kp.public_key(),
+                &h1,
+                "1111-2222-3333-4444",
+                "127.0.0.1:46001",
+                &inv1.invite_id,
+                &p1,
+                "unconfirmed-phone".into(),
+                "linux".into(),
+                "x86_64".into(),
+            )
+            .unwrap()
+        {
+            EnrollOutcome::Pending {
+                pending_id,
+                decision_rx,
+            } => (pending_id, decision_rx),
+            _ => panic!("expected Pending"),
+        };
+        store
+            .approve_pending(
+                &pid1,
+                derive_pairing_code(&h1).as_str(),
+                AdminCaller::LocalHost,
+            )
+            .unwrap();
+        let rollback1 = match rx1.try_recv().unwrap() {
+            PendingDecision::Approved { rollback, .. } => *rollback,
+            other => panic!("expected Approved, got: {other:?}"),
+        };
+        store.set_owner("unconfirmed-phone").unwrap();
+        assert!(store.is_owner(unconfirmed_kp.public_key()));
+        store.rollback_approved_enrollment(rollback1).unwrap();
+        assert!(!store.contains(unconfirmed_kp.public_key()));
+        assert!(
+            !store.is_owner(unconfirmed_kp.public_key()),
+            "rollback removing an unconfirmed admin must drop its owner mark"
+        );
+        assert!(store.owner_keys().is_empty());
+
+        // 2. Role upgrade from worker -> worker+admin marked as owner, then rolled back:
+        //    reverts to worker-only AND drops the owner mark.
+        let worker_kp = NodeKeypair::generate().unwrap();
+        let w_inv = store
+            .create_invite(
+                vec![MemberRole::Worker],
+                1,
+                3600,
+                false,
+                AdminCaller::LocalHost,
+            )
+            .unwrap();
+        let hw = [0x52u8; KEY_LEN];
+        let pw = compute_enroll_proof(&w_inv.invite_secret.0, &hw);
+        store
+            .handle_enroll_request(
+                *worker_kp.public_key(),
+                &hw,
+                "1111-2222-3333-4444",
+                "127.0.0.1:46002",
+                &w_inv.invite_id,
+                &pw,
+                "upgraded-box".into(),
+                "linux".into(),
+                "x86_64".into(),
+            )
+            .unwrap();
+        let up_inv = store
+            .create_invite(
+                vec![MemberRole::Admin],
+                1,
+                3600,
+                true,
+                AdminCaller::LocalHost,
+            )
+            .unwrap();
+        let hu = [0x53u8; KEY_LEN];
+        let pu = compute_enroll_proof(&up_inv.invite_secret.0, &hu);
+        let (pidu, mut rxu) = match store
+            .handle_enroll_request(
+                *worker_kp.public_key(),
+                &hu,
+                "1111-2222-3333-4444",
+                "127.0.0.1:46003",
+                &up_inv.invite_id,
+                &pu,
+                "upgraded-box".into(),
+                "linux".into(),
+                "x86_64".into(),
+            )
+            .unwrap()
+        {
+            EnrollOutcome::Pending {
+                pending_id,
+                decision_rx,
+            } => (pending_id, decision_rx),
+            _ => panic!("expected Pending"),
+        };
+        store
+            .approve_pending(
+                &pidu,
+                derive_pairing_code(&hu).as_str(),
+                AdminCaller::LocalHost,
+            )
+            .unwrap();
+        let rollback_up = match rxu.try_recv().unwrap() {
+            PendingDecision::Approved { rollback, .. } => *rollback,
+            other => panic!("expected Approved, got: {other:?}"),
+        };
+        store.set_owner("upgraded-box").unwrap();
+        assert!(store.is_owner(worker_kp.public_key()));
+        store.rollback_approved_enrollment(rollback_up).unwrap();
+        assert!(store.contains(worker_kp.public_key()));
+        assert!(!store.get(worker_kp.public_key()).unwrap().has_admin_role());
+        assert!(
+            !store.is_owner(worker_kp.public_key()),
+            "rollback stripping admin role must also drop owner mark"
+        );
+
+        // 3. Loading a members.json that holds an orphaned owner key or a non-admin owner key
+        //    drops both on load while keeping valid admin owners.
+        let valid_owner_kp = NodeKeypair::generate().unwrap();
+        let orphan_kp = NodeKeypair::generate().unwrap();
+        let json = format!(
+            r#"{{
+                "version": 1,
+                "members": [
+                    {{
+                        "id": "{}",
+                        "name": "valid-phone",
+                        "public_key": "{}",
+                        "roles": ["admin"]
+                    }},
+                    {{
+                        "id": "{}",
+                        "name": "worker-only",
+                        "public_key": "{}",
+                        "roles": ["worker"]
+                    }}
+                ],
+                "owner_keys": ["{}", "{}", "{}"]
+            }}"#,
+            valid_owner_kp.member_id(),
+            valid_owner_kp.public_key().to_hex(),
+            worker_kp.member_id(),
+            worker_kp.public_key().to_hex(),
+            valid_owner_kp.public_key().to_hex(),
+            worker_kp.public_key().to_hex(),
+            orphan_kp.public_key().to_hex(),
+        );
+        let loaded = MemberStore::from_json_str(&json, Path::new("members.json")).unwrap();
+        assert_eq!(loaded.owner_keys(), vec![*valid_owner_kp.public_key()]);
+
+        // 4. `clear_owner` can clear an orphaned owner mark by its member ID (or unique prefix)
+        //    even when no member entry exists for that key.
+        let orphan2 = NodeKeypair::generate().unwrap();
+        store.insert_raw_owner_key_for_test(*orphan2.public_key());
+        assert!(store.is_owner(orphan2.public_key()));
+        let cleared = store.clear_owner(&orphan2.member_id()[..8]).unwrap();
+        assert_eq!(cleared.id, orphan2.member_id());
+        assert!(cleared.name.is_empty());
+        assert!(!store.is_owner(orphan2.public_key()));
+        assert!(store.owner_keys().is_empty());
     }
 }
