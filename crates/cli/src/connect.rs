@@ -485,6 +485,7 @@ mod tests {
 
     #[tokio::test]
     async fn bug181_connect_master_revoked_v3_under_auth_members_reports_membership_not_secret() {
+        use rusty_grid_core::noise_auth::NodeKeypair;
         use rusty_grid_master::server::{AuthMode, MasterServer, MemberStore, ServerConfig};
 
         let _env_guard = crate::test_env_lock::lock_read_async().await;
