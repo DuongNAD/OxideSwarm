@@ -91,6 +91,12 @@ jobs:
       - name: Rust source file size check (production part at most 3,000 lines, design 0080)
         if: matrix.os == 'ubuntu-latest'
         run: cargo run --locked -p rusty_grid_cli --bin ox-mode -- test size
+      - name: Rust function length check (at most 200 lines, design 0125 MAINT-3)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          git fetch --no-tags --depth=1 origin "+${{ (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.base_ref || 'master' }}:refs/remotes/ci/fn-len-base"
+          python3 tests/test_function_length.py
+          python3 scripts/check_function_length.py --base-ref refs/remotes/ci/fn-len-base
       - name: master compiles without default features (dashboard, p2p)
         if: matrix.os == 'ubuntu-latest'
         run: cargo check -p rusty_grid_master --no-default-features --locked
@@ -480,7 +486,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-audit
       # Fails on vulnerabilities; "unmaintained" notices (bincode 1.x, paste) are reported as warnings.
@@ -497,7 +503,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-deny@0.20.2
       - name: workspace
@@ -643,7 +649,7 @@ jobs:
         with:
           workspaces: fuzz
           cache-on-failure: true
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-fuzz
       - name: lock file is current

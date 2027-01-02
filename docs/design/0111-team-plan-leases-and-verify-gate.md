@@ -219,8 +219,10 @@ not:
      workspace scan that is uploaded, so it names the verified tree.
    - A client cancellation stops the run. Workspace names carry a short hash of the exact task id, so `T-1`
      and `t-1` never share a workspace.
-   - Open: `--timeout-secs` is both the per-task timeout and the whole-run deadline (`TODO(BUG-36)`, the
-     wait budget of PR 486). The hourly cap, the breaker and lease renewal are TEAM-4 / TEAM-2.
+   - `--timeout-secs` sets each verify cell's per-task timeout and `--wait-secs` (MCP `wait_secs`) bounds the
+     whole run (uploads included), defaulting to `placeable_cells * timeout_secs + 5` via
+     `resolve_run_wait_secs` (without an explicit `--wait-secs`, workspace uploads get at least `300` s of
+     their own). The hourly cap, the breaker and lease renewal are TEAM-4 / TEAM-2.
 
 ### D5 Circuit breaker (TEAM-4)
 

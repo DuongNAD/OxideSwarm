@@ -13,6 +13,7 @@ use rusty_grid_core::blob_transfer::download_blob;
 use rusty_grid_core::placement::{IsolationLevel, Placement, OPT_REPEATABLE_TAG, REQUIRE_PREFIX};
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
 use rusty_grid_core::task::{StagedFile, Task, TaskRequirements, TaskSpec, WorkspaceRef};
+use rusty_grid_core::WorkerCapabilities;
 
 use crate::blobs::{BlobConnection, PreparedInputs, UploadReport};
 use crate::cargo_build_once::{BuildOnceBackend, MAX_CARGO_BUILD_ONCE_MANIFEST_BYTES};
@@ -24,7 +25,8 @@ use crate::shard::{
     blob_matches_junit, check_build_once_path_collision, execute_build_once_with_blobs,
     execute_shards, filter_eligible_workers_for_build_once, junit,
     normalize_build_once_workers_with_mode, plan_build_once_groups_with_mode, scan_build_source,
-    spread_shards_swrr, upload_build_source, validate_shard_count, BuildOnceOutcome, JunitSummary,
+    spread_shards_swrr, upload_build_source, validate_shard_count, BuildOnceOutcome,
+    BuildSourceScan, JunitSummary, PlatformToolMap, ShardAssignment, ShardExecution,
     ShardProgressEvent, ShardReport, BUILD_ONCE_NEXTEST_JUNIT_REL, DEFAULT_BUILD_ONCE_TIMEOUT_SECS,
     DEFAULT_JUNIT_GLOB, DEFAULT_SHARD_TIMEOUT_SECS,
 };
@@ -281,12 +283,57 @@ fn parse_optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>,
     }
 }
 
-pub(super) async fn tool_shard(
-    state: &McpState,
-    args: &Value,
-    ctx: &mut ToolCallContext,
-) -> ToolCallResult {
-    let submit_started = Instant::now();
+struct ShardSpecConfig {
+    count: usize,
+    build_once: bool,
+    build_once_mode: BuildOnceBackend,
+    fail_fast: bool,
+    extra_args: Vec<String>,
+    spec: TaskSpec,
+    placement: Placement,
+}
+
+struct ShardRunConfig {
+    spec_cfg: ShardSpecConfig,
+    timeout_secs: u64,
+    explicit_wait_secs: Option<u64>,
+    repeatable: bool,
+    max_output_bytes: usize,
+    requirements: TaskRequirements,
+    cwd: PathBuf,
+    junit_out_path: Option<PathBuf>,
+    base_out_dir: Option<PathBuf>,
+    junit_patterns: Vec<OutputPattern>,
+    effective_output_globs: Vec<String>,
+    build_source_dir: Option<PathBuf>,
+    raw_file_specs: Vec<String>,
+    has_workspace: bool,
+}
+
+struct ShardUploadState {
+    total_upload: Option<UploadReport>,
+    build_source_scan: Option<BuildSourceScan>,
+    extra_inputs: PreparedInputs,
+    workspace_ref: Option<WorkspaceRef>,
+    explicit_deadline: Option<tokio::time::Instant>,
+}
+
+struct ShardBuildOnceState {
+    template_inputs: Vec<TaskInput>,
+    build_once_map: Option<std::collections::BTreeMap<(String, String), BuildOnceOutcome>>,
+    build_once_list: Vec<BuildOnceOutcome>,
+    nextest_config_staged: Option<StagedFile>,
+    run_deadline: Option<tokio::time::Instant>,
+}
+
+struct ShardAssignmentState {
+    target_addr: String,
+    workers: Vec<WorkerCapabilities>,
+    platform_tools: PlatformToolMap,
+    assignments: Vec<ShardAssignment>,
+}
+
+fn parse_shard_spec_and_placement(args: &Value) -> Result<ShardSpecConfig, ToolCallResult> {
     let count = match args
         .get("count")
         .and_then(Value::as_u64)
@@ -294,9 +341,13 @@ pub(super) async fn tool_shard(
     {
         Some(n) => match validate_shard_count(n) {
             Ok(valid) => valid,
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         },
-        None => return ToolCallResult::error("Property 'count' must be a positive integer"),
+        None => {
+            return Err(ToolCallResult::error(
+                "Property 'count' must be a positive integer",
+            ))
+        }
     };
 
     let build_once = args
@@ -306,13 +357,17 @@ pub(super) async fn tool_shard(
     let build_once_mode = match args.get("build_once_mode").and_then(Value::as_str) {
         Some(raw) => {
             if !build_once {
-                return ToolCallResult::error(
+                return Err(ToolCallResult::error(
                     "Property 'build_once_mode' requires 'build_once: true'",
-                );
+                ));
             }
             match BuildOnceBackend::parse(raw) {
                 Ok(mode) => mode,
-                Err(e) => return ToolCallResult::error(format!("Property 'build_once_mode': {e}")),
+                Err(e) => {
+                    return Err(ToolCallResult::error(format!(
+                        "Property 'build_once_mode': {e}"
+                    )))
+                }
             }
         }
         None => BuildOnceBackend::Auto,
@@ -330,12 +385,12 @@ pub(super) async fn tool_shard(
 
     let env_map = match parse_optional_string_map(args, "env") {
         Ok(map) => map,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
 
     let extra_args = match parse_optional_string_array(args, "args") {
         Ok(arr) => arr,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
 
     let spec = if build_once {
@@ -360,9 +415,9 @@ pub(super) async fn tool_shard(
             {
                 Some(c) => c.to_string(),
                 None => {
-                    return ToolCallResult::error(
+                    return Err(ToolCallResult::error(
                         "Shell shard task requires a non-empty 'script' or 'command' property",
-                    )
+                    ))
                 }
             },
         };
@@ -383,9 +438,9 @@ pub(super) async fn tool_shard(
         {
             Some(c) => c.to_string(),
             None => {
-                return ToolCallResult::error(
+                return Err(ToolCallResult::error(
                     "Command shard task requires a non-empty 'command' property",
-                )
+                ))
             }
         };
         let stdin = args
@@ -400,7 +455,7 @@ pub(super) async fn tool_shard(
         {
             Some(raw_cwd) => match crate::cli_app::normalize_workspace_cwd(raw_cwd) {
                 Ok(dir) => dir,
-                Err(e) => return ToolCallResult::error(e),
+                Err(e) => return Err(ToolCallResult::error(e)),
             },
             None => None,
         };
@@ -417,7 +472,7 @@ pub(super) async fn tool_shard(
     if let Some(level) = args.get("isolation").and_then(Value::as_str) {
         match IsolationLevel::parse_required(level) {
             Ok(parsed) => placement_tags.push(format!("{REQUIRE_PREFIX}iso={parsed}")),
-            Err(e) => return ToolCallResult::error(format!("Invalid isolation: {e}")),
+            Err(e) => return Err(ToolCallResult::error(format!("Invalid isolation: {e}"))),
         }
     }
     if let Some(os) = args.get("os").and_then(Value::as_str) {
@@ -431,23 +486,41 @@ pub(super) async fn tool_shard(
     }
     let req_tags = match parse_optional_string_array(args, "require_tags") {
         Ok(arr) => arr,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
     for t in req_tags {
         placement_tags.push(format!("{REQUIRE_PREFIX}tag={t}"));
     }
     let req_tools = match parse_optional_string_array(args, "tools") {
         Ok(arr) => arr,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
     for t in req_tools {
         placement_tags.push(format!("{REQUIRE_PREFIX}tool={t}"));
     }
     let placement = match Placement::from_task_tags(&placement_tags) {
         Ok(p) => p,
-        Err(e) => return ToolCallResult::error(format!("Invalid placement constraints: {e}")),
+        Err(e) => {
+            return Err(ToolCallResult::error(format!(
+                "Invalid placement constraints: {e}"
+            )))
+        }
     };
 
+    Ok(ShardSpecConfig {
+        count,
+        build_once,
+        build_once_mode,
+        fail_fast,
+        extra_args,
+        spec,
+        placement,
+    })
+}
+
+fn parse_shard_run_config(args: &Value) -> Result<ShardRunConfig, ToolCallResult> {
+    let spec_cfg = parse_shard_spec_and_placement(args)?;
+    let build_once = spec_cfg.build_once;
     let cores = args
         .get("cores")
         .and_then(Value::as_u64)
@@ -469,10 +542,7 @@ pub(super) async fn tool_shard(
         .unwrap_or(default_timeout)
         .max(1);
     let explicit_wait_secs = args.get("wait_secs").and_then(Value::as_u64);
-    let max_retries = match super::parse_optional_u32(args, "max_retries") {
-        Ok(v) => v,
-        Err(err) => return err,
-    };
+    let max_retries = super::parse_optional_u32(args, "max_retries")?;
     let repeatable = args
         .get("repeatable")
         .and_then(Value::as_bool)
@@ -495,47 +565,55 @@ pub(super) async fn tool_shard(
 
     let cwd = match std::env::current_dir() {
         Ok(dir) => dir,
-        Err(e) => return ToolCallResult::error(format!("cannot determine working directory: {e}")),
+        Err(e) => {
+            return Err(ToolCallResult::error(format!(
+                "cannot determine working directory: {e}"
+            )))
+        }
     };
 
     let junit_out_raw = match parse_optional_str(args, "junit_out") {
         Ok(v) => v,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
     let junit_out_path = match junit_out_raw {
         Some(raw) => match resolve_mcp_confined_junit_out(&cwd, raw) {
             Ok(p) => Some(p),
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         },
         None => None,
     };
 
     let out_dir_raw = match parse_optional_str(args, "output_dir") {
         Ok(v) => v,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
     let base_out_dir = match out_dir_raw {
         Some(raw) => match prepare_mcp_output_dir_in_dir(&cwd, raw) {
             Ok(dir) => Some(dir),
-            Err(e) => return ToolCallResult::error(format!("Output directory error: {e}")),
+            Err(e) => {
+                return Err(ToolCallResult::error(format!(
+                    "Output directory error: {e}"
+                )))
+            }
         },
         None => None,
     };
 
     let user_outputs = match parse_optional_string_array(args, "outputs") {
         Ok(arr) => arr,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
 
     let junit_glob_raw = match parse_optional_str(args, "junit_glob") {
         Ok(v) => v,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
     let junit_patterns: Vec<OutputPattern> = if junit_out_path.is_some() {
         if let Some(pat) = junit_glob_raw {
             match OutputPattern::parse(pat) {
                 Ok(p) => vec![p],
-                Err(e) => return ToolCallResult::error(format!("Invalid junit_glob: {e}")),
+                Err(e) => return Err(ToolCallResult::error(format!("Invalid junit_glob: {e}"))),
             }
         } else if build_once {
             vec![
@@ -560,13 +638,13 @@ pub(super) async fn tool_shard(
 
     let build_source_raw = match parse_optional_str(args, "build_source") {
         Ok(v) => v,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
     let build_source_dir = if build_once {
         let raw = build_source_raw.unwrap_or(".");
         match resolve_mcp_confined_dir(&cwd, raw, "build_source") {
             Ok(dir) => Some(dir),
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         }
     } else {
         None
@@ -574,28 +652,54 @@ pub(super) async fn tool_shard(
 
     let raw_file_specs = match parse_optional_string_array(args, "files") {
         Ok(arr) => arr,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
-
-    if ctx.is_cancelled() {
-        ctx.aborted_by_cancel = true;
-        return ToolCallResult::error("Shard submission cancelled by client");
-    }
 
     let has_workspace = args.get("workspace").is_some_and(|v| !v.is_null());
     let has_raw_files = !raw_file_specs.is_empty();
     if has_workspace && build_once {
-        return ToolCallResult::error(
+        return Err(ToolCallResult::error(
             "Property 'workspace' cannot be used together with 'build_once'",
-        );
+        ));
     }
     if has_workspace && has_raw_files {
-        return ToolCallResult::error("Property 'workspace' cannot be used together with 'files'");
+        return Err(ToolCallResult::error(
+            "Property 'workspace' cannot be used together with 'files'",
+        ));
     }
+    Ok(ShardRunConfig {
+        spec_cfg,
+        timeout_secs,
+        explicit_wait_secs,
+        repeatable,
+        max_output_bytes,
+        requirements,
+        cwd,
+        junit_out_path,
+        base_out_dir,
+        junit_patterns,
+        effective_output_globs,
+        build_source_dir,
+        raw_file_specs,
+        has_workspace,
+    })
+}
 
+async fn list_and_assign_shards(
+    state: &McpState,
+    cfg: &ShardRunConfig,
+    ctx: &mut ToolCallContext,
+) -> Result<ShardAssignmentState, ToolCallResult> {
+    let count = cfg.spec_cfg.count;
+    let build_once = cfg.spec_cfg.build_once;
+    let build_once_mode = cfg.spec_cfg.build_once_mode;
+    let placement = &cfg.spec_cfg.placement;
+    let requirements = &cfg.requirements;
+    let timeout_secs = cfg.timeout_secs;
+    let has_workspace = cfg.has_workspace;
     let target_addr = match state.resolve_target_addr().await {
         Ok(addr) => addr,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
 
     let rpc_timeout =
@@ -606,25 +710,33 @@ pub(super) async fn tool_shard(
     {
         Ok(ClientResponse::WorkerList { workers }) => workers,
         Ok(ClientResponse::Error { message }) => {
-            return ToolCallResult::error(format!("Failed to list workers: {message}"))
+            return Err(ToolCallResult::error(format!(
+                "Failed to list workers: {message}"
+            )))
         }
         Ok(other) => {
-            return ToolCallResult::error(format!(
+            return Err(ToolCallResult::error(format!(
                 "Unexpected Master response to ListWorkers: {other:?}"
-            ))
+            )))
         }
-        Err(e) => return ToolCallResult::error(format!("Failed to list workers: {e}")),
+        Err(e) => {
+            return Err(ToolCallResult::error(format!(
+                "Failed to list workers: {e}"
+            )))
+        }
     };
 
     if ctx.is_cancelled() {
         ctx.aborted_by_cancel = true;
-        return ToolCallResult::error("Shard submission cancelled by client");
+        return Err(ToolCallResult::error(
+            "Shard submission cancelled by client",
+        ));
     }
 
     let eligible = match filter_eligible_workers_for_build_once(
         &workers,
-        &placement,
-        &requirements,
+        placement,
+        requirements,
         has_workspace,
         if build_once {
             Some(build_once_mode)
@@ -633,40 +745,64 @@ pub(super) async fn tool_shard(
         },
     ) {
         Ok(e) => e,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
 
     if has_workspace && eligible.len() > 1 {
-        return ToolCallResult::error(format!(
+        return Err(ToolCallResult::error(format!(
             "Property 'workspace' cannot shard across {} eligible workers because workspaces hold a single-worker lock; specify 'worker' or use 'files' / 'build_once'",
             eligible.len()
-        ));
+        )));
     }
 
     let (eligible_for_swrr, platform_tools) = if build_once {
         match normalize_build_once_workers_with_mode(eligible, build_once_mode) {
             Ok(pair) => pair,
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         }
     } else {
         (eligible, Default::default())
     };
 
-    let assignments = match spread_shards_swrr(count, &eligible_for_swrr, &placement) {
+    let assignments = match spread_shards_swrr(count, &eligible_for_swrr, placement) {
         Ok(a) => a,
-        Err(e) => return ToolCallResult::error(e),
+        Err(e) => return Err(ToolCallResult::error(e)),
     };
 
+    Ok(ShardAssignmentState {
+        target_addr,
+        workers,
+        platform_tools,
+        assignments,
+    })
+}
+
+async fn upload_shard_inputs(
+    state: &McpState,
+    args: &Value,
+    target_addr: &str,
+    cfg: &ShardRunConfig,
+    assignment_count: usize,
+    ctx: &mut ToolCallContext,
+) -> Result<ShardUploadState, ToolCallResult> {
+    let cwd = &cfg.cwd;
+    let raw_file_specs = &cfg.raw_file_specs;
+    let has_workspace = cfg.has_workspace;
+    let explicit_wait_secs = cfg.explicit_wait_secs;
+    let timeout_secs = cfg.timeout_secs;
+    let build_source_dir = &cfg.build_source_dir;
     let extra_inputs: PreparedInputs = if !raw_file_specs.is_empty() {
-        match scan_mcp_inputs_in_dir(&cwd, &raw_file_specs) {
+        match scan_mcp_inputs_in_dir(cwd, raw_file_specs) {
             Ok(p) => p,
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         }
     } else {
         PreparedInputs::default()
     };
     if has_workspace && !extra_inputs.inputs.is_empty() {
-        return ToolCallResult::error("Property 'workspace' cannot be used together with 'files'");
+        return Err(ToolCallResult::error(
+            "Property 'workspace' cannot be used together with 'files'",
+        ));
     }
 
     let ws_limits = state.workspace_limits;
@@ -676,7 +812,7 @@ pub(super) async fn tool_shard(
     let explicit_deadline =
         explicit_wait_secs.map(|secs| safe_deadline(Duration::from_secs(secs.max(1))));
     let upload_deadline = explicit_deadline.unwrap_or_else(|| {
-        let run = resolve_run_wait_secs(None, assignments.len(), timeout_secs);
+        let run = resolve_run_wait_secs(None, assignment_count, timeout_secs);
         safe_deadline(Duration::from_secs(run).max(BLOB_TRANSFER_TIMEOUT))
     });
     let mut total_upload: Option<UploadReport> = None;
@@ -684,18 +820,18 @@ pub(super) async fn tool_shard(
     if let Some(ref src_dir) = build_source_dir {
         let scan = match scan_build_source(src_dir, ws_limits) {
             Ok(s) => s,
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         };
         for file in scan.manifest.files() {
             if extra_inputs.inputs.iter().any(|i| i.path == file.path) {
-                return ToolCallResult::error(format!(
+                return Err(ToolCallResult::error(format!(
                     "files input '{}' collides with scanned build_source file '{}'",
                     file.path, file.path
-                ));
+                )));
             }
         }
         let conn = match connect_blob_bounded(
-            &target_addr,
+            target_addr,
             state.secret.as_ref(),
             upload_deadline,
             ctx,
@@ -704,7 +840,7 @@ pub(super) async fn tool_shard(
         .await
         {
             Ok(c) => c,
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         };
         let up_res = run_blob_io_bounded(
             upload_deadline,
@@ -716,14 +852,14 @@ pub(super) async fn tool_shard(
         close_blob_bounded(conn).await;
         match up_res {
             Ok(report) => total_upload = Some(report),
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         }
         build_source_scan = Some(scan);
     }
 
     if !extra_inputs.inputs.is_empty() {
         let conn = match connect_blob_bounded(
-            &target_addr,
+            target_addr,
             state.secret.as_ref(),
             upload_deadline,
             ctx,
@@ -732,7 +868,7 @@ pub(super) async fn tool_shard(
         .await
         {
             Ok(c) => c,
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         };
         let up_res = run_blob_io_bounded(
             upload_deadline,
@@ -753,7 +889,7 @@ pub(super) async fn tool_shard(
                     None => report,
                 });
             }
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         }
     }
 
@@ -770,12 +906,12 @@ pub(super) async fn tool_shard(
                 Some(v) => v.as_str(),
             };
             if let Some(sync_dir) = sync_dir_opt {
-                let scan = match scan_mcp_workspace_in_dir(&cwd, sync_dir, ws_limits) {
+                let scan = match scan_mcp_workspace_in_dir(cwd, sync_dir, ws_limits) {
                     Ok(s) => s,
-                    Err(e) => return ToolCallResult::error(e),
+                    Err(e) => return Err(ToolCallResult::error(e)),
                 };
                 let conn = match connect_blob_bounded(
-                    &target_addr,
+                    target_addr,
                     state.secret.as_ref(),
                     upload_deadline,
                     ctx,
@@ -784,7 +920,7 @@ pub(super) async fn tool_shard(
                 .await
                 {
                     Ok(c) => c,
-                    Err(e) => return ToolCallResult::error(e),
+                    Err(e) => return Err(ToolCallResult::error(e)),
                 };
                 let up_res = run_blob_io_bounded(
                     upload_deadline,
@@ -796,7 +932,7 @@ pub(super) async fn tool_shard(
                 close_blob_bounded(conn).await;
                 match up_res {
                     Ok(report) => total_upload = Some(report),
-                    Err(e) => return ToolCallResult::error(e),
+                    Err(e) => return Err(ToolCallResult::error(e)),
                 }
                 Some(WorkspaceRef::new(ws_name).with_tree(scan.manifest_id, scan.manifest_len))
             } else {
@@ -806,23 +942,48 @@ pub(super) async fn tool_shard(
         None => None,
     };
 
-    if ctx.is_cancelled() {
-        ctx.aborted_by_cancel = true;
-        return ToolCallResult::error("Shard submission cancelled by client");
-    }
+    Ok(ShardUploadState {
+        total_upload,
+        build_source_scan,
+        extra_inputs,
+        workspace_ref,
+        explicit_deadline,
+    })
+}
 
-    let addr_arc = Arc::new(target_addr.clone());
-    let secret_arc = Arc::new(state.secret.clone());
-    let connect = Arc::new(move || {
-        let addr = Arc::clone(&addr_arc);
-        let sec = Arc::clone(&secret_arc);
-        async move {
-            connect_master(&addr, sec.as_ref().as_ref())
-                .await
-                .map_err(|e| format!("Failed to connect to Master at {addr}: {e}"))
-        }
-    });
-
+async fn run_shard_build_once<C, Fut>(
+    state: &McpState,
+    args: &Value,
+    cfg: &ShardRunConfig,
+    assigned: &ShardAssignmentState,
+    upload: &ShardUploadState,
+    connect: Arc<C>,
+    ctx: &mut ToolCallContext,
+) -> Result<ShardBuildOnceState, ToolCallResult>
+where
+    C: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<
+            Output = Result<
+                rusty_grid_core::protocol::MessageTransport<rusty_grid_core::transport::GridStream>,
+                String,
+            >,
+        > + Send
+        + 'static,
+{
+    let count = cfg.spec_cfg.count;
+    let build_once_mode = cfg.spec_cfg.build_once_mode;
+    let extra_args = &cfg.spec_cfg.extra_args;
+    let placement = &cfg.spec_cfg.placement;
+    let requirements = &cfg.requirements;
+    let repeatable = cfg.repeatable;
+    let timeout_secs = cfg.timeout_secs;
+    let junit_out_path = &cfg.junit_out_path;
+    let assignments = &assigned.assignments;
+    let platform_tools = &assigned.platform_tools;
+    let workers = &assigned.workers;
+    let extra_inputs = &upload.extra_inputs;
+    let build_source_scan = &upload.build_source_scan;
+    let explicit_deadline = upload.explicit_deadline;
     let mut template_inputs = extra_inputs.inputs.clone();
     let mut build_once_map = None;
     let mut build_once_list: Vec<BuildOnceOutcome> = Vec::new();
@@ -833,8 +994,8 @@ pub(super) async fn tool_shard(
         let manifest_input = TaskInput::tree(SANDBOX_ROOT, scan.manifest_id, scan.manifest_len);
         let user_worker = args.get("worker").and_then(Value::as_str);
         let (groups, config_rel_opt) = match plan_build_once_groups_with_mode(
-            &assignments,
-            &platform_tools,
+            assignments,
+            platform_tools,
             user_worker,
             &scan.manifest,
             &extra_inputs.inputs,
@@ -842,13 +1003,13 @@ pub(super) async fn tool_shard(
             build_once_mode,
         ) {
             Ok(res) => res,
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         };
         if let Some(ref cfg_rel) = config_rel_opt {
             if let Err(e) =
                 check_build_once_path_collision(cfg_rel, &scan.manifest, &extra_inputs.inputs)
             {
-                return ToolCallResult::error(e);
+                return Err(ToolCallResult::error(e));
             }
             let cfg_toml =
                 format!("[profile.default.junit]\npath = \"{BUILD_ONCE_NEXTEST_JUNIT_REL}\"\n");
@@ -884,7 +1045,7 @@ pub(super) async fn tool_shard(
         let build_once_budget =
             shared_deadline.saturating_duration_since(tokio::time::Instant::now());
 
-        let dl_addr = Arc::new(target_addr.clone());
+        let dl_addr = Arc::new(assigned.target_addr.clone());
         let dl_secret = Arc::new(state.secret.clone());
         let dl_cancel = ctx.cancel_rx.clone();
         let download_blob_bytes = Arc::new(move |blob_id: BlobId, expected_size: u64| {
@@ -953,12 +1114,12 @@ pub(super) async fn tool_shard(
             &groups,
             &manifest_input,
             &extra_inputs.inputs,
-            &placement,
-            &requirements,
+            placement,
+            requirements,
             &env_for_build,
-            &extra_args,
+            extra_args,
             repeatable,
-            &workers,
+            workers,
             build_once_budget,
             Some(ctx.cancel_rx.clone()),
             Arc::clone(&connect),
@@ -967,78 +1128,34 @@ pub(super) async fn tool_shard(
         .await
         {
             Ok(map) => map,
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         };
         build_once_list = outcomes.values().cloned().collect();
         build_once_map = Some(outcomes);
         template_inputs.insert(0, manifest_input);
     }
 
-    ctx.send_progress(0, Some(count as u64), format!("Starting {count} shard(s)"));
+    Ok(ShardBuildOnceState {
+        template_inputs,
+        build_once_map,
+        build_once_list,
+        nextest_config_staged,
+        run_deadline,
+    })
+}
 
-    let mut template = Task::new(spec, requirements.clone())
-        .with_placement(&placement)
-        .with_inputs(template_inputs)
-        .with_output_globs(effective_output_globs);
-    if repeatable {
-        template.tags.push(OPT_REPEATABLE_TAG.to_string());
-    }
-    if let Some(ws) = workspace_ref {
-        template = template.with_workspace(ws);
-    }
-
-    let shard_wait_budget = match run_deadline {
-        Some(dl) => dl.saturating_duration_since(tokio::time::Instant::now()),
-        None => Duration::from_secs(resolve_run_wait_secs(
-            explicit_wait_secs,
-            assignments.len(),
-            timeout_secs,
-        )),
-    };
-    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<ShardProgressEvent>();
-    let exec_fut = execute_shards(
-        assignments,
-        &workers,
-        &template,
-        build_once_map.as_ref(),
-        nextest_config_staged.as_ref(),
-        &extra_args,
-        shard_wait_budget,
-        fail_fast,
-        Some(ctx.cancel_rx.clone()),
-        Some(prog_tx),
-        connect,
-    );
-
-    let progress_fut = async {
-        let mut completed = 0u64;
-        while let Some(ev) = prog_rx.recv().await {
-            match ev {
-                ShardProgressEvent::Submitted { task_id, .. } => {
-                    state.record_submitted(task_id, submit_started).await;
-                }
-                ShardProgressEvent::Finished {
-                    shard_index,
-                    status,
-                } => {
-                    completed += 1;
-                    ctx.send_progress(
-                        completed,
-                        Some(count as u64),
-                        format!("Shard {shard_index}/{count} -> {}", status.as_str()),
-                    );
-                }
-            }
-        }
-    };
-
-    let (mut executions, ()) = tokio::join!(exec_fut, progress_fut);
-
-    if ctx.is_cancelled() {
-        ctx.aborted_by_cancel = true;
-        return ToolCallResult::error("Shard submission cancelled by client");
-    }
-
+async fn download_shard_outputs_and_junit(
+    state: &McpState,
+    target_addr: &str,
+    cfg: &ShardRunConfig,
+    executions: &mut [ShardExecution],
+    ctx: &mut ToolCallContext,
+) -> Result<(bool, Vec<junit::ShardJunitInput>), ToolCallResult> {
+    let explicit_wait_secs = cfg.explicit_wait_secs;
+    let timeout_secs = cfg.timeout_secs;
+    let base_out_dir = &cfg.base_out_dir;
+    let junit_out_path = &cfg.junit_out_path;
+    let junit_patterns = &cfg.junit_patterns;
     let any_outputs = executions
         .iter()
         .any(|e| e.result.as_ref().is_some_and(|r| !r.outputs.is_empty()));
@@ -1048,7 +1165,7 @@ pub(super) async fn tool_shard(
         let run_wait = resolve_run_wait_secs(explicit_wait_secs, executions.len(), timeout_secs);
         let dl_deadline = safe_deadline(Duration::from_secs(run_wait).max(BLOB_TRANSFER_TIMEOUT));
         match connect_blob_bounded(
-            &target_addr,
+            target_addr,
             state.secret.as_ref(),
             dl_deadline,
             ctx,
@@ -1059,7 +1176,7 @@ pub(super) async fn tool_shard(
             Ok(conn) => {
                 let mut junit_downloaded_bytes = 0u64;
                 let mut aborted = false;
-                for exec in &mut executions {
+                for exec in executions.iter_mut() {
                     if ctx.is_cancelled() {
                         ctx.aborted_by_cancel = true;
                         aborted = true;
@@ -1104,7 +1221,7 @@ pub(super) async fn tool_shard(
                         let mut blobs = Vec::new();
                         let mut junit_dl_error: Option<String> = None;
                         for output in &result.outputs {
-                            if blob_matches_junit(&output.path, &junit_patterns) {
+                            if blob_matches_junit(&output.path, junit_patterns) {
                                 if let Err(budget_err) = junit::check_junit_blob_budget(
                                     output.size,
                                     &mut junit_downloaded_bytes,
@@ -1161,15 +1278,29 @@ pub(super) async fn tool_shard(
                 }
                 close_blob_bounded(conn).await;
                 if aborted {
-                    return ToolCallResult::error("Shard submission cancelled by client");
+                    return Err(ToolCallResult::error(
+                        "Shard submission cancelled by client",
+                    ));
                 }
             }
-            Err(e) => return ToolCallResult::error(e),
+            Err(e) => return Err(ToolCallResult::error(e)),
         }
     }
 
+    Ok((any_outputs, junit_inputs))
+}
+
+fn save_shard_artifacts_and_merge_junit(
+    cfg: &ShardRunConfig,
+    executions: &mut [ShardExecution],
+    any_outputs: bool,
+    mut junit_inputs: Vec<junit::ShardJunitInput>,
+) -> (Option<JunitSummary>, Option<String>) {
+    let base_out_dir = &cfg.base_out_dir;
+    let junit_out_path = &cfg.junit_out_path;
+    let junit_patterns = &cfg.junit_patterns;
     if junit_out_path.is_some() {
-        for exec in &executions {
+        for exec in executions.iter() {
             if let Some(ref r) = exec.result {
                 if !any_outputs {
                     junit_inputs.push(junit::ShardJunitInput {
@@ -1195,7 +1326,7 @@ pub(super) async fn tool_shard(
     }
 
     if let Some(ref out_dir) = base_out_dir {
-        for exec in &mut executions {
+        for exec in executions.iter_mut() {
             let Some(ref result) = exec.result else {
                 continue;
             };
@@ -1246,6 +1377,158 @@ pub(super) async fn tool_shard(
         (None, None)
     };
 
+    (junit_summary, junit_error)
+}
+
+pub(super) async fn tool_shard(
+    state: &McpState,
+    args: &Value,
+    ctx: &mut ToolCallContext,
+) -> ToolCallResult {
+    let submit_started = Instant::now();
+    let cfg = match parse_shard_run_config(args) {
+        Ok(c) => c,
+        Err(err) => return err,
+    };
+
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return ToolCallResult::error("Shard submission cancelled by client");
+    }
+
+    let assigned = match list_and_assign_shards(state, &cfg, ctx).await {
+        Ok(a) => a,
+        Err(err) => return err,
+    };
+    let upload = match upload_shard_inputs(
+        state,
+        args,
+        &assigned.target_addr,
+        &cfg,
+        assigned.assignments.len(),
+        ctx,
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(err) => return err,
+    };
+
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return ToolCallResult::error("Shard submission cancelled by client");
+    }
+
+    let addr_arc = Arc::new(assigned.target_addr.clone());
+    let secret_arc = Arc::new(state.secret.clone());
+    let connect = Arc::new(move || {
+        let addr = Arc::clone(&addr_arc);
+        let sec = Arc::clone(&secret_arc);
+        async move {
+            connect_master(&addr, sec.as_ref().as_ref())
+                .await
+                .map_err(|e| format!("Failed to connect to Master at {addr}: {e}"))
+        }
+    });
+
+    let build_once_state = match run_shard_build_once(
+        state,
+        args,
+        &cfg,
+        &assigned,
+        &upload,
+        Arc::clone(&connect),
+        ctx,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(err) => return err,
+    };
+
+    let count = cfg.spec_cfg.count;
+    ctx.send_progress(0, Some(count as u64), format!("Starting {count} shard(s)"));
+
+    let mut template = Task::new(cfg.spec_cfg.spec.clone(), cfg.requirements.clone())
+        .with_placement(&cfg.spec_cfg.placement)
+        .with_inputs(build_once_state.template_inputs)
+        .with_output_globs(cfg.effective_output_globs.clone());
+    if cfg.repeatable {
+        template.tags.push(OPT_REPEATABLE_TAG.to_string());
+    }
+    if let Some(ws) = upload.workspace_ref {
+        template = template.with_workspace(ws);
+    }
+
+    let shard_wait_budget = match build_once_state.run_deadline {
+        Some(dl) => dl.saturating_duration_since(tokio::time::Instant::now()),
+        None => Duration::from_secs(resolve_run_wait_secs(
+            cfg.explicit_wait_secs,
+            assigned.assignments.len(),
+            cfg.timeout_secs,
+        )),
+    };
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<ShardProgressEvent>();
+    let exec_fut = execute_shards(
+        assigned.assignments,
+        &assigned.workers,
+        &template,
+        build_once_state.build_once_map.as_ref(),
+        build_once_state.nextest_config_staged.as_ref(),
+        &cfg.spec_cfg.extra_args,
+        shard_wait_budget,
+        cfg.spec_cfg.fail_fast,
+        Some(ctx.cancel_rx.clone()),
+        Some(prog_tx),
+        connect,
+    );
+
+    let progress_fut = async {
+        let mut completed = 0u64;
+        while let Some(ev) = prog_rx.recv().await {
+            match ev {
+                ShardProgressEvent::Submitted { task_id, .. } => {
+                    state.record_submitted(task_id, submit_started).await;
+                }
+                ShardProgressEvent::Finished {
+                    shard_index,
+                    status,
+                } => {
+                    completed += 1;
+                    ctx.send_progress(
+                        completed,
+                        Some(count as u64),
+                        format!("Shard {shard_index}/{count} -> {}", status.as_str()),
+                    );
+                }
+            }
+        }
+    };
+
+    let (mut executions, ()) = tokio::join!(exec_fut, progress_fut);
+
+    if ctx.is_cancelled() {
+        ctx.aborted_by_cancel = true;
+        return ToolCallResult::error("Shard submission cancelled by client");
+    }
+
+    let (any_outputs, junit_inputs) = match download_shard_outputs_and_junit(
+        state,
+        &assigned.target_addr,
+        &cfg,
+        &mut executions,
+        ctx,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return err,
+    };
+
+    let (junit_summary, junit_error) =
+        save_shard_artifacts_and_merge_junit(&cfg, &mut executions, any_outputs, junit_inputs);
+
+    let max_output_bytes = cfg.max_output_bytes;
     let executed_count = executions
         .iter()
         .filter(|e| e.result.is_some())
@@ -1264,10 +1547,10 @@ pub(super) async fn tool_shard(
         executions,
         waited_ms,
         per_shard_max_bytes,
-        build_once_list,
+        build_once_state.build_once_list,
         junit_summary,
         junit_error,
-        total_upload,
+        upload.total_upload,
     );
 
     let is_error = report.any_failed();

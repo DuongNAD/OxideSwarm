@@ -1,0 +1,2 @@
+# Function-length guard (design 0125, MAINT-3).
+too-many-lines-threshold = 200
