@@ -282,6 +282,7 @@ Recounted on 2026-12-22 from the rows after a review of 69 open rows whose fixes
 Recounted on 2026-12-23 from the rows with `TEST-116` marked Implemented and the text of every Implemented item moved to the archive: 483 items, 351 Implemented, 25 Partial and 107 Planned; 8 open items are In and 124 are Out.
 Recounted on 2026-12-24 from the rows with `BENCH-4` marked Implemented (its records of 2026-12-24 hold every arm of design 0093 D3) and its text moved to the archive: 483 items, 352 Implemented, 25 Partial and 106 Planned; 8 open items are In and 123 are Out.
 Recounted on 2027-01-02 from the rows for Batch 2 (`win/batch-2-2027-01`: added `MAINT-3` Partial/Out plus `SCHED-6`, `TEST-137`, `BUG-179`, `TEST-138`, and `BUG-180` Implemented; updated `ADOPT-1` study kit note for `JU9`): 489 items, 357 Implemented, 26 Partial and 106 Planned; 8 open items are In and 124 are Out.
+Recounted on 2027-01-02 from the rows for Batch 3 (`win/batch-3-2027-01`: marked `AND-1` Implemented for `AN1`/`AN6`; added `HAND-1`, `HAND-2`, `HAND-3`, `HAND-4`, `CT-1`, `CT-2`, `NET-11`, `BUG-181`, `BUG-182`, `BUG-183`, `BUG-184`, `BUG-185`, and `TEST-139` Implemented; updated `MAINT-3` for `JU6` Windows-only allowlist support): 502 items, 371 Implemented, 26 Partial and 105 Planned; 8 open items are In and 123 are Out.
 "Pull requests" lists them by number, "(open)" marks one
 that is not merged yet, and "(design)" marks a design record that builds nothing.
 "Line" places an open item against the stop line of
@@ -469,7 +470,7 @@ says "dropped" and why; nobody should pick it up). An Implemented item has no va
 | MESH-3 | Attach the bridge to a running master | P2 | M | INT-4 |  | Implemented |  | 114, 132, (design 0104) |
 | MODE-1 | Make `ox-mode` report only what happened | P2 | M | INT-4 |  | Implemented |  | 92 |
 | BRIDGE-1 | Repair `agent_bridge.py diagnose` | P2 | S | SEC-4 |  | Implemented |  | 77 |
-| AND-1 | Make the Android app build | P1 | M | SEC-3 | Yes | Planned | Out |  |
+| AND-1 | Make the Android app build | P1 | M | SEC-3 | Yes | Implemented |  | AN1, AN6 |
 | AND-2 | Keep the master across restarts | P2 | M | AND-1 | Yes | Planned | Out |  |
 | AND-3 | Wire pre-sleep evacuation | P2 | M | AND-1 | Yes | Planned | Out |  |
 | AND-4 | Report real worker status | P2 | M | AND-1 | Yes | Planned | Out |  |
@@ -776,12 +777,25 @@ says "dropped" and why; nobody should pick it up). An Implemented item has no va
 | PWR-2 | Worker wake detection (`SystemTime` vs `Instant` jump > 2x heartbeat interval -> immediate reconnect, grace adjustment, `Register` log) | P1 | S |  |  | Implemented |  | 636, (design 0121) |
 | PWR-3 | OS pre-sleep notice (Windows/macOS/Linux suspend signal -> drain/checkpoint + `Disconnecting { reason: "system sleep" }` + resume reconnect, no wire change) | P1 | M |  |  | Implemented |  | 637, 644, (design 0121), Q116 |
 | PWR-4 | Keep awake while working (prevent idle sleep only while `active_tasks > 0` on mains power; off on battery; tray toggle default on) | P2 | S | PWR-3, TRAY-1 | Q115 (decided 2026-12-07) | Implemented |  | 645, 650, (design 0121), Q116 |
-| MAINT-3 | Cap function length with a shrinking allowlist | P2 | M | MAINT-2 |  | Partial | Out | 810, (design 0125), JM4/JD3/JW4/JU12 |
+| MAINT-3 | Cap function length with a shrinking allowlist | P2 | M | MAINT-2 |  | Partial | Out | 810, (design 0125), JM4/JD3/JW4/JU12/JU6 |
 | SCHED-6 | Shorter adoption hold after a closed worker connection (12 s) and 1 s resume dial pause | P1 | M |  |  | Implemented |  | (design 0126), JU1 |
 | TEST-137 | Guard CLI unit tests connecting to a master with `test_env_lock::lock_read_async()` | P2 | S |  |  | Implemented |  | JU13 |
 | BUG-179 | Decode UTF-8 `docs/BACKLOG.md` in `scripts/agent_bridge.py` `git_output()` on Windows | P2 | S |  |  | Implemented |  | JU13 |
 | TEST-138 | Bound post-exit stdout draining in `scripts/ci_heartbeat.py` when a leftover child holds the pipe | P2 | S |  |  | Implemented |  | JU13 |
 | BUG-180 | Print invoked program name (`oxideswarm` or `rusty-grid`) in `--version` and `--help` usage | P2 | S |  |  | Implemented |  | JU14 |
+| HAND-1 | Verify manual master state/identity move on release `0.5.1` before handover implementation | P1 | S | FEAT-1 |  | Implemented |  | (design 0127), HAND-1 |
+| HAND-2 | Planned master handover CLI (`oxideswarm handover give/take/status/cancel/retire`) | P1 | L | HAND-1, HAND-3 |  | Implemented |  | (design 0127), HAND-2 |
+| HAND-3 | Handover signpost (`handover.json`), epoch checks, and worker/client automatic following | P1 | M | HAND-1 |  | Implemented |  | (design 0127), HAND-3 |
+| HAND-4 | Handover E2E integration tests, `docs/guides/move-the-master.md`, and launcher notices | P1 | M | HAND-2, HAND-3 |  | Implemented |  | (design 0127), HAND-4 |
+| CT-1 | Local owner-device mark (`oxideswarm members owner`) and admin mutation protection | P1 | M | ENROLL-1 |  | Implemented |  | (design 0130), CT1 |
+| CT-2 | Shared `crates/control` client library and `oxidecontrol` JNI bridge with golden envelopes | P1 | M | CT-1, HAND-3 |  | Implemented |  | (design 0130), CT2 |
+| NET-11 | Prioritize tasks, cancels, checkpoints, and results ahead of blob chunks on TCP and QUIC | P1 | M |  |  | Implemented |  | (design 0132), NET-11 |
+| BUG-181 | Clear revoked-member error text and accurate `logs --follow` exit code | P2 | S | CT-1 |  | Implemented |  | (design 0130), BUG-181 |
+| BUG-182 | Cap finished-task output pins to half of blob store `max_bytes` so new uploads are not evicted | P1 | M |  |  | Implemented |  | (design 0006), BUG-182 |
+| BUG-183 | Clamp master action cache capacity at startup to at most one quarter of `--blob-store-mb` | P1 | S | BUG-182 |  | Implemented |  | BUG-183 |
+| BUG-184 | Persist `[master].state_dir` and concrete `[master].listen` on handover and clarify step-5 firewall text | P1 | M | HAND-2, HAND-3 |  | Implemented |  | BUG-184 |
+| BUG-185 | Share `std::io::stdin()` buffer for piped `join --confirm-on-stdin` on Unix instead of `libc::dup(0)` | P1 | S | ENROLL-1 |  | Implemented |  | BUG-185 |
+| TEST-139 | Record per-probe `task_id`, `worker`, and `tries` in endurance harness and keep masked master logs on failure | P2 | S |  |  | Implemented |  | TEST-139 |
 
 ## Phase 0: integrate open work
 
@@ -3238,3 +3252,4 @@ Add one dated line per finished item, newest last.
 - 2026-12-23: Release 0.5.1 prepared (no wire change: protocol 12, window `11..=12`, store format 6, mixes freely with `0.5.0`): the bug fixes merged since `v0.5.0`, including the 27 items of the entry above, the USB kit update fixes and shorter guides. Pull request 748 (`sysinfo` 0.40) is left for the release after.
 - 2026-12-23: `TEST-116` marked Implemented. Status notes added for `ENROLL-1`, `USB-1`, `LV-5`, `LV-14` and `ADOPT-4`; none of these five changes status. The text of 40 Implemented items that was still here moved to [BACKLOG-ARCHIVE.md](BACKLOG-ARCHIVE.md), word for word, and the Index now lists the open items inside the stop line first.
 - 2027-01-02: Batch 2 (`win/batch-2-2027-01`, `JU7`, 11 reviewed branches): added `MAINT-3` (Partial, Out: guard merged in `#810`, four large functions split in `JM4`, `JD3`, `JW4`, `JU12`), marked `SCHED-6` (`JU1`, [design 0126](design/0126-shorter-hold-after-a-closed-connection.md)), `TEST-137` / `BUG-179` / `TEST-138` (`JU13`), and `BUG-180` (`JU14`) Implemented; updated `ADOPT-1` kit note for `JU9` (0.5.1 + parity check), noted `JU3` (`docs/guides/cut-a-release.md` E9 rehearsal fixes), `JU11` (`TRAY-3` part 1: Windows/macOS release archives, installers, and companion update/rollback for `oxideswarm-tray`; remains Partial until logon autostart / USB kit part 2), and `JU5` (`FEAT-9b` design 0129 live idle NVIDIA free-VRAM polling and clean re-registration on protocol 12, verified 3x on RTX 5060 Ti; remains Partial until dedicated protocol 13 wire message `P13-E`). Index recount: 489 items, 357 Implemented, 26 Partial and 106 Planned; 8 open items are In and 124 are Out.
+- 2027-01-02: Batch 3 (`win/batch-3-2027-01`, `JU15`, 11 reviewed branches, no PR until owner agrees): marked `AND-1` (`AN1`/`AN6` Android debug APK + reusable `.github/workflows/android.yml` green in CI) Implemented; added `HAND-1`–`HAND-4` (planned master handover CLI, signpost, following, E2E suite, and [docs/guides/move-the-master.md](guides/move-the-master.md)), `CT-1` (`oxideswarm members owner` local owner-device mark and admin mutation guard), `CT-2` (`crates/control` + `crates/control_bridge` JNI library with 32 golden envelopes), `NET-11` (prioritize tasks/cancels/checkpoints/results ahead of blob chunks on TCP and QUIC), `BUG-181` (revoked-member text and `logs --follow` exit code), `BUG-182` (half-store finished output pin cap), `BUG-183` (quarter-store startup action-cache cap), `BUG-184` (persist `[master].state_dir` and concrete `[master].listen` on handover + step-5 firewall diagnostics), `BUG-185` (share `std::io::stdin()` buffer for piped `join --confirm-on-stdin` on Unix instead of `libc::dup(0)`), and `TEST-139` (endurance per-probe detail and masked failure logs) Implemented; updated `MAINT-3` for `JU6` (`scripts/check_function_length.py` Windows-only allowlist support). Index recount: 502 items, 371 Implemented, 26 Partial and 105 Planned; 8 open items are In and 123 are Out.

@@ -8,6 +8,10 @@
     stopped by image name: a worker installed as a Windows service (install_service.cmd) or a master
     you started by hand is left alone.
 
+    Note: `oxctl.ps1 start master` starts a new, empty master. To move an existing master (queue,
+    results, blobs, members, and cluster keys) to another machine, use `oxideswarm handover give`
+    and `oxideswarm handover take` (see docs\guides\move-the-master.md).
+
     Launch flow (see docs\SECURITY.md):
       master : rusty-grid master --listen 0.0.0.0:8088 --web-ui-addr 127.0.0.1:8080
                The first start creates %USERPROFILE%\.oxideswarm\cluster.secret; copy that file
@@ -380,6 +384,7 @@ function Start-Master {
         Write-Host "  Other networks : start again with -P2p (switch_role.cmd master --p2p) to get a P2P ticket."
     }
     Write-Host "  Note: port $ClusterPort is authenticated by the secret but NOT encrypted; use --p2p or a VPN on untrusted networks."
+    Write-Host "  Move master    : to move an existing master (queue, members, keys), use 'oxideswarm handover give' / 'oxideswarm handover take'."
     Write-Host "=============================================================================="
 }
 

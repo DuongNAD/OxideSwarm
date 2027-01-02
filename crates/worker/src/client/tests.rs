@@ -1540,6 +1540,8 @@ fn big_result(worker_id: Uuid, bytes: usize) -> WorkerMessage {
 struct LaneHarness {
     control_tx: mpsc::Sender<WorkerMessage>,
     data_tx: mpsc::Sender<WorkerMessage>,
+    #[allow(dead_code)]
+    blob_tx: mpsc::Sender<WorkerMessage>,
     live_tx: mpsc::Sender<WorkerMessage>,
     closing_tx: watch::Sender<bool>,
     events_rx: mpsc::Receiver<Inbound>,
@@ -1551,6 +1553,7 @@ fn spawn_lane(pipe_capacity: usize) -> LaneHarness {
     let (a, b) = tokio::io::duplex(pipe_capacity);
     let (control_tx, control_rx) = mpsc::channel(8);
     let (data_tx, data_rx) = mpsc::channel(8);
+    let (blob_tx, blob_rx) = mpsc::channel(32);
     let (live_tx, live_rx) = mpsc::channel(8);
     let (events_tx, events_rx) = mpsc::channel(8);
     let (closing_tx, closing_rx) = watch::channel(false);
@@ -1558,6 +1561,7 @@ fn spawn_lane(pipe_capacity: usize) -> LaneHarness {
         MessageWriter::new(a),
         control_rx,
         data_rx,
+        blob_rx,
         live_rx,
         "test",
         closing_rx,
@@ -1566,12 +1570,198 @@ fn spawn_lane(pipe_capacity: usize) -> LaneHarness {
     LaneHarness {
         control_tx,
         data_tx,
+        blob_tx,
         live_tx,
         closing_tx,
         events_rx,
         peer: MessageReader::new(b),
         task,
     }
+}
+
+/// Deterministic write gate used to hold `lane_writer` mid-write without timers or sleeps.
+struct HoldGate {
+    held: std::sync::atomic::AtomicBool,
+    parked_tx: watch::Sender<bool>,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
+impl HoldGate {
+    fn new(held: bool) -> Arc<Self> {
+        let (parked_tx, _) = watch::channel(false);
+        Arc::new(Self {
+            held: std::sync::atomic::AtomicBool::new(held),
+            parked_tx,
+            waker: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn release(&self) {
+        self.held.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.parked_tx.send(false);
+        if let Some(w) = self.waker.lock().unwrap().take() {
+            w.wake();
+        }
+    }
+
+    async fn wait_parked(&self) {
+        let mut rx = self.parked_tx.subscribe();
+        let _ = rx.wait_for(|&p| p).await;
+    }
+}
+
+struct HoldableWriter<W> {
+    inner: W,
+    gate: Arc<HoldGate>,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for HoldableWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.gate.held.load(std::sync::atomic::Ordering::SeqCst) {
+            *self.gate.waker.lock().unwrap() = Some(cx.waker().clone());
+            if self.gate.held.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = self.gate.parked_tx.send(true);
+                return std::task::Poll::Pending;
+            }
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn test_net11_lane_writer_sends_checkpoint_and_result_ahead_of_16_blob_requests() {
+    use rusty_grid_core::blob::BlobId;
+    use rusty_grid_core::blob_transfer::BlobRequest;
+    use rusty_grid_core::protocol::OutputStream;
+
+    let (a, b) = tokio::io::duplex(256 * 1024);
+    let gate = HoldGate::new(true);
+    let writer = MessageWriter::new(HoldableWriter {
+        inner: a,
+        gate: Arc::clone(&gate),
+    });
+    let (_control_tx, control_rx) = mpsc::channel(8);
+    let (data_tx, data_rx) = mpsc::channel(16);
+    let (blob_tx, blob_rx) = mpsc::channel(32);
+    let (live_tx, live_rx) = mpsc::channel(8);
+    let (events_tx, _events_rx) = mpsc::channel(8);
+    let (closing_tx, closing_rx) = watch::channel(false);
+    let task = tokio::spawn(lane_writer(
+        writer, control_rx, data_rx, blob_rx, live_rx, "net11-d2", closing_rx, events_tx,
+    ));
+    let mut peer = MessageReader::new(b);
+
+    let worker_id = Uuid::new_v4();
+    let task_id = TaskId::new();
+    let other_task_id = TaskId::new();
+    let blob_id = BlobId::of(b"net11-upload-chunk");
+    let make_blob = |req_id: u64| WorkerMessage::BlobRequest {
+        request_id: req_id,
+        request: BlobRequest::Write {
+            id: blob_id,
+            offset: req_id * 1024,
+            total_size: 17 * 1024,
+            data: rusty_grid_core::task::Bytes::from(vec![0xABu8; 1024]),
+        },
+    };
+
+    // Frame 0 enters `poll_write` and parks behind the gate (models an in-flight 4 MiB upload).
+    blob_tx.send(make_blob(0)).await.unwrap();
+    gate.wait_parked().await;
+
+    // Queue 16 more BlobRequest chunks behind it, plus an unrelated live output chunk.
+    for req_id in 1..=16_u64 {
+        blob_tx.send(make_blob(req_id)).await.unwrap();
+    }
+    live_tx
+        .send(WorkerMessage::TaskOutputChunk {
+            worker_id,
+            task_id: other_task_id,
+            stream: OutputStream::Stdout,
+            seq: 77,
+            bytes: rusty_grid_core::task::Bytes::from_static(b"other-live\n"),
+        })
+        .await
+        .unwrap();
+    live_tx
+        .send(WorkerMessage::TaskOutputChunk {
+            worker_id,
+            task_id,
+            stream: OutputStream::Stdout,
+            seq: 1,
+            bytes: rusty_grid_core::task::Bytes::from_static(b"task-tail\n"),
+        })
+        .await
+        .unwrap();
+
+    // Now enqueue Checkpoint followed by TaskResult on `data_tx`: both must jump ahead of all
+    // 16 queued BlobRequests while preserving Checkpoint -> same-task live -> TaskResult order,
+    // and unrelated live output must stay behind the BlobRequests.
+    data_tx
+        .send(WorkerMessage::Checkpoint {
+            task_id,
+            sequence: 1,
+            delta_state: rusty_grid_core::task::Bytes::from_static(b"cp1"),
+        })
+        .await
+        .unwrap();
+    data_tx
+        .send(WorkerMessage::from(TaskResult::success(
+            worker_id, task_id, "done\n", 1, false,
+        )))
+        .await
+        .unwrap();
+
+    gate.release();
+
+    let mut labels = Vec::new();
+    for step in 0..21 {
+        let msg = tokio::time::timeout(TEST_WAIT_TIMEOUT, peer.recv_msg::<WorkerMessage>())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for worker frame {step}"))
+            .unwrap()
+            .expect("frame");
+        labels.push(match msg {
+            WorkerMessage::BlobRequest { request_id, .. } => format!("blob:{request_id}"),
+            WorkerMessage::Checkpoint { sequence, .. } => format!("cp:{sequence}"),
+            WorkerMessage::TaskResult { .. } => "result".to_string(),
+            WorkerMessage::TaskOutputChunk { seq, .. } => format!("live:{seq}"),
+            other => panic!("unexpected frame: {other:?}"),
+        });
+    }
+
+    let mut expected = vec![
+        "blob:0".to_string(),
+        "cp:1".to_string(),
+        "live:1".to_string(),
+        "result".to_string(),
+    ];
+    for req_id in 1..=16_u64 {
+        expected.push(format!("blob:{req_id}"));
+    }
+    expected.push("live:77".to_string());
+    assert_eq!(labels, expected);
+
+    let _ = closing_tx.send(true);
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -2029,11 +2219,12 @@ async fn test_encrypted_lane_writer_accounts_for_full_25_byte_aead_overhead() {
 
     let (_control_tx, control_rx) = mpsc::channel(8);
     let (data_tx, data_rx) = mpsc::channel(8);
+    let (_blob_tx, blob_rx) = mpsc::channel(8);
     let (_live_tx, live_rx) = mpsc::channel(8);
     let (events_tx, mut events_rx) = mpsc::channel(8);
     let (_closing_tx, closing_rx) = watch::channel(false);
     let lane_task = tokio::spawn(lane_writer(
-        writer, control_rx, data_rx, live_rx, "enc-test", closing_rx, events_tx,
+        writer, control_rx, data_rx, blob_rx, live_rx, "enc-test", closing_rx, events_tx,
     ));
 
     let worker_id = Uuid::new_v4();

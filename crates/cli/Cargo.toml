@@ -28,6 +28,7 @@ path = "src/bin/ox_mode.rs"
 
 [dependencies]
 rusty_grid_core = { workspace = true }
+rusty_grid_control = { workspace = true }
 rusty_grid_master = { workspace = true }
 rusty_grid_worker = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
@@ -264,3 +265,7 @@ path = "../../tests/update_e2e.rs"
 [[test]]
 name = "ax3_live_output_e2e"
 path = "../../tests/ax3_live_output_e2e.rs"
+
+[[test]]
+name = "handover_e2e"
+path = "../../tests/handover_e2e.rs"

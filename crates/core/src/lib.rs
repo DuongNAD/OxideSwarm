@@ -12,6 +12,7 @@ pub mod cluster_auth;
 pub mod discovery;
 pub mod error;
 pub mod fs_safety;
+pub mod handover;
 pub mod mapreduce;
 pub mod mode;
 // LV-4: zeroize::ZeroizeOnDrop FFI buffer cleanup / secret keypair guard tests and Unix FFI helpers.

@@ -1,0 +1,1 @@
+{"ok":true,"data":{"master":"192.0.2.10:8088","has_ticket":true,"master_key_hex":"2222222222222222222222222222222222222222222222222222222222222222","master_fingerprint":"aaaa-bbbb-cccc-dddd","invite_id":"0102030405060708","expires_at":1767229200,"expired":false,"roles":["admin"],"require_approval":true}}

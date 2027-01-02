@@ -1292,8 +1292,9 @@ pub async fn run_invite_code(
         Ok(secret) => secret,
         Err(code) => return code,
     };
-    let had_credential =
-        cluster_secret.is_some() || active_client_v3_auth().ok().flatten().is_some();
+    let had_credential = cluster_secret.is_some()
+        || active_client_v3_auth().ok().flatten().is_some()
+        || crate::connect::active_client_local_v3_fallback().is_some();
 
     let roles = match parse_roles_csv(&args.roles) {
         Ok(r) => r,

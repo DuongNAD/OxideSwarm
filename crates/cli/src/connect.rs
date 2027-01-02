@@ -1,365 +1,78 @@
-//! Shared client plumbing for talking to a Master: address defaults and normalisation, LAN
-//! auto-discovery, and the one authenticated connection helper, [`connect_master`], that every
-//! client command (`submit`, `status`, `workers`, `mapreduce`, and later the MCP server) goes
-//! through.
-//!
-//! Ports: the Master's grid port is **8088** (workers and clients connect there); the dashboard /
-//! REST / WebSocket port is 8080 and is never a valid `--master` target.
+//! Shared client plumbing for talking to a Master: re-exports the single connection and
+//! authenticated handover-follow core from `rusty_grid_control::connect` (design 0130 CT2),
+//! adding CLI-specific error formatting, file staging, and `rusty-grid.toml` handover persistence.
 
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
-use tokio::net::TcpStream;
-use tracing::info;
-
-use rusty_grid_core::cluster_auth::{client_handshake, ClusterSecret};
+use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_core::error::{GridError, GridResult};
-use rusty_grid_core::noise_auth::{
-    default_node_key_path, v3_client_handshake, HandshakePurpose, NodeKeypair, PublicKey,
-};
-use rusty_grid_core::protocol::{EndpointRole, MessageTransport};
+use rusty_grid_core::protocol::MessageTransport;
 use rusty_grid_core::task::{
     validate_relative_sandbox_path, OutputArtifact, StagedFile, MAX_AGGREGATE_STAGED_BYTES,
     MAX_STAGED_FILE_BYTES,
 };
-use rusty_grid_core::transport::{configure_tcp_stream, GridStream};
+use rusty_grid_core::transport::GridStream;
 
-static CLIENT_P2P_MINIMAL_FOR_TESTING: AtomicBool = AtomicBool::new(false);
-static DEFAULT_CLIENT_V3_AUTH: std::sync::Mutex<Option<(NodeKeypair, PublicKey)>> =
-    std::sync::Mutex::new(None);
-static DEFAULT_CLIENT_LOCAL_V3_FALLBACK: std::sync::Mutex<Option<(NodeKeypair, PublicKey)>> =
-    std::sync::Mutex::new(None);
-static CLI_MASTER_KEY_FLAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub use rusty_grid_control::connect::{
+    active_client_local_v3_fallback, active_client_relay_url, active_client_v3_auth,
+    cli_master_key_flag, client_p2p_minimal_requested, is_p2p_ticket, master_requires_secret,
+    normalize_master_addr, resolve_and_validate_rendezvous_url, resolve_client_wire_codec,
+    resolve_master_addr, resolve_master_target, set_cli_master_key_flag,
+    set_client_p2p_minimal_preset_for_testing, set_default_client_local_v3_fallback,
+    set_default_client_v3_auth, with_client_local_v3_fallback, with_client_prefer_local_v3,
+    with_client_relay_url, with_client_v3_auth, AUTH_EXIT_CODE, AUTH_TIMEOUT, CONNECT_TIMEOUT,
+    DEFAULT_DASHBOARD_PORT, DEFAULT_MASTER_ADDR, DEFAULT_MASTER_PORT, DISCOVERY_TIMEOUT,
+    MASTER_KEY_ENV,
+};
 
-/// Environment variable naming the Master's pinned static X25519 public key (64 hex chars).
-pub const MASTER_KEY_ENV: &str = "RUSTY_GRID_MASTER_KEY";
-
-tokio::task_local! {
-    static CLIENT_RELAY_URL: Option<String>;
-    static CLIENT_V3_AUTH: Option<(NodeKeypair, PublicKey)>;
-}
-
-/// Records the global `--master-key <HEX>` CLI flag value for the current CLI invocation.
-pub fn set_cli_master_key_flag(master_key: Option<String>) {
-    if let Ok(mut guard) = CLI_MASTER_KEY_FLAG.lock() {
-        *guard = master_key;
-    }
-}
-
-/// Returns the global `--master-key <HEX>` CLI flag value, if one was passed.
-pub fn cli_master_key_flag() -> Option<String> {
-    CLI_MASTER_KEY_FLAG.lock().ok().and_then(|g| g.clone())
-}
-
-/// Sets the process-wide default client OXS-AUTH v3 credentials resolved by `client_secret`
-/// (`--master-key` > `RUSTY_GRID_MASTER_KEY` > config `master_key`).
-pub fn set_default_client_v3_auth(v3: Option<(NodeKeypair, PublicKey)>) {
-    if let Ok(mut guard) = DEFAULT_CLIENT_V3_AUTH.lock() {
-        *guard = v3;
-    }
-}
-
-/// Sets the process-wide loopback local-host OXS-AUTH v3 fallback credentials resolved by
-/// `client_secret` when targeting a loopback master without an explicit `master_key` or secret flag.
-pub fn set_default_client_local_v3_fallback(v3: Option<(NodeKeypair, PublicKey)>) {
-    if let Ok(mut guard) = DEFAULT_CLIENT_LOCAL_V3_FALLBACK.lock() {
-        *guard = v3;
-    }
-}
-
-/// Returns the loopback local-host OXS-AUTH v3 fallback credentials, if any.
-pub fn active_client_local_v3_fallback() -> Option<(NodeKeypair, PublicKey)> {
-    DEFAULT_CLIENT_LOCAL_V3_FALLBACK
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-}
-
-/// Scopes a resolved client OXS-AUTH v3 identity (`(node_key, pinned_master_key)`) across a client
-/// command's async execution so every inner [`connect_master`] call authenticates with v3.
-pub async fn with_client_v3_auth<F>(v3: Option<(NodeKeypair, PublicKey)>, fut: F) -> F::Output
-where
-    F: std::future::Future,
-{
-    CLIENT_V3_AUTH.scope(v3, fut).await
-}
-
-/// Returns the active client OXS-AUTH v3 credentials from the task-local scope, the CLI-resolved
-/// default, or `RUSTY_GRID_MASTER_KEY` in the environment (loading/creating
-/// `~/.oxideswarm/node.key`) when called outside [`with_client_v3_auth`].
-pub fn active_client_v3_auth() -> GridResult<Option<(NodeKeypair, PublicKey)>> {
-    if let Ok(val) = CLIENT_V3_AUTH.try_with(|v| v.clone()) {
-        return Ok(val);
-    }
-    if let Ok(guard) = DEFAULT_CLIENT_V3_AUTH.lock() {
-        if let Some(ref val) = *guard {
-            return Ok(Some(val.clone()));
-        }
-    }
-    let Some(raw_master_key) = std::env::var(MASTER_KEY_ENV)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(None);
-    };
-    let master_pub = PublicKey::from_hex(&raw_master_key)?;
-    let node_path = default_node_key_path().ok_or_else(|| {
-        GridError::Config("Could not determine home directory for ~/.oxideswarm/node.key".into())
-    })?;
-    let (node_key, _) = NodeKeypair::load_or_generate_file(&node_path)?;
-    Ok(Some((node_key, master_pub)))
-}
-
-/// Scopes a resolved client `relay_url` (`--relay-url` > `RUSTY_GRID_RELAY_URL` > config
-/// `relay_url`) across a client command's async execution so every inner [`connect_master`] call
-/// (including blob transfers and `doctor` probes) uses it.
-pub async fn with_client_relay_url<F>(relay_url: Option<String>, fut: F) -> F::Output
-where
-    F: std::future::Future,
-{
-    CLIENT_RELAY_URL.scope(relay_url, fut).await
-}
-
-/// Returns the active client `relay_url` from the task-local scope, or falls back to
-/// `RUSTY_GRID_RELAY_URL` from the environment when called outside [`with_client_relay_url`].
-pub fn active_client_relay_url() -> Option<String> {
-    match CLIENT_RELAY_URL.try_with(|v| v.clone()) {
-        Ok(val) => val,
-        Err(_) => std::env::var(rusty_grid_core::transport::RELAY_URL_ENV)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-    }
-}
-
-/// Forces client P2P connections in [`connect_master`] to use `iroh::endpoint::presets::Minimal`
-/// during in-process integration tests.
-pub fn set_client_p2p_minimal_preset_for_testing(enabled: bool) {
-    CLIENT_P2P_MINIMAL_FOR_TESTING.store(enabled, Ordering::Relaxed);
-}
-
-pub(crate) fn client_p2p_minimal_requested() -> bool {
-    CLIENT_P2P_MINIMAL_FOR_TESTING.load(Ordering::Relaxed) || crate::cli_app::resolve_p2p_minimal()
-}
-
-fn client_p2p_minimal_preset() -> bool {
-    cfg!(test) || client_p2p_minimal_requested()
-}
-
-/// TCP port of the Master's grid listener (workers and clients).
-pub const DEFAULT_MASTER_PORT: u16 = 8088;
-/// Where `worker`, `submit`, `status`, `workers` and `mapreduce` look for a Master by default.
-pub const DEFAULT_MASTER_ADDR: &str = "127.0.0.1:8088";
-/// TCP port of the Master's dashboard / REST API (default when `--listen` is the default).
-pub const DEFAULT_DASHBOARD_PORT: u16 = 8080;
-/// How long a client waits for the TCP connection to the Master.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a client waits for the cluster authentication handshake to finish.
-pub const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a client waits for LAN auto-discovery (`--master auto`).
-pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
-/// Process exit code for an authentication failure (`GridError::exit_code` of the auth errors).
-pub const AUTH_EXIT_CODE: u8 = 6;
-
-fn is_auto(addr: &str) -> bool {
-    addr.eq_ignore_ascii_case("auto") || addr.to_ascii_lowercase().starts_with("auto:")
-}
-
-/// Returns `true` when `addr` is an iroh P2P ticket (`EndpointAddr` JSON starting with `{`,
-/// bech32 `node1...` ticket, or any string accepted by `parse_p2p_ticket`).
-pub fn is_p2p_ticket(addr: &str) -> bool {
-    let trimmed = addr.trim();
-    trimmed.starts_with('{')
-        || (trimmed.starts_with("node1")
-            && trimmed.len() > 32
-            && !trimmed.contains(':')
-            && !trimmed.contains('.'))
-        || (!trimmed.is_empty() && rusty_grid_core::transport::parse_p2p_ticket(trimmed).is_ok())
-}
-
-/// Whether a worker or client must hold a credential (a cluster secret or a pinned master key +
-/// `node.key`) to talk to `master_addr`.
-///
-/// True for everything except a master on this very machine: `auto` (UDP discovery picks whoever
-/// answers first), any P2P ticket (`via_p2p_ticket`: a ticket only addresses a node, it proves
-/// nothing about who runs it), an empty address (the worker treats it as `auto`), and any host
-/// that is not a loopback IP or `localhost` / `*.localhost`. Host names are judged by name only,
-/// never resolved: a name that merely happens to point at 127.0.0.1 still needs a credential.
-///
-/// Without a credential the peer cannot tell the genuine master from a rogue one: a worker would
-/// obey whatever commands the rogue sends, and a client would hand it the command, environment and
-/// stdin of every submitted task. The CLI therefore refuses to continue without a secret or pinned
-/// master key in these cases unless `--insecure` is given (see `crate::secret_cmd::decide_peer_secret`).
-pub fn master_requires_secret(master_addr: &str, via_p2p_ticket: bool) -> bool {
-    if via_p2p_ticket || is_p2p_ticket(master_addr) {
-        return true;
-    }
-    let addr = normalize_master_addr(master_addr);
-    if addr.is_empty() || is_auto(&addr) {
-        return true;
-    }
-    if let Ok(socket) = addr.parse::<SocketAddr>() {
-        return !socket.ip().is_loopback();
-    }
-    let host = addr.rsplit_once(':').map_or(addr.as_str(), |(h, _)| h);
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host)
-        .trim_end_matches('.');
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return !ip.is_loopback();
-    }
-    let host = host.to_ascii_lowercase();
-    !(host == "localhost" || host.ends_with(".localhost"))
-}
-
-/// Completes a `--master` value: a bare host or IP gets the default grid port (`192.168.1.5` ->
-/// `192.168.1.5:8088`, `::1` -> `[::1]:8088`). `host:port`, `[v6]:port`, P2P tickets, and the
-/// discovery keywords `auto` / `auto:<udp port>` are returned unchanged (trimmed), as is an empty
-/// string.
-pub fn normalize_master_addr(addr: &str) -> String {
-    let addr = addr.trim();
-    if addr.is_empty() || is_auto(addr) || is_p2p_ticket(addr) || addr.parse::<SocketAddr>().is_ok()
-    {
-        return addr.to_string();
-    }
-    if let Ok(ip) = addr.parse::<IpAddr>() {
-        return SocketAddr::new(ip, DEFAULT_MASTER_PORT).to_string();
-    }
-    if addr.starts_with('[') && addr.ends_with(']') {
-        return format!("{addr}:{DEFAULT_MASTER_PORT}");
-    }
-    if addr.contains(':') {
-        // `host:port`, or something unparsable that the connect call will report as such.
-        return addr.to_string();
-    }
-    format!("{addr}:{DEFAULT_MASTER_PORT}")
-}
-
-/// Turns a `--master` value into a connectable `host:port`: runs LAN discovery for `auto` /
-/// `auto:<udp port>` (authenticated when a `secret` is given, so only masters holding it are
-/// accepted) and appends [`DEFAULT_MASTER_PORT`] to bare hosts.
-///
-/// Discovery that finds nothing is an error. There is deliberately no silent fallback to a
-/// guessed address: it would hide that no (authentic) master answered.
-/// Resolves and validates an optional rendezvous registry URL (`cli_flag` >
-/// `OXIDESWARM_RENDEZVOUS` > `RUSTY_GRID_RENDEZVOUS`) using [`parse_rendezvous_url`].
-pub fn resolve_and_validate_rendezvous_url(
-    cli_flag: Option<&str>,
-) -> Result<Option<String>, String> {
-    let candidate = cli_flag
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var(rusty_grid_core::discovery::RENDEZVOUS_ENV)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            std::env::var("RUSTY_GRID_RENDEZVOUS")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
-    if let Some(ref url) = candidate {
-        rusty_grid_core::discovery::parse_rendezvous_url(url)?;
-    }
-    Ok(candidate)
-}
-
-/// Resolves `--master auto` / `auto:<port>` into `(cluster_addr, optional_p2p_ticket)`, or passes
-/// explicit `host[:port]` / `p2p` tickets through unchanged.
-pub async fn resolve_master_target(
+/// Opens an unauthenticated raw TCP or P2P `STREAM_CLIENT` stream to `addr`.
+pub async fn open_raw_master_stream(
     addr: &str,
     secret: Option<&ClusterSecret>,
-) -> GridResult<(String, Option<String>)> {
-    let addr = addr.trim();
-    if is_p2p_ticket(addr) {
-        return Ok((addr.to_string(), None));
-    }
-    if !is_auto(addr) {
-        return Ok((normalize_master_addr(addr), None));
-    }
-
-    let rendezvous_url = resolve_and_validate_rendezvous_url(None).map_err(GridError::Config)?;
-    let disc_port = addr
-        .split_once(':')
-        .and_then(|(_, port)| port.parse::<u16>().ok())
-        .unwrap_or(rusty_grid_core::DEFAULT_DISCOVERY_PORT);
-    info!(
-        port = disc_port,
-        authenticated = secret.is_some(),
-        "Master address set to 'auto'; performing LAN UDP discovery probe..."
-    );
-    match rusty_grid_core::discovery::discover_master_with_secret_and_rendezvous(
-        DISCOVERY_TIMEOUT,
-        disc_port,
+    relay_url: Option<&str>,
+) -> GridResult<(String, GridStream, bool)> {
+    rusty_grid_control::connect::open_raw_master_stream_with_options(
+        addr,
         secret,
-        rendezvous_url.as_deref(),
+        relay_url,
+        cfg!(test),
     )
     .await
-    {
-        Some(beacon) => {
-            info!(
-                master = %beacon.cluster_addr,
-                hostname = %beacon.hostname,
-                "Discovered active Master via discovery"
-            );
-            Ok((beacon.cluster_addr, beacon.p2p_ticket))
-        }
-        None => Err(GridError::ConnectionFailed(format!(
-            "Auto-discovery found no Master on UDP port {disc_port}{}; start a Master or pass --master HOST:{DEFAULT_MASTER_PORT}",
-            if secret.is_some() {
-                " (only Masters holding the same cluster secret are accepted)"
-            } else {
-                ""
-            }
-        ))),
-    }
 }
 
-pub async fn resolve_master_addr(addr: &str, secret: Option<&ClusterSecret>) -> GridResult<String> {
-    resolve_master_target(addr, secret).await.map(|(a, _)| a)
+fn cli_persist_handover(ev: &rusty_grid_control::handover::ClientHandoverEvent) {
+    let source = crate::handover_follow::active_client_master_addr_source();
+    crate::handover_follow::persist_or_announce_moved_master(
+        &source,
+        &ev.old_master_addr,
+        &ev.new_master_addr,
+        ev.epoch,
+    );
 }
 
-/// Connects to the Master at `addr` and, when a `secret` is given, authenticates with it.
-///
-/// This is the single entry point for client commands: it dials P2P tickets directly over iroh
-/// (`STREAM_CLIENT`) or resolves `auto` and bare hosts ([`resolve_master_addr`]), connects with a
-/// timeout, applies the grid's TCP options (`configure_tcp_stream`: nodelay + keepalive), runs the
-/// cluster handshake (`rusty_grid_core::cluster_auth::client_handshake`) and returns the
-/// transport, ready for `ClientMessage`s.
-///
-/// Errors: `ConnectionFailed("Failed to connect to Master at ...")` when the socket cannot be
-/// opened, `AuthFailed` / `AuthRequired` when the Master rejects the secret or the Master does not
-/// prove it holds the same one, `Timeout` when the handshake stalls. Print them with
-/// [`report_master_failure`].
-///
-/// Without a secret the Master is told apart from an open one on the pre-flight `Hello`
-/// probe: a Master that requires the secret answers that first request with an authentication
-/// rejection, which `connect_master` reports as `GridError::AuthRequired`.
-/// Resolves `RUSTY_GRID_WIRE_CODEC` for a client connection, returning a `GridError::Config`
-/// if the environment variable is set to an unknown codec name.
-pub fn resolve_client_wire_codec() -> GridResult<rusty_grid_core::protocol::WireCodec> {
-    match std::env::var("RUSTY_GRID_WIRE_CODEC")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => raw
-            .parse::<rusty_grid_core::protocol::WireCodec>()
-            .map_err(|e| GridError::Config(format!("RUSTY_GRID_WIRE_CODEC: {e}"))),
-        None => Ok(rusty_grid_core::protocol::WireCodec::default()),
-    }
+/// Like [`connect_master`], but with an explicit optional `relay_url` (`https://...`) for P2P
+/// client connections. Follows authenticated master handover redirects per design 0127 D6 and
+/// persists or announces the new address according to [`crate::handover_follow::MasterAddrSource`].
+pub async fn connect_master_with_relay(
+    addr: &str,
+    secret: Option<&ClusterSecret>,
+    relay_url: Option<&str>,
+) -> GridResult<MessageTransport<GridStream>> {
+    rusty_grid_control::connect::connect_master_with_options(
+        addr,
+        secret,
+        rusty_grid_control::connect::ConnectOptions {
+            relay_url,
+            p2p_minimal_default: cfg!(test),
+            on_handover: Some(&cli_persist_handover),
+        },
+    )
+    .await
+    .map(|(transport, _, _)| transport)
 }
 
+/// Connects to the Master at `addr` using active task-local/env relay URL and credentials.
 pub async fn connect_master(
     addr: &str,
     secret: Option<&ClusterSecret>,
@@ -368,282 +81,14 @@ pub async fn connect_master(
     connect_master_with_relay(addr, secret, relay_url.as_deref()).await
 }
 
-async fn connect_p2p_ticket_stream(
-    ticket: &str,
-    minimal: bool,
-    relay_url: Option<&str>,
-) -> GridResult<(String, GridStream, bool)> {
-    let endpoint_addr = rusty_grid_core::transport::parse_p2p_ticket(ticket)?;
-    let label = format!("iroh://{}", endpoint_addr.id);
-    let stream = rusty_grid_core::transport::connect_p2p_client_stream_with_relay(
-        endpoint_addr,
-        CONNECT_TIMEOUT,
-        minimal,
-        relay_url,
-    )
-    .await
-    .map_err(|e| match e {
-        GridError::Timeout { duration_secs, .. } => GridError::ConnectionFailed(format!(
-            "Failed to connect to Master at {label}: timed out after {duration_secs}s"
-        )),
-        GridError::ConnectionFailed(detail) => {
-            GridError::ConnectionFailed(format!("Failed to connect to Master at {label}: {detail}"))
-        }
-        other => other,
-    })?;
-    Ok((label, stream, true))
-}
-
-/// Opens an unauthenticated raw TCP or P2P `STREAM_CLIENT` stream to `addr`.
-pub async fn open_raw_master_stream(
-    addr: &str,
-    secret: Option<&ClusterSecret>,
-    relay_url: Option<&str>,
-) -> GridResult<(String, GridStream, bool)> {
-    let minimal = if relay_url.is_some() {
-        client_p2p_minimal_requested()
-    } else {
-        client_p2p_minimal_preset()
-    };
-    rusty_grid_core::transport::resolve_p2p_relay_mode(minimal, relay_url)?;
-
-    let trimmed = addr.trim();
-    if is_p2p_ticket(trimmed) {
-        connect_p2p_ticket_stream(trimmed, minimal, relay_url).await
-    } else {
-        let (addr, discovered_ticket) = resolve_master_target(trimmed, secret).await?;
-        let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => {
-                if let Some(ticket) = discovered_ticket.as_deref().filter(|t| !t.is_empty()) {
-                    tracing::info!(
-                        tcp_addr = %addr,
-                        error = %e,
-                        "TCP connect to discovered Master failed; falling back to discovered P2P ticket"
-                    );
-                    return connect_p2p_ticket_stream(ticket, minimal, relay_url).await;
-                }
-                return Err(GridError::ConnectionFailed(format!(
-                    "Failed to connect to Master at {addr}: {e}"
-                )));
-            }
-            Err(_) => {
-                if let Some(ticket) = discovered_ticket.as_deref().filter(|t| !t.is_empty()) {
-                    tracing::info!(
-                        tcp_addr = %addr,
-                        timeout_secs = CONNECT_TIMEOUT.as_secs(),
-                        "TCP connect to discovered Master timed out; falling back to discovered P2P ticket"
-                    );
-                    return connect_p2p_ticket_stream(ticket, minimal, relay_url).await;
-                }
-                return Err(GridError::ConnectionFailed(format!(
-                    "Failed to connect to Master at {addr}: timed out after {}s",
-                    CONNECT_TIMEOUT.as_secs()
-                )));
-            }
-        };
-        // Best effort: a failure here only costs latency / dead-peer detection.
-        let _ = configure_tcp_stream(&stream);
-        Ok((addr, GridStream::Tcp(stream), false))
-    }
-}
-
-/// Like [`connect_master`], but with an explicit optional `relay_url` (`https://...`) for P2P
-/// client connections. Validates `relay_url` and checks for conflicts with P2P minimal mode before
-/// any network activity.
-pub async fn connect_master_with_relay(
-    addr: &str,
-    secret: Option<&ClusterSecret>,
-    relay_url: Option<&str>,
-) -> GridResult<MessageTransport<GridStream>> {
-    let codec = resolve_client_wire_codec()?;
-    let (addr, stream, via_p2p) = open_raw_master_stream(addr, secret, relay_url).await?;
-
-    let upgrade_hint = |detail: &str| {
-        GridError::ConnectionFailed(format!(
-            "Failed to connect to Master at {addr}: the reply to the protocol version check could not be read ({detail}). If the Master is running an older or newer build, upgrade both Master and CLI to protocol version {}",
-            rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT
-        ))
-    };
-
-    let mut transport = MessageTransport::with_codec(stream, codec);
-    if let Some((node_key, master_pub)) = active_client_v3_auth()? {
-        let hs_res = tokio::time::timeout(
-            AUTH_TIMEOUT,
-            v3_client_handshake(
-                &mut transport,
-                &node_key,
-                &master_pub,
-                HandshakePurpose::Member,
-            ),
-        )
-        .await
-        .map_err(|_| GridError::Timeout {
-            operation: "cluster_authentication".into(),
-            duration_secs: AUTH_TIMEOUT.as_secs(),
-        })?;
-        let session_key = match hs_res {
-            Ok(key) => key,
-            Err(GridError::HandshakeFailed(detail)) if via_p2p => {
-                return Err(upgrade_hint(&detail));
-            }
-            Err(GridError::ConnectionClosed) if via_p2p => {
-                return Err(upgrade_hint("connection closed by peer"));
-            }
-            Err(GridError::Io(e)) if via_p2p => {
-                return Err(upgrade_hint(&e.to_string()));
-            }
-            Err(other) => return Err(other),
-        };
-        transport.enable_encryption(&session_key, EndpointRole::Client);
-    } else if let Some(secret) = secret {
-        let hs_res = tokio::time::timeout(AUTH_TIMEOUT, client_handshake(&mut transport, secret))
-            .await
-            .map_err(|_| GridError::Timeout {
-                operation: "cluster_authentication".into(),
-                duration_secs: AUTH_TIMEOUT.as_secs(),
-            })?;
-        match hs_res {
-            Ok(session_key) => {
-                transport.enable_encryption(&session_key, EndpointRole::Client);
-            }
-            Err(v2_err) => {
-                if !via_p2p
-                    && !master_requires_secret(&addr, false)
-                    && matches!(v2_err, GridError::AuthFailed(_))
-                {
-                    if let Some((node_key, master_pub)) = active_client_local_v3_fallback() {
-                        if let Ok(Ok(stream2)) =
-                            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await
-                        {
-                            let _ = configure_tcp_stream(&stream2);
-                            let mut transport2 =
-                                MessageTransport::with_codec(GridStream::Tcp(stream2), codec);
-                            if let Ok(Ok(v3_key)) = tokio::time::timeout(
-                                AUTH_TIMEOUT,
-                                v3_client_handshake(
-                                    &mut transport2,
-                                    &node_key,
-                                    &master_pub,
-                                    HandshakePurpose::Member,
-                                ),
-                            )
-                            .await
-                            {
-                                transport2.enable_encryption(&v3_key, EndpointRole::Client);
-                                transport = transport2;
-                            } else {
-                                return Err(v2_err);
-                            }
-                        } else {
-                            return Err(v2_err);
-                        }
-                    } else {
-                        return Err(v2_err);
-                    }
-                } else {
-                    return match v2_err {
-                        GridError::HandshakeFailed(detail) if via_p2p => Err(upgrade_hint(&detail)),
-                        GridError::ConnectionClosed if via_p2p => {
-                            Err(upgrade_hint("connection closed by peer"))
-                        }
-                        GridError::Io(e) if via_p2p => Err(upgrade_hint(&e.to_string())),
-                        other => Err(other),
-                    };
-                }
-            }
-        }
-    } else if !via_p2p && !master_requires_secret(&addr, false) {
-        if let Some((node_key, master_pub)) = active_client_local_v3_fallback() {
-            let hs_res = tokio::time::timeout(
-                AUTH_TIMEOUT,
-                v3_client_handshake(
-                    &mut transport,
-                    &node_key,
-                    &master_pub,
-                    HandshakePurpose::Member,
-                ),
-            )
-            .await
-            .map_err(|_| GridError::Timeout {
-                operation: "cluster_authentication".into(),
-                duration_secs: AUTH_TIMEOUT.as_secs(),
-            })?;
-            match hs_res {
-                Ok(session_key) => {
-                    transport.enable_encryption(&session_key, EndpointRole::Client);
-                }
-                Err(GridError::AuthFailed(ref detail))
-                    if detail.contains("no cluster secret configured") =>
-                {
-                    let stream2 = match tokio::time::timeout(
-                        CONNECT_TIMEOUT,
-                        TcpStream::connect(&addr),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(e)) => {
-                            return Err(GridError::ConnectionFailed(format!(
-                                "Failed to connect to Master at {addr}: {e}"
-                            )))
-                        }
-                        Err(_) => {
-                            return Err(GridError::ConnectionFailed(format!(
-                                "Failed to connect to Master at {addr}: timed out after {}s",
-                                CONNECT_TIMEOUT.as_secs()
-                            )))
-                        }
-                    };
-                    let _ = configure_tcp_stream(&stream2);
-                    transport = MessageTransport::with_codec(GridStream::Tcp(stream2), codec);
-                }
-                Err(other) => return Err(other),
-            }
-        }
-    }
-
-    // Verify protocol version compatibility with a side-effect-free Hello request before any
-    // caller sends a state-changing message (such as SubmitTask or CancelTask). A Master older
-    // than protocol version 6 cannot decode Hello and closes the connection (`ConnectionClosed`,
-    // or a bincode/IO framing error when it dies mid-frame). Those failures of the probe, and only
-    // of the probe, are reported with the "older or newer build" upgrade hint.
-    let probe_future = async {
-        transport
-            .send_msg(&rusty_grid_core::protocol::ClientMessage::Hello)
-            .await?;
-        transport
-            .recv_msg::<rusty_grid_core::protocol::ClientResponse>()
-            .await
-    };
-    let probe_reply = tokio::time::timeout(AUTH_TIMEOUT, probe_future)
-        .await
-        .map_err(|_| GridError::Timeout {
-            operation: "protocol_version_check".into(),
-            duration_secs: AUTH_TIMEOUT.as_secs(),
-        })?
-        .map_err(|e| match GridError::from(e) {
-            GridError::Framing(detail) => upgrade_hint(&detail),
-            GridError::ConnectionClosed if via_p2p => upgrade_hint("connection closed by peer"),
-            GridError::Io(io_err) if via_p2p => upgrade_hint(&io_err.to_string()),
-            other => other,
-        })?;
-    match probe_reply {
-        Some(rusty_grid_core::protocol::ClientResponse::Hello { .. }) => Ok(transport),
-        Some(rusty_grid_core::protocol::ClientResponse::Error { message }) => {
-            if message.contains("Incompatible protocol version") {
-                Err(GridError::IncompatibleVersion(message))
-            } else {
-                Err(GridError::ConnectionFailed(message))
-            }
-        }
-        Some(other) => Err(GridError::UnexpectedMessage {
-            expected: "Hello".into(),
-            actual: format!("{other:?}"),
-        }),
-        None if via_p2p => Err(upgrade_hint("connection closed by peer")),
-        None => Err(GridError::ConnectionClosed),
-    }
+fn is_non_secret_auth_failure(detail: &str) -> bool {
+    detail.contains("no longer a member")
+        || detail.contains("no longer enrolled")
+        || detail.contains("wrong pinned key")
+        || detail.contains("admits enrolled machines only")
+        || detail.contains("does not speak OXS-AUTH v3")
+        || detail.contains("enrollment handshake")
+        || detail.contains("member does not have")
 }
 
 /// One-line, actionable text for an authentication error from `master_addr`, or `None` for any
@@ -653,6 +98,9 @@ pub fn describe_auth_error(master_addr: &str, err: &GridError) -> Option<String>
         GridError::AuthRequired(detail) => Some(format!(
             "Authentication required: {detail} (Master: {master_addr}; you can also pass --secret-file PATH)"
         )),
+        GridError::AuthFailed(detail) if is_non_secret_auth_failure(detail) => {
+            Some(format!("Authentication failed: {detail} (Master: {master_addr})"))
+        }
         GridError::AuthFailed(detail) => Some(format!(
             "Authentication failed: {detail} (Master: {master_addr}). Master and client must use the same cluster secret: --secret-file PATH, OXIDESWARM_SECRET, or ~/.oxideswarm/cluster.secret"
         )),
@@ -899,7 +347,7 @@ pub fn save_output_artifacts(
 mod tests {
     use super::*;
     use rusty_grid_core::cluster_auth::server_handshake;
-    use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
+    use rusty_grid_core::protocol::{ClientMessage, ClientResponse, EndpointRole};
     use tokio::net::TcpListener;
 
     fn secret(seed: u8) -> ClusterSecret {
@@ -1006,7 +454,74 @@ mod tests {
         assert!(text.starts_with("Authentication failed"), "{text}");
         assert!(text.contains("same cluster secret"), "{text}");
 
+        // BUG-181: revoked v3 member and `--auth members` refusals must not blame cluster.secret.
+        let revoked = GridError::AuthFailed(
+            "this device is no longer a member of this cluster (its key was revoked or is not enrolled); ask an admin for a fresh invite and run `oxideswarm join`".into(),
+        );
+        let revoked_text = describe_auth_error("10.0.0.7:8088", &revoked).unwrap();
+        assert!(
+            revoked_text.contains("no longer a member"),
+            "{revoked_text}"
+        );
+        assert!(
+            !revoked_text.to_ascii_lowercase().contains("cluster secret"),
+            "{revoked_text}"
+        );
+        let members_only = GridError::AuthFailed(
+            "the master rejected authentication: this master admits enrolled machines only; join with an invite".into(),
+        );
+        let members_text = describe_auth_error("10.0.0.7:8088", &members_only).unwrap();
+        assert!(
+            members_text.contains("admits enrolled machines only"),
+            "{members_text}"
+        );
+        assert!(
+            !members_text.to_ascii_lowercase().contains("cluster secret"),
+            "{members_text}"
+        );
+
         assert!(describe_auth_error("x", &GridError::ConnectionClosed).is_none());
+    }
+
+    #[tokio::test]
+    async fn bug181_connect_master_revoked_v3_under_auth_members_reports_membership_not_secret() {
+        use rusty_grid_core::noise_auth::NodeKeypair;
+        use rusty_grid_master::server::{AuthMode, MasterServer, MemberStore, ServerConfig};
+
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let master_kp = NodeKeypair::generate().unwrap();
+        let revoked_kp = NodeKeypair::generate().unwrap();
+        let master_pub = *master_kp.public_key();
+
+        let mut cfg = ServerConfig::default()
+            .with_auth_mode(AuthMode::Members)
+            .with_ephemeral_key(true)
+            .with_master_noise_key(master_kp)
+            .with_members(MemberStore::new());
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.enable_p2p = false;
+        cfg.enable_discovery = false;
+        cfg.enable_web_ui = false;
+        let master = MasterServer::spawn(cfg).await.unwrap();
+        let addr = master.server_addr().to_string();
+
+        let err = with_client_v3_auth(Some((revoked_kp, master_pub)), async {
+            connect_master(&addr, None).await
+        })
+        .await
+        .err()
+        .expect("revoked v3 member must be refused under --auth members");
+
+        let rendered = describe_auth_error(&addr, &err).expect("must format as auth error");
+        assert!(
+            rendered.contains("no longer a member"),
+            "expected revoked-member text, got: {rendered}"
+        );
+        assert!(
+            !rendered.to_ascii_lowercase().contains("cluster secret"),
+            "must not blame cluster secret under --auth members, got: {rendered}"
+        );
+        let _ = master.shutdown();
     }
 
     #[tokio::test]

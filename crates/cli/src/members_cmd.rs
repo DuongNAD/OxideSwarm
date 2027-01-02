@@ -9,224 +9,31 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
 
 use rusty_grid_core::error::{GridError, GridResult};
 use rusty_grid_core::noise_auth::{
-    invite_payload_check_hex, InviteSummary, MemberEntry, MemberRole, PendingEnrollmentInfo,
-    PublicKey, RedactedBytes32, RedactedString,
+    InviteSummary, MemberEntry, MemberRole, PendingEnrollmentInfo, RedactedString,
 };
 use rusty_grid_core::protocol::{ClientMessage, ClientResponse};
+
+pub use rusty_grid_control::invite::{
+    field_ok, sanitize_terminal_text, InviteToken, InviteTokenError, INVITE_PREFIX,
+};
 
 use crate::config::{resolve_string, ConfigFile, SecretSection, CLIENT_MASTER_ENV_VARS};
 use crate::connect::{
     connect_master, is_p2p_ticket, normalize_master_addr, report_master_failure,
-    with_client_relay_url, DEFAULT_MASTER_ADDR,
+    with_client_prefer_local_v3, with_client_relay_url, DEFAULT_MASTER_ADDR,
 };
 use crate::secret_cmd::{client_secret, peer_insecure, SecretOpts};
-
-/// Every invite token starts with this prefix.
-pub const INVITE_PREFIX: &str = "oxs1-invite:";
-
-/// Bytes of SHA-256 kept in the `<check>` suffix (8 bytes = 16 hex characters).
-const CHECK_BYTES: usize = 8;
-
-/// Longest address or ticket field allowed inside an invite payload.
-const MAX_FIELD_LEN: usize = 2048;
 
 /// Help text of `--insecure` on client commands.
 const INSECURE_PEER_HELP: &str = "Continue WITHOUT a cluster credential although the master is remote, found by 'auto' discovery, or reached through a P2P ticket.";
 
 /// Help text of `--relay-url`.
 const RELAY_URL_HELP: &str = "Custom iroh relay URL (https://...) to use instead of n0's public relays (env RUSTY_GRID_RELAY_URL, config relay_url). Cannot be combined with RUSTY_GRID_P2P_MINIMAL.";
-
-/// Decoded contents of an `oxs1-invite:<base64url payload>.<check>` invite string.
-#[derive(Clone, PartialEq, Eq)]
-pub struct InviteToken {
-    /// Address of the master's grid port (`host:port`), if the invite carries one.
-    pub master: Option<String>,
-    /// P2P connection ticket of the master, if the invite carries one.
-    pub ticket: Option<String>,
-    /// Master's static OXS-AUTH v3 X25519 public key.
-    pub master_key: PublicKey,
-    /// 16-byte random invite identifier (32 lowercase hex chars).
-    pub invite_id: String,
-    /// 32-byte random invite secret used to compute the `ENROLL` proof.
-    pub invite_secret: RedactedBytes32,
-    /// Unix timestamp (seconds) when the invite expires.
-    pub expires_at: u64,
-    /// Roles granted to a machine that redeems this invite.
-    pub roles: Vec<MemberRole>,
-    /// Whether an admin must approve the enrollment request before it completes.
-    pub require_approval: bool,
-}
-
-impl std::fmt::Debug for InviteToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InviteToken")
-            .field("master", &self.master)
-            .field("ticket", &self.ticket.as_ref().map(|_| "<present>"))
-            .field("master_key", &self.master_key)
-            .field("invite_id", &self.invite_id)
-            .field("invite_secret", &"<redacted>")
-            .field("expires_at", &self.expires_at)
-            .field("roles", &self.roles)
-            .field("require_approval", &self.require_approval)
-            .finish()
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Serialize, Deserialize)]
-struct InvitePayload {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    m: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    t: Option<String>,
-    mk: String,
-    id: String,
-    s: String,
-    exp: u64,
-    r: Vec<MemberRole>,
-    #[serde(default = "default_true")]
-    ap: bool,
-}
-
-/// Why an invite string was refused. Never contains the invite text or secret.
-#[derive(Debug, PartialEq, Eq)]
-pub enum InviteTokenError {
-    NotAnInvite,
-    Corrupt,
-    Invalid(&'static str),
-}
-
-impl std::fmt::Display for InviteTokenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotAnInvite => {
-                write!(f, "this is not an invite (it must start with {INVITE_PREFIX})")
-            }
-            Self::Corrupt => f.write_str(
-                "the invite is damaged: its checksum failed (a character was changed, lost or added while copying). Ask the cluster admin for a fresh `oxideswarm invite` and copy it whole",
-            ),
-            Self::Invalid(why) => write!(f, "the invite is invalid: {why}"),
-        }
-    }
-}
-
-pub(crate) fn field_ok(value: &str) -> bool {
-    !value.is_empty() && value.len() <= MAX_FIELD_LEN && !value.chars().any(char::is_whitespace)
-}
-
-pub(crate) fn sanitize_terminal_text(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !rusty_grid_core::noise_auth::is_control_or_format_char(*c))
-        .collect()
-}
-
-impl InviteToken {
-    /// Encodes the invite as `oxs1-invite:<base64url payload>.<check>`.
-    pub fn encode(&self) -> String {
-        let payload = InvitePayload {
-            m: self.master.clone(),
-            t: self.ticket.clone(),
-            mk: self.master_key.to_hex(),
-            id: self.invite_id.clone(),
-            s: self.invite_secret.to_hex(),
-            exp: self.expires_at,
-            r: self.roles.clone(),
-            ap: self.require_approval,
-        };
-        let json = serde_json::to_vec(&payload).expect("InvitePayload serializes to JSON");
-        let text = URL_SAFE_NO_PAD.encode(json);
-        let check = invite_payload_check_hex(&text);
-        format!("{INVITE_PREFIX}{text}.{check}")
-    }
-
-    /// Parses and verifies the `<check>` suffix of an invite string.
-    pub fn decode(token: &str) -> Result<Self, InviteTokenError> {
-        let body = token
-            .trim()
-            .strip_prefix(INVITE_PREFIX)
-            .ok_or(InviteTokenError::NotAnInvite)?;
-        let (text, check) = body.rsplit_once('.').ok_or(InviteTokenError::Corrupt)?;
-        if text.is_empty() || check.len() != CHECK_BYTES * 2 {
-            return Err(InviteTokenError::Corrupt);
-        }
-        let expected = invite_payload_check_hex(text);
-        let same = expected.len() == check.len()
-            && expected
-                .bytes()
-                .zip(check.bytes())
-                .fold(0u8, |acc, (a, b)| {
-                    acc | (a.to_ascii_lowercase() ^ b.to_ascii_lowercase())
-                })
-                == 0;
-        if !same {
-            return Err(InviteTokenError::Corrupt);
-        }
-        let json = URL_SAFE_NO_PAD
-            .decode(text)
-            .map_err(|_| InviteTokenError::Corrupt)?;
-        let payload: InvitePayload =
-            serde_json::from_slice(&json).map_err(|_| InviteTokenError::Corrupt)?;
-
-        let master_key = PublicKey::from_hex(&payload.mk)
-            .map_err(|_| InviteTokenError::Invalid("master key is malformed"))?;
-        let invite_secret = RedactedBytes32::from_hex(&payload.s)
-            .ok_or(InviteTokenError::Invalid("invite secret is malformed"))?;
-        if payload.id.len() != 32 || !payload.id.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(InviteTokenError::Invalid("invite id is malformed"));
-        }
-        if payload.r.is_empty() {
-            return Err(InviteTokenError::Invalid("invite grants no roles"));
-        }
-        if payload.m.is_none() && payload.t.is_none() {
-            return Err(InviteTokenError::Invalid(
-                "it has neither a master address nor a P2P ticket",
-            ));
-        }
-        if payload.m.as_deref().is_some_and(|m| !field_ok(m)) {
-            return Err(InviteTokenError::Invalid("the master address is malformed"));
-        }
-        if payload.t.as_deref().is_some_and(|t| !field_ok(t)) {
-            return Err(InviteTokenError::Invalid("the P2P ticket is malformed"));
-        }
-
-        Ok(Self {
-            master: payload.m,
-            ticket: payload.t,
-            master_key,
-            invite_id: payload.id.to_ascii_lowercase(),
-            invite_secret,
-            expires_at: payload.exp,
-            roles: payload.r,
-            require_approval: payload.ap,
-        })
-    }
-
-    /// Returns `true` if `now_secs >= self.expires_at`.
-    pub fn is_expired_at(&self, now_secs: u64) -> bool {
-        now_secs >= self.expires_at
-    }
-
-    /// Returns `true` if the invite is expired according to the system clock.
-    pub fn is_expired(&self) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.is_expired_at(now)
-    }
-}
 
 /// Parses a human duration string (`"24h"`, `"30m"`, `"3600s"`, `"7d"`, or bare seconds `"3600"`).
 pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
@@ -571,10 +378,22 @@ pub async fn run_invite(
         }
     };
 
-    with_client_relay_url(relay_url, async move {
-        run_invite_inner(args, config_file, secret_opts).await
-    })
+    with_client_prefer_local_v3(
+        true,
+        with_client_relay_url(relay_url, async move {
+            run_invite_inner(args, config_file, secret_opts).await
+        }),
+    )
     .await
+}
+
+fn client_has_credential(has_cluster_secret: bool) -> bool {
+    has_cluster_secret
+        || crate::connect::active_client_v3_auth()
+            .ok()
+            .flatten()
+            .is_some()
+        || crate::connect::active_client_local_v3_fallback().is_some()
 }
 
 async fn run_invite_inner(
@@ -594,11 +413,7 @@ async fn run_invite_inner(
         Ok(secret) => secret,
         Err(code) => return code,
     };
-    let had_credential = cluster_secret.is_some()
-        || crate::connect::active_client_v3_auth()
-            .ok()
-            .flatten()
-            .is_some();
+    let had_credential = client_has_credential(cluster_secret.is_some());
 
     if args.code {
         return crate::pair::run_invite_code(args, config_file, secret_opts).await;
@@ -892,6 +707,8 @@ pub enum MembersAction {
     Rename(MembersRenameArgs),
     /// Release a stopped worker's ID claim so an enrolled member can register with that worker_id
     ReleaseWorker(MembersReleaseWorkerArgs),
+    /// View, mark, or clear owner devices locally at the machine of the master (design 0130 D2)
+    Owner(MembersOwnerArgs),
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -1017,6 +834,31 @@ pub struct MembersReleaseWorkerArgs {
     pub insecure: bool,
 }
 
+#[derive(Parser, Debug, Clone)]
+pub struct MembersOwnerArgs {
+    /// Enrolled admin member name, ID, or unique hex prefix (omit to list current owner devices)
+    pub target: Option<String>,
+
+    #[arg(long, help = "Clear the owner-device mark from the named member")]
+    pub clear: bool,
+
+    #[arg(
+        long,
+        help = "Update members.json directly on disk when the master is stopped (never use while a master is running)"
+    )]
+    pub offline: bool,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Master state directory holding members.json (default: RUSTY_GRID_STATE_DIR, [master].state_dir, or ~/.oxideswarm)"
+    )]
+    pub state_dir: Option<PathBuf>,
+
+    #[arg(long, help = "Format output as JSON")]
+    pub json: bool,
+}
+
 impl MembersAction {
     fn common_opts(&self) -> (Option<String>, Option<String>, bool, bool) {
         match self {
@@ -1029,6 +871,7 @@ impl MembersAction {
             }
             Self::Rename(a) => (a.master.clone(), a.relay_url.clone(), a.json, a.insecure),
             Self::ReleaseWorker(a) => (a.master.clone(), a.relay_url.clone(), a.json, a.insecure),
+            Self::Owner(a) => (None, None, a.json, false),
         }
     }
 }
@@ -1039,6 +882,9 @@ pub async fn run_members(
     config_file: Option<ConfigFile>,
     secret_opts: SecretOpts,
 ) -> ExitCode {
+    if let MembersAction::Owner(owner_args) = args.action {
+        return run_members_owner(owner_args, config_file.as_ref()).await;
+    }
     let (_, cli_relay, _, _) = args.action.common_opts();
     let p2p_minimal = crate::cli_app::resolve_p2p_minimal();
     let relay_url = match crate::cli_app::resolve_relay_url(
@@ -1053,10 +899,31 @@ pub async fn run_members(
         }
     };
 
-    with_client_relay_url(relay_url, async move {
-        run_members_inner(args, config_file, secret_opts).await
-    })
+    with_client_prefer_local_v3(
+        true,
+        with_client_relay_url(relay_url, async move {
+            run_members_inner(args, config_file, secret_opts).await
+        }),
+    )
     .await
+}
+
+fn validate_approve_args(a: &MembersApproveArgs) -> Result<(), String> {
+    let clean_code: String = a.code.trim().chars().filter(|c| *c != '-').collect();
+    if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(
+            "--code: expected the 6-digit pairing code shown on the joining machine (for example --code 123456)".into(),
+        );
+    }
+    if let Some(ref fp) = a.fingerprint {
+        let clean_fp: String = fp.trim().chars().filter(|c| *c != '-').collect();
+        if clean_fp.len() != 16 || !clean_fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(
+                "--fingerprint: expected the 16-hex-character master key fingerprint shown on the joining machine (for example --fingerprint 1234-5678-9abc-def0)".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn run_members_inner(
@@ -1065,21 +932,9 @@ async fn run_members_inner(
     secret_opts: SecretOpts,
 ) -> ExitCode {
     if let MembersAction::Approve(ref a) = args.action {
-        let clean_code: String = a.code.trim().chars().filter(|c| *c != '-').collect();
-        if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
-            eprintln!(
-                "--code: expected the 6-digit pairing code shown on the joining machine (for example --code 123456)"
-            );
+        if let Err(msg) = validate_approve_args(a) {
+            eprintln!("{msg}");
             return ExitCode::FAILURE;
-        }
-        if let Some(ref fp) = a.fingerprint {
-            let clean_fp: String = fp.trim().chars().filter(|c| *c != '-').collect();
-            if clean_fp.len() != 16 || !clean_fp.bytes().all(|b| b.is_ascii_hexdigit()) {
-                eprintln!(
-                    "--fingerprint: expected the 16-hex-character master key fingerprint shown on the joining machine (for example --fingerprint 1234-5678-9abc-def0)"
-                );
-                return ExitCode::FAILURE;
-            }
         }
     }
 
@@ -1096,11 +951,7 @@ async fn run_members_inner(
         Ok(secret) => secret,
         Err(code) => return code,
     };
-    let had_credential = cluster_secret.is_some()
-        || crate::connect::active_client_v3_auth()
-            .ok()
-            .flatten()
-            .is_some();
+    let had_credential = client_has_credential(cluster_secret.is_some());
 
     let mut transport = match connect_master(&connect_addr, cluster_secret.as_ref()).await {
         Ok(t) => t,
@@ -1220,6 +1071,7 @@ async fn run_members_inner(
         MembersAction::ReleaseWorker(a) => ClientMessage::ReleaseWorkerId {
             worker_id: a.worker_id,
         },
+        MembersAction::Owner(_) => unreachable!("MembersAction::Owner is handled in run_members"),
     };
 
     if let Err(e) = transport.send_msg(&req).await {
@@ -1342,6 +1194,253 @@ async fn run_members_inner(
     }
 }
 
+fn resolve_owner_state_dir(
+    cli_state_dir: Option<PathBuf>,
+    config_file: Option<&ConfigFile>,
+) -> GridResult<PathBuf> {
+    if let Some(dir) = cli_state_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Ok(dir);
+    }
+    if let Ok(env_dir) = std::env::var("RUSTY_GRID_STATE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(cfg_dir) = config_file
+        .and_then(|c| c.master.as_ref())
+        .and_then(|m| m.state_dir.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(PathBuf::from(cfg_dir));
+    }
+    rusty_grid_core::noise_auth::default_oxideswarm_dir().ok_or_else(|| {
+        GridError::Config(
+            "cannot determine master state directory (pass --state-dir DIR or set OXIDESWARM_HOME)"
+                .into(),
+        )
+    })
+}
+
+pub(crate) async fn apply_owner_request_local(
+    state_dir: &std::path::Path,
+    action: rusty_grid_master::owner_request::OwnerAction,
+    target: &str,
+    offline: bool,
+    wait_timeout: std::time::Duration,
+) -> GridResult<rusty_grid_master::owner_request::OwnerRequestOutcome> {
+    use rusty_grid_master::owner_request::{
+        clear_stale_owner_result, reclaim_owner_request, take_owner_result, write_owner_request,
+        OwnerAction, OwnerRequest, OwnerRequestOutcome,
+    };
+    use rusty_grid_master::server::{MemberStore, MEMBERS_FILE_NAME};
+
+    let members_path = state_dir.join(MEMBERS_FILE_NAME);
+    if !members_path.is_file() {
+        return Err(GridError::Config(format!(
+            "no {MEMBERS_FILE_NAME} found in '{}' (start the master with OXS-AUTH v3 or pass --state-dir DIR)",
+            state_dir.display()
+        )));
+    }
+
+    let request_id = uuid::Uuid::new_v4().to_string();
+    if offline {
+        let _lock =
+            rusty_grid_master::store::try_acquire_state_dir_lock(state_dir)?.ok_or_else(|| {
+                GridError::Config(
+                    "a master is running on this state directory; run the command without --offline"
+                        .into(),
+                )
+            })?;
+        let store = MemberStore::load_file(&members_path)?;
+        let entry = match action {
+            OwnerAction::Set => store.set_owner(target)?,
+            OwnerAction::Clear => store.clear_owner(target)?,
+        };
+        return Ok(OwnerRequestOutcome {
+            request_id,
+            ok: true,
+            member_id: Some(entry.id),
+            name: (!entry.name.is_empty()).then_some(entry.name),
+            message: None,
+            owner_keys: store.owner_keys(),
+        });
+    }
+
+    clear_stale_owner_result(state_dir)?;
+    write_owner_request(
+        state_dir,
+        &OwnerRequest {
+            request_id: request_id.clone(),
+            action,
+            target: target.to_string(),
+        },
+    )?;
+
+    let poll_interval = std::time::Duration::from_millis(50);
+    let deadline = tokio::time::Instant::now() + wait_timeout;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(outcome) = take_owner_result(state_dir, &request_id)? {
+            return Ok(outcome);
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+    if let Some(outcome) = take_owner_result(state_dir, &request_id)? {
+        return Ok(outcome);
+    }
+
+    if !reclaim_owner_request(state_dir, &request_id)? {
+        // The running master consumed `owner.request` right at the boundary; wait briefly for
+        // `owner.result` to land.
+        let grace = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while tokio::time::Instant::now() < grace {
+            if let Some(outcome) = take_owner_result(state_dir, &request_id)? {
+                return Ok(outcome);
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
+        return Err(GridError::Config(
+            "the master accepted owner.request but did not write owner.result in time; check `oxideswarm members owner`".into(),
+        ));
+    }
+
+    Err(GridError::Config(
+        "no running master answered; if it is stopped, repeat with --offline".into(),
+    ))
+}
+
+fn render_owner_list(store: &rusty_grid_master::server::MemberStore, json: bool) {
+    let owner_keys = store.owner_keys();
+    let members = store.list_members();
+    if json {
+        let owners: Vec<serde_json::Value> = owner_keys
+            .iter()
+            .map(|pk| {
+                let entry = members.iter().find(|m| m.public_key == *pk);
+                serde_json::json!({
+                    "id": pk.member_id(),
+                    "name": entry.map(|m| sanitize_terminal_text(&m.name)),
+                    "public_key": pk,
+                    "fingerprint": pk.fingerprint(),
+                    "roles": entry.map(|m| &m.roles),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "owner_keys": owner_keys,
+                "owners": owners,
+            })
+        );
+        return;
+    }
+    if owner_keys.is_empty() {
+        println!("No owner device is set.");
+        return;
+    }
+    for pk in &owner_keys {
+        if let Some(m) = members.iter().find(|m| m.public_key == *pk) {
+            println!(
+                "{}  name={}  roles={}  fingerprint={}  owner=yes",
+                m.id,
+                sanitize_terminal_text(&m.name),
+                format_roles(&m.roles),
+                pk.fingerprint()
+            );
+        } else {
+            println!(
+                "{}  name=-  roles=-  fingerprint={}  owner=yes",
+                pk.member_id(),
+                pk.fingerprint()
+            );
+        }
+    }
+}
+
+async fn run_members_owner(args: MembersOwnerArgs, config_file: Option<&ConfigFile>) -> ExitCode {
+    use rusty_grid_master::owner_request::OwnerAction;
+    use rusty_grid_master::server::{MemberStore, MEMBERS_FILE_NAME};
+
+    let state_dir = match resolve_owner_state_dir(args.state_dir, config_file) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(target) = args.target else {
+        if args.clear {
+            eprintln!(
+                "Error: --clear requires a member name or ID (usage: oxideswarm members owner --clear <MEMBER>)"
+            );
+            return ExitCode::FAILURE;
+        }
+        let members_path = state_dir.join(MEMBERS_FILE_NAME);
+        let store = if members_path.exists() {
+            match MemberStore::load_file(&members_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            MemberStore::new()
+        };
+        render_owner_list(&store, args.json);
+        return ExitCode::SUCCESS;
+    };
+
+    let action = if args.clear {
+        OwnerAction::Clear
+    } else {
+        OwnerAction::Set
+    };
+    let wait_timeout = std::time::Duration::from_millis(2_500);
+    match apply_owner_request_local(&state_dir, action, &target, args.offline, wait_timeout).await {
+        Ok(outcome) if outcome.ok => {
+            let member_id = outcome.member_id.unwrap_or_default();
+            let safe_name = sanitize_terminal_text(outcome.name.as_deref().unwrap_or(""));
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "action": action,
+                        "member_id": member_id,
+                        "name": (!safe_name.is_empty()).then_some(&safe_name),
+                        "owner_keys": outcome.owner_keys,
+                    })
+                );
+            } else if args.clear {
+                if safe_name.is_empty() {
+                    println!("Cleared owner mark from {member_id}");
+                } else {
+                    println!("Cleared owner mark from {safe_name} ({member_id})");
+                }
+            } else if safe_name.is_empty() {
+                println!("Marked {member_id} as an owner device");
+            } else {
+                println!("Marked {safe_name} ({member_id}) as an owner device");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(outcome) => {
+            let msg = outcome
+                .message
+                .unwrap_or_else(|| "owner request refused".into());
+            eprintln!("Error: {}", sanitize_terminal_text(&msg));
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("Error: {}", sanitize_terminal_text(&e.to_string()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn render_members_list(members: &[MemberEntry], json: bool) {
     if json {
         println!(
@@ -1459,7 +1558,10 @@ mod tests {
     }
 
     use super::*;
-    use rusty_grid_core::noise_auth::NodeKeypair;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use rusty_grid_control::invite::MAX_FIELD_LEN;
+    use rusty_grid_core::noise_auth::{invite_payload_check_hex, NodeKeypair, RedactedBytes32};
 
     fn sample_invite() -> InviteToken {
         let kp = NodeKeypair::generate().unwrap();
@@ -1819,5 +1921,173 @@ mod tests {
             .unwrap(),
             (Some("10.0.0.5:8088".into()), Some("local-ticket".into()))
         );
+    }
+
+    #[test]
+    fn members_owner_cli_args_parse() {
+        let list = MembersCliArgs::try_parse_from(["members", "owner"]).unwrap();
+        assert!(matches!(
+            list.action,
+            MembersAction::Owner(MembersOwnerArgs {
+                target: None,
+                clear: false,
+                offline: false,
+                ..
+            })
+        ));
+        let set = MembersCliArgs::try_parse_from([
+            "members",
+            "owner",
+            "phone",
+            "--state-dir",
+            "/tmp/ox",
+            "--json",
+        ])
+        .unwrap();
+        match set.action {
+            MembersAction::Owner(a) => {
+                assert_eq!(a.target.as_deref(), Some("phone"));
+                assert!(!a.clear);
+                assert!(!a.offline);
+                assert_eq!(
+                    a.state_dir.as_deref(),
+                    Some(std::path::Path::new("/tmp/ox"))
+                );
+                assert!(a.json);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        let clear =
+            MembersCliArgs::try_parse_from(["members", "owner", "--clear", "--offline", "phone"])
+                .unwrap();
+        match clear.action {
+            MembersAction::Owner(a) => {
+                assert_eq!(a.target.as_deref(), Some("phone"));
+                assert!(a.clear);
+                assert!(a.offline);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ct1_apply_owner_request_local_live_reaper_and_offline() {
+        use rusty_grid_master::owner_request::OwnerAction;
+        use rusty_grid_master::reaper::ReaperConfig;
+        use rusty_grid_master::server::{AuthMode, MasterServer, MemberStore, ServerConfig};
+        use rusty_grid_master::SchedulerConfig;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let master_kp = NodeKeypair::generate().unwrap();
+        let phone_kp = NodeKeypair::generate().unwrap();
+        let store = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+        store
+            .ensure_local_host_admin(*phone_kp.public_key(), "phone", true)
+            .unwrap();
+
+        // 1. Live master running: reaper consumes `owner.request` and writes `owner.result`.
+        let mut cfg = ServerConfig::default()
+            .with_state_dir(dir.path().to_path_buf())
+            .with_auth_mode(AuthMode::Members)
+            .with_ephemeral_key(false)
+            .with_master_noise_key(master_kp)
+            .with_members(store.clone());
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.enable_p2p = false;
+        cfg.enable_discovery = false;
+        cfg.enable_web_ui = false;
+        let master = MasterServer::spawn_with_config(
+            cfg,
+            SchedulerConfig::default(),
+            ReaperConfig::new(Duration::from_millis(25), Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+
+        let set_outcome = apply_owner_request_local(
+            dir.path(),
+            OwnerAction::Set,
+            "phone",
+            false,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(set_outcome.ok);
+        assert_eq!(master.members().owner_keys(), vec![*phone_kp.public_key()]);
+        assert!(!dir.path().join("owner.request").exists());
+
+        // 2. Stopped master without `--offline`: reclaims `owner.request`, fails with `--offline`
+        //    guidance, and leaves `members.json` untouched so a busy live master cannot lose edits.
+        let _ = master.shutdown();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let err = apply_owner_request_local(
+            dir.path(),
+            OwnerAction::Clear,
+            "phone",
+            false,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("no running master answered; if it is stopped, repeat with --offline"),
+            "unexpected offline-required error: {err}"
+        );
+        assert!(!dir.path().join("owner.request").exists());
+        let still_marked = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+        assert_eq!(still_marked.owner_keys(), vec![*phone_kp.public_key()]);
+
+        // 3. Held `store.lock` with `--offline`: refuses without touching `members.json`.
+        let before_bytes = std::fs::read(dir.path().join("members.json")).unwrap();
+        let held_lock = rusty_grid_master::store::try_acquire_state_dir_lock(dir.path())
+            .unwrap()
+            .expect("acquire store.lock");
+        let lock_err = apply_owner_request_local(
+            dir.path(),
+            OwnerAction::Clear,
+            "phone",
+            true,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            lock_err.contains(
+                "a master is running on this state directory; run the command without --offline"
+            ),
+            "unexpected held-lock error: {lock_err}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("members.json")).unwrap(),
+            before_bytes,
+            "members.json must stay unchanged when store.lock is held"
+        );
+        drop(held_lock);
+
+        // 4. Stopped master with `--offline` and free `store.lock`: updates `members.json` directly.
+        let clear_outcome = apply_owner_request_local(
+            dir.path(),
+            OwnerAction::Clear,
+            "phone",
+            true,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+        assert!(clear_outcome.ok);
+        assert!(clear_outcome.owner_keys.is_empty());
+        assert!(!dir.path().join("owner.request").exists());
+
+        let reloaded = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+        assert!(reloaded.owner_keys().is_empty());
     }
 }

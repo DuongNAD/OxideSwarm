@@ -3001,3 +3001,159 @@ fn dashboard_bind_hint_names_port_and_flag_for_in_use_and_windows_reserved() {
         assert!(msg.contains("--dashboard-port <free port>"), "{msg}");
     }
 }
+
+#[tokio::test]
+async fn bug183_small_blob_store_cache_and_finished_outputs_leave_headroom_for_new_inputs() {
+    use crate::reaper::ReaperConfig;
+    use crate::scheduler::SchedulerConfig;
+    use rusty_grid_core::blob::{BlobFile, InputSource, TaskInput};
+    use rusty_grid_core::task::{ActionCacheKey, TaskResult};
+
+    // Mirrors `--blob-store-mb 1024` with default `--action-cache-mb 512` (2:1 ratio):
+    // without clamping the action cache to at most 1/4 of max_bytes, cache pins (1/2) plus
+    // terminal task output pins (1/2, BUG-182) pin 100% of the store, so a second upload evicts
+    // the first newly uploaded input before its task arrives.
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_web_ui(false)
+            .with_discovery(false)
+            .with_blob_store(dir.path(), 10_000)
+            .with_action_cache_max_bytes(5_000),
+        SchedulerConfig::default(),
+        ReaperConfig::new(Duration::from_secs(600), Duration::from_secs(600)),
+    )
+    .await
+    .unwrap();
+
+    let store = master.blob_store().expect("blob store enabled");
+    let cache = master.action_cache().expect("action cache enabled");
+    assert_eq!(
+        cache.stats().max_bytes,
+        2_500,
+        "action cache must be clamped to at most 1/4 of blob store max_bytes"
+    );
+
+    // Fill the action cache with five 1,000-byte cached outputs (5,000 B total if unclamped).
+    for i in 1..=5u8 {
+        let out_id = store.put(&vec![i; 1_000]).await.unwrap();
+        let mut res = TaskResult::success(Uuid::new_v4(), TaskId::new(), "", 1, false);
+        res.outputs.push(BlobFile {
+            path: format!("cached_{i}.bin"),
+            id: out_id,
+            size: 1_000,
+            executable: false,
+        });
+        assert!(cache.insert(ActionCacheKey([i; 32]), &res));
+    }
+
+    // Fill terminal output pins up to BUG-182's half-store bound (5,000 B).
+    for i in 11..=15u8 {
+        let out_id = store.put(&vec![i; 1_000]).await.unwrap();
+        store
+            .check_and_pin_outputs(&[out_id])
+            .unwrap()
+            .commit_terminal(TaskId::new())
+            .await;
+    }
+
+    // Two clients upload one 1,000-byte input each before either submits.
+    let in1 = store.put(&vec![0xE1; 1_000]).await.unwrap();
+    let in2 = store.put(&vec![0xE2; 1_000]).await.unwrap();
+
+    let mk_input = |id| {
+        vec![TaskInput {
+            path: "in.bin".into(),
+            source: InputSource::File {
+                id,
+                size: 1_000,
+                executable: false,
+            },
+        }]
+    };
+    let resolved1 = store.resolve_inputs(&mk_input(in1)).await;
+    assert!(
+        resolved1.is_ok(),
+        "first newly uploaded input must not be evicted before admission: {resolved1:?}"
+    );
+    let resolved2 = store.resolve_inputs(&mk_input(in2)).await;
+    assert!(
+        resolved2.is_ok(),
+        "second newly uploaded input must remain present for admission: {resolved2:?}"
+    );
+
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn bug183_master_startup_clamps_action_cache_to_quarter_and_keeps_default_unchanged() {
+    use crate::reaper::ReaperConfig;
+    use crate::scheduler::SchedulerConfig;
+
+    const MIB: u64 = 1024 * 1024;
+
+    // 1. Small store (`1024 MiB`) with default action cache (`512 MiB`) clamps to `256 MiB`.
+    let dir_small = tempfile::tempdir().unwrap();
+    let small = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_web_ui(false)
+            .with_discovery(false)
+            .with_blob_store(dir_small.path(), 1024 * MIB),
+        SchedulerConfig::default(),
+        ReaperConfig::new(Duration::from_secs(600), Duration::from_secs(600)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        small
+            .action_cache()
+            .expect("cache enabled")
+            .stats()
+            .max_bytes,
+        256 * MIB
+    );
+    let _ = small.shutdown();
+
+    // 2. Default store (`4096 MiB`) with default action cache (`512 MiB`) stays `512 MiB`.
+    let dir_default = tempfile::tempdir().unwrap();
+    let default_master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_web_ui(false)
+            .with_discovery(false)
+            .with_blob_store(
+                dir_default.path(),
+                crate::blob_store::DEFAULT_BLOB_STORE_MAX_BYTES,
+            ),
+        SchedulerConfig::default(),
+        ReaperConfig::new(Duration::from_secs(600), Duration::from_secs(600)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        default_master
+            .action_cache()
+            .expect("cache enabled")
+            .stats()
+            .max_bytes,
+        crate::action_cache::DEFAULT_ACTION_CACHE_MAX_BYTES
+    );
+    let _ = default_master.shutdown();
+
+    // 3. Zero-byte store clamps action cache to 0 (disabled).
+    let dir_zero = tempfile::tempdir().unwrap();
+    let zero_master = MasterServer::spawn_with_config(
+        ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            .with_web_ui(false)
+            .with_discovery(false)
+            .with_blob_store(dir_zero.path(), 0),
+        SchedulerConfig::default(),
+        ReaperConfig::new(Duration::from_secs(600), Duration::from_secs(600)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        zero_master.action_cache().is_none(),
+        "0-byte blob store must clamp action cache to disabled"
+    );
+    let _ = zero_master.shutdown();
+}

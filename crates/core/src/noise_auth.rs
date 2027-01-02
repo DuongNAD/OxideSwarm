@@ -50,8 +50,8 @@ use crate::cluster_auth::{
     auth_frame, config_detail, error_from_reject, handshake_read_error, hex_decode, hex_encode,
     path_exists_no_follow, random_bytes, read_auth_file_bounded, recv_auth_frame, reject_peer,
     save_auth_file_atomic, send_reject, split_auth_frame, SecretByteBuf, AUTH_VERSION_V3,
-    KIND_HELLO, KIND_REJECT, MAC_LEN, MAX_AUTH_FILE_BYTES, PRE_AUTH_MAX_FRAME, REJECT_AUTH_FAILED,
-    REJECT_AUTH_REQUIRED, REJECT_WRONG_MASTER_KEY,
+    KIND_HELLO, KIND_REJECT, MAC_LEN, MAX_AUTH_FILE_BYTES, MAX_REJECT_REASON, PRE_AUTH_MAX_FRAME,
+    REJECT_AUTH_FAILED, REJECT_AUTH_REQUIRED, REJECT_WRONG_MASTER_KEY,
 };
 use crate::error::{GridError, GridResult};
 use crate::protocol::{
@@ -851,6 +851,34 @@ where
     Ok(sk)
 }
 
+fn v3_error_from_reject(body: &[u8], purpose: HandshakePurpose) -> GridError {
+    let body = &body[..body.len().min(MAX_REJECT_REASON)];
+    let reason: String = String::from_utf8_lossy(body)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if reason == REJECT_AUTH_FAILED {
+        return match purpose {
+            HandshakePurpose::Member => GridError::AuthFailed(
+                "this device is no longer a member of this cluster (its key was revoked or is not \
+                 enrolled); ask an admin for a fresh invite and run `oxideswarm join`"
+                    .to_string(),
+            ),
+            HandshakePurpose::Enroll => GridError::AuthFailed(
+                "enrollment handshake was rejected by the master (authentication failed)"
+                    .to_string(),
+            ),
+        };
+    }
+    error_from_reject(body)
+}
+
 async fn v3_client_handshake_with_version_and_hash<T>(
     t: &mut MessageTransport<T>,
     node_key: &NodeKeypair,
@@ -884,7 +912,7 @@ where
     {
         if let Ok(Some(frame)) = recv_auth_frame(t).await {
             if let Some((KIND_REJECT, body)) = split_auth_frame(&frame) {
-                return Err(error_from_reject(body));
+                return Err(v3_error_from_reject(body, purpose));
             }
         }
         return Err(send_err.into());
@@ -906,7 +934,7 @@ where
     })?;
     match kind {
         KIND_NOISE_MSG2 => {}
-        KIND_REJECT => return Err(error_from_reject(body)),
+        KIND_REJECT => return Err(v3_error_from_reject(body, purpose)),
         _ => {
             return Err(GridError::AuthFailed(
                 "unexpected frame during OXS-AUTH v3 handshake".to_string(),
@@ -2293,5 +2321,73 @@ mod tests {
         assert!(PublicKey::from_hex(&"ab".repeat(33)).is_err());
         assert!(PublicKey::from_hex(&format!("{}zz", "ab".repeat(31))).is_err());
         assert!(PublicKey::from_hex(&"é".repeat(32)).is_err());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri: ring detects CPU features in C and assembly")]
+    async fn bug181_revoked_v3_member_reports_membership_not_cluster_secret() {
+        let master_kp = NodeKeypair::generate().unwrap();
+        let revoked_kp = NodeKeypair::generate().unwrap();
+        let (c_stream, s_stream) = tokio::io::duplex(4096);
+        let mut client_t = MessageTransport::new(c_stream);
+        let mut server_t = MessageTransport::new(s_stream);
+
+        let master_pub = *master_kp.public_key();
+        let server_fut =
+            async move { v3_server_handshake(&mut server_t, &master_kp, |_| false).await };
+        let client_fut = async move {
+            v3_client_handshake(
+                &mut client_t,
+                &revoked_kp,
+                &master_pub,
+                HandshakePurpose::Member,
+            )
+            .await
+        };
+
+        let (server_res, client_res) = tokio::join!(server_fut, client_fut);
+        assert!(server_res.is_err());
+        let err = client_res.unwrap_err().to_string();
+        assert!(
+            err.contains("no longer a member"),
+            "revoked v3 member must see membership text, got: {err}"
+        );
+        assert!(
+            !err.to_ascii_lowercase().contains("cluster secret"),
+            "revoked v3 member must not be told the cluster secret is wrong, got: {err}"
+        );
+
+        // Verify the master still sends only the generic `REJECT_AUTH_FAILED` frame to strangers.
+        let master_kp2 = NodeKeypair::generate().unwrap();
+        let stranger_kp = NodeKeypair::generate().unwrap();
+        let (c2, s2) = tokio::io::duplex(4096);
+        let mut ct2 = MessageTransport::new(c2);
+        let mut st2 = MessageTransport::new(s2);
+        let master_pub2 = *master_kp2.public_key();
+        let srv = tokio::spawn(async move {
+            let _ = v3_server_handshake(&mut st2, &master_kp2, |_| false).await;
+        });
+        let hello = build_v3_hello_frame(PROTOCOL_VERSION_CURRENT, HandshakePurpose::Member);
+        let params: snow::params::NoiseParams = NOISE_PATTERN.parse().unwrap();
+        let mut hs = snow::Builder::new(params)
+            .local_private_key(stranger_kp.private_bytes())
+            .unwrap()
+            .remote_public_key(master_pub2.as_bytes())
+            .unwrap()
+            .prologue(&hello)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut msg1 = [0u8; PRE_AUTH_MAX_FRAME];
+        let n = hs.write_message(&[], &mut msg1).unwrap();
+        ct2.send_raw_frame(hello).await.unwrap();
+        ct2.send_raw_frame(auth_frame(KIND_NOISE_MSG1, &[&msg1[..n]]))
+            .await
+            .unwrap();
+        let frame = recv_auth_frame(&mut ct2).await.unwrap().unwrap();
+        let (kind, body) = split_auth_frame(&frame).unwrap();
+        assert_eq!(kind, KIND_REJECT);
+        assert_eq!(body, REJECT_AUTH_FAILED.as_bytes());
+        srv.await.unwrap();
     }
 }

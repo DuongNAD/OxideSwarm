@@ -36,7 +36,7 @@ OxideSwarm offers two deployment paths:
 
 ## 2. Path A: Native Android Foreground Service App
 
-Located in `packaging/android/app/`, this is a Kotlin Android application prototype targeting modern Android (`compileSdk 34`, `minSdk 24`). Note: the Gradle project currently does not compile out of the box (see `AND-1` in [../../docs/BACKLOG.md](../../docs/BACKLOG.md)); use the Termux Background Daemon (Path B below) for a working Android worker today.
+Located in `packaging/android/app/`, this is a Kotlin Android application targeting modern Android (`compileSdk 34`, `minSdk 24`). The Gradle project builds a debug APK with `arm64-v8a` and `x86_64` JNI libraries, runs `lintDebug`, and runs JVM unit tests in the CI `android app` job (`AND-1`). Unified settings, live status, sleep evacuation, and emulator/phone verification remain open (`AND-2` to `AND-5` in [../../docs/BACKLOG.md](../../docs/BACKLOG.md)); use the Termux Background Daemon (Path B below) for a tested Android worker today.
 
 ### 2.1 Architectural Blueprint
 
@@ -96,10 +96,11 @@ Located in `packaging/android/app/`, this is a Kotlin Android application protot
 #### Step 1 - build the native worker library (mandatory):
 The Gradle project does not compile Rust. Without `liboxideworker.so` in `app/app/src/main/jniLibs/arm64-v8a/` the app reports "Native JNI library not loaded" or "Worker binary not found" and never joins the grid.
 ```bash
-# From the repository root (needs the Android NDK and the aarch64-linux-android Rust target; --check verifies them)
+# From the repository root (needs the Android NDK and the Rust targets; --check verifies them)
 packaging/android/build_android_jni.sh --check
-packaging/android/build_android_jni.sh --release
-# -> packaging/android/app/app/src/main/jniLibs/arm64-v8a/liboxideworker.so
+packaging/android/build_android_jni.sh --release --locked --target aarch64-linux-android
+packaging/android/build_android_jni.sh --release --locked --target x86_64-linux-android
+# -> packaging/android/app/app/src/main/jniLibs/{arm64-v8a,x86_64}/liboxideworker.so
 ```
 
 #### Step 2 - build the APK from CLI:
@@ -259,7 +260,8 @@ packaging/android/
 │   ├── build.gradle.kts           # Root build configuration
 │   ├── settings.gradle.kts        # Root settings configuration
 │   ├── gradle.properties          # JVM & AndroidX properties
-│   ├── gradlew                    # Standalone Gradle wrapper script
+│   ├── gradlew                    # Gradle wrapper script (Unix)
+│   ├── gradlew.bat                # Gradle wrapper script (Windows)
 │   ├── app/
 │   │   ├── build.gradle.kts       # App module build configuration (SDK 34 / 24)
 │   │   ├── proguard-rules.pro     # JNI & Service preservation rules

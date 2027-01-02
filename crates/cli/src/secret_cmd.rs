@@ -803,6 +803,13 @@ pub fn client_secret(
         Ok(outcome) => {
             set_default_client_v3_auth(v3_auth);
             set_default_client_local_v3_fallback(local_v3_fallback);
+            crate::handover_follow::set_default_client_master_addr_source(
+                crate::handover_follow::determine_client_master_source(
+                    config_file,
+                    section,
+                    master_addr,
+                ),
+            );
             announce_peer_secret(outcome, PeerRole::Client, master_addr);
             Ok(secret)
         }

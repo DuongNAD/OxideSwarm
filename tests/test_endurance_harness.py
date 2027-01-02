@@ -4140,5 +4140,441 @@ class Bug158LogHandleAndTicketTests(unittest.TestCase):
                 endurance.resolve_master_arg("@" + ticket)
 
 
+class Test139ProbeDetailAndKeptLogsTests(unittest.TestCase):
+    def test_probe_fault_pads_remain_unchanged(self) -> None:
+        self.assertEqual(endurance.SOAK_PROBE_FAULT_PAD_S, 30.0)
+        self.assertEqual(endurance.SOAK_PROBE_PRE_FAULT_PAD_S, 5.0)
+        self.assertEqual(endurance.SOAK_MIN_PROBE_FAULT_PAD_S, 5.0)
+        self.assertEqual(endurance.SOAK_MIN_PROBE_PRE_FAULT_PAD_S, 1.0)
+
+    def test_enrich_probe_samples_populates_task_id_worker_and_tries(self) -> None:
+        raw_probes = [
+            {"t_s": 1.0, "latency_ms": 120.0, "ok": True, "rc": 0, "task_id": "t-ok", "worker": "w0", "tries": 1},
+            {"t_s": 7.0, "latency_ms": 4200.0, "ok": True, "rc": 0, "task_id": "t-retried", "worker": "w1", "tries": 1},
+            {"t_s": 13.0, "latency_ms": 3100.0, "ok": True, "rc": 0, "task_id": "t-evac", "worker": None, "tries": None},
+            {"t_s": 19.0, "latency_ms": 2500.0, "ok": True, "rc": 0, "task_id": "t-audit-only", "worker": "w2", "tries": 1},
+            {"t_s": 25.0, "latency_ms": 50.0, "ok": False, "rc": 1, "task_id": None, "worker": None, "tries": 0},
+        ]
+        master_stats = {
+            "t-ok": {"retry_count": 0, "failover_count": 0, "evacuation_count": 0, "assigned_worker_id": "uuid-w0"},
+            "t-retried": {"retry_count": 2, "failover_count": 1, "evacuation_count": 0, "assigned_worker_id": "uuid-w1"},
+            "t-evac": {"retry_count": 0, "failover_count": 0, "evacuation_count": 1, "assigned_worker_id": "uuid-w2"},
+        }
+        master_audit = {
+            "requeued_task_ids": ["t-audit-only"],
+            "evacuated_task_ids": [],
+        }
+        enriched = endurance.enrich_probe_samples(
+            raw_probes,
+            master_task_stats=master_stats,
+            master_audit=master_audit,
+        )
+        self.assertEqual(len(enriched), 5)
+        self.assertEqual(enriched[0]["task_id"], "t-ok")
+        self.assertEqual(enriched[0]["worker"], "w0")
+        self.assertEqual(enriched[0]["tries"], 1)
+
+        self.assertEqual(enriched[1]["task_id"], "t-retried")
+        self.assertEqual(enriched[1]["worker"], "w1")
+        self.assertEqual(enriched[1]["tries"], 3)
+
+        self.assertEqual(enriched[2]["task_id"], "t-evac")
+        self.assertEqual(enriched[2]["worker"], "uuid-w2")
+        self.assertEqual(enriched[2]["tries"], 2)
+
+        self.assertEqual(enriched[3]["task_id"], "t-audit-only")
+        self.assertEqual(enriched[3]["worker"], "w2")
+        self.assertEqual(enriched[3]["tries"], 2)
+
+        self.assertIsNone(enriched[4]["task_id"])
+        self.assertIsNone(enriched[4]["worker"])
+        self.assertEqual(enriched[4]["tries"], 0)
+
+    def test_write_masked_master_logs_masks_addresses_paths_and_secrets(self) -> None:
+        secret_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        dash_tok = "dash_tok_secret_value_9876543210"
+        with tempfile.TemporaryDirectory() as td:
+            src0 = os.path.join(td, "master-0.log")
+            src1 = os.path.join(td, "master-1.log")
+            result_json = os.path.join(td, "results", "2027-01-02_soak-test.json")
+            ticket = '{"id":"0123456789abcdef0123456789abcdef","addrs":["192.168.1.50:8088"]}'
+            with open(src0, "w", encoding="utf-8") as f:
+                f.write(
+                    "\x1b[32mINFO\x1b[0m master listening on 127.0.0.1:18088 peer=192.168.1.42:55123\n"
+                    f"ipv6=[fe80::1234]:8088 secret={secret_hex} Authorization: Bearer {dash_tok}\n"
+                    f"ticket={ticket} invite=oxs1-invite:abcdefghijk1234567890.0123456789abcdef\n"
+                    f"path={td}\\secret.txt unix=/Users/alice/private/key.pem task_id=11111111-2222-3333-4444-555555555555\n"
+                )
+            with open(src1, "w", encoding="utf-8") as f:
+                f.write("INFO restarted master-1 peer=10.20.30.40:9000\n")
+
+            written = endurance.write_masked_master_logs(
+                result_json,
+                [("master-0", src0), ("master-1", src1), ("master-2", os.path.join(td, "missing.log"))],
+                forbidden=[td, secret_hex, dash_tok],
+            )
+            self.assertEqual(len(written), 2)
+            self.assertTrue(written[0].endswith("2027-01-02_soak-test.master-0.log"))
+            self.assertTrue(written[1].endswith("2027-01-02_soak-test.master-1.log"))
+            self.assertEqual(os.path.dirname(written[0]), os.path.dirname(result_json))
+
+            with open(written[0], encoding="utf-8") as f:
+                body0 = f.read()
+            with open(written[1], encoding="utf-8") as f:
+                body1 = f.read()
+            for leaked in (
+                secret_hex,
+                dash_tok,
+                "192.168.1.42",
+                "192.168.1.50",
+                "fe80::1234",
+                "10.20.30.40",
+                "/Users/alice",
+                "oxs1-invite:",
+                "\x1b[",
+            ):
+                self.assertNotIn(leaked, body0)
+                self.assertNotIn(leaked, body1)
+            self.assertIn("127.0.0.1:18088", body0)
+            self.assertIn("11111111-2222-3333-4444-555555555555", body0)
+            self.assertIn("<ip>:<port>", body0)
+            self.assertIn("<ip>:<port>", body1)
+            self.assertIn("<p2p-ticket>", body0)
+            self.assertIn("Bearer <redacted>", body0)
+            # Passing the masked logs through assert_record_private must succeed with zero hits.
+            endurance.assert_record_private(body0, forbidden=[td, secret_hex, dash_tok])
+            endurance.assert_record_private(body1, forbidden=[td, secret_hex, dash_tok])
+
+    def test_run_soak_keeps_master_logs_only_on_failure_and_records_probe_detail(self) -> None:
+        secret_tok = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef"
+
+        def _run_case(should_pass: bool):
+            with tempfile.TemporaryDirectory() as td:
+                result_target = os.path.join(td, "out", "soak-case.json")
+                work_root = os.path.join(td, "work")
+                os.makedirs(work_root, exist_ok=True)
+                probe_counter = {"n": 0}
+
+                class FakeSoakCluster:
+                    def __init__(self, _bin, workdir, **_kw):
+                        self.workdir = workdir
+                        os.makedirs(workdir, exist_ok=True)
+                        self._master_restarting = threading.Event()
+                        self._master_gen = 1
+                        self._api_snapshots_taken = 1
+                        self._api_snapshot_errors = []
+                        self._master_task_stats = {
+                            "tid-probe-1": {
+                                "retry_count": 1,
+                                "failover_count": 1,
+                                "evacuation_count": 0,
+                                "assigned_worker_id": "w-uuid-1",
+                            }
+                        }
+                        self.compactions = [{"before_bytes": 4096, "after_bytes": 1024}]
+                        self.forbidden_secrets = [secret_tok]
+                        self.dashboard_addr = "127.0.0.1:18080"
+                        with open(os.path.join(workdir, "master-0.log"), "w", encoding="utf-8") as mf:
+                            mf.write(f"INFO master started peer=192.168.77.88:9999 secret={secret_tok}\n")
+
+                    def start(self):
+                        return self
+
+                    def mark_soak_started(self, _t0):
+                        pass
+
+                    def active_pids(self):
+                        return {"master": os.getpid()}
+
+                    def dir_map(self):
+                        return {}
+
+                    def enter_submit(self, timeout=60.0):
+                        pass
+
+                    def exit_submit(self):
+                        pass
+
+                    def run_client(self, cli_args, timeout=120.0):
+                        if cli_args and cli_args[0] == "status":
+                            return subprocess.CompletedProcess(
+                                cli_args, 0, '{"pending_tasks": 0, "running_tasks": 0}', ""
+                            )
+                        probe_counter["n"] += 1
+                        tid = "tid-probe-%d" % probe_counter["n"]
+                        payload = json.dumps(
+                            {
+                                "task_id": tid,
+                                "worker_name": "jl2-win-2",
+                                "worker_id": "w-uuid-1",
+                                "stdout": "PROBE_OK\n",
+                            }
+                        )
+                        return subprocess.CompletedProcess(cli_args, 0, payload, "")
+
+                    def fetch_task_detail(self, tid):
+                        if tid == "tid-probe-1":
+                            return {"task_id": tid, "retry_count": 1, "assigned_worker_id": "w-uuid-1"}
+                        return {"task_id": tid, "retry_count": 0, "assigned_worker_id": "w-uuid-1"}
+
+                    def collect_remote_idle_and_samples(self):
+                        return {}
+
+                    def idle_disk_snapshot(self):
+                        return {
+                            "idle_blob_store_bytes": 0,
+                            "idle_worker_cache_bytes": {},
+                            "idle_sandbox_entries": {},
+                            "tmp_leftovers": {},
+                        }
+
+                    def snapshot_master_task_retries(self):
+                        return 1
+
+                    def stop(self):
+                        pass
+
+                    def remote_worker_metadata(self):
+                        return []
+
+                    def audit_master_logs(self, expected_task_ids=None):
+                        return {
+                            "unique_result_tasks": len(expected_task_ids or ()),
+                            "multi_result_tasks": {},
+                            "queue_record_errors": 0,
+                            "missing_from_master_results": [],
+                            "untracked_master_results": [],
+                            "requeued_task_ids": [],
+                            "evacuated_task_ids": [],
+                        }
+
+                    def master_log_paths(self):
+                        return [("master-0", os.path.join(self.workdir, "master-0.log"))]
+
+                    def leftover_pids(self):
+                        return []
+
+                    def leftover_process_trees(self):
+                        return []
+
+                args = types.SimpleNamespace(
+                    bin=sys.executable,
+                    worker_python=sys.executable,
+                    seed=1,
+                    workspaces=False,
+                    session_resume_hold_secs=None,
+                    rate_mbps=None,
+                    delay_ms=0.0,
+                    keep_workdir=False,
+                )
+                parsed_params = {
+                    "duration_s": 0.2,
+                    "sample_interval_s": 0.1,
+                    "probe_interval_s": 0.5,
+                    "fault_scale": 1.0,
+                    "load_scale": 0.1,
+                    "workers": 2,
+                    "slots": 2,
+                    "max_queue_size": 64,
+                    "blob_store_mb": 256,
+                    "blob_cache_mb": 128,
+                    "master_only": False,
+                }
+                fake_eval = {
+                    "all_passed": should_pass,
+                    "checks": {"4_probe_p99": {"passed": should_pass}},
+                }
+                with (
+                    mock.patch.object(endurance, "SoakCluster", FakeSoakCluster),
+                    mock.patch.object(endurance, "plan_soak_minute", return_value=[]),
+                    mock.patch.object(endurance, "plan_soak_faults", return_value=[]),
+                    mock.patch.object(endurance, "evaluate_soak_pass_checks", return_value=fake_eval),
+                    mock.patch.object(endurance.time, "sleep", return_value=None),
+                ):
+                    res = endurance.run_soak(
+                        args,
+                        work_root,
+                        parsed_params,
+                        failure_log_base_path=result_target,
+                    )
+
+                out_dir = os.path.dirname(result_target)
+                kept_path = os.path.join(out_dir, "soak-case.master-0.log")
+                if should_pass:
+                    self.assertNotIn("kept_master_logs", res)
+                    self.assertFalse(os.path.exists(kept_path))
+                else:
+                    self.assertEqual(res.get("kept_master_logs"), ["soak-case.master-0.log"])
+                    self.assertTrue(os.path.isfile(kept_path))
+                    with open(kept_path, encoding="utf-8") as f:
+                        log_text = f.read()
+                    self.assertNotIn("192.168.77.88", log_text)
+                    self.assertNotIn(secret_tok, log_text)
+                    self.assertIn("<ip>:<port>", log_text)
+                    self.assertIn("<redacted>", log_text)
+                    endurance.assert_record_private(log_text, forbidden=[work_root, secret_tok])
+
+                samples = res["probe_summary"]["samples"]
+                self.assertGreaterEqual(len(samples), 1)
+                first = samples[0]
+                self.assertEqual(first["task_id"], "tid-probe-1")
+                self.assertEqual(first["worker"], "jl2-win-2")
+                self.assertEqual(first["tries"], 2)
+
+        _run_case(should_pass=True)
+        _run_case(should_pass=False)
+
+    def test_masking_and_privacy_scanner_cover_ipv6_hostnames_mdns_paths_and_auth_tokens(self) -> None:
+        raw_samples = [
+            "peer=[fe80::1234:5678%en0]:55123 link=[fe80::1234:5678%12]:55123",
+            "bare=fe80::1234:5678 alt=2001:db8::1 ula=fd00::1",
+            "worker=worker-DESKTOP-AB12CD3 slot=DESKTOP-AB12CD3_0",
+            "mdns=Alexs-MacBook-Pro.local:8088 other=DESKTOP-EF45GH6.local",
+            "win=E:/ox-tmp/foo.txt home=C:/Users/Admin/work/file.bin",
+            "http://127.0.0.1:8080/api/status?token=superSecretQueryTok99&foo=1&token=secondTok88",
+            "X-API-Key: mySecretApiKey12345 Authorization: Bearer myBearerTok98765",
+            "invite=OXS1-INVITE:AbCdEfGhIjKlMnOpQrStUvWxYz",
+        ]
+        # 1. Raw unmasked samples MUST trigger assert_record_private before masking.
+        for sample in raw_samples:
+            with self.assertRaises(ValueError, msg="raw sample should fail privacy scan: %s" % sample):
+                endurance.assert_record_private(sample, forbidden=["DESKTOP-AB12CD3"])
+
+        # 2. Masked samples MUST scrub every secret/address/path/host while keeping loopback, timestamps, and http:// URLs intact.
+        combined = "\n".join(raw_samples) + "\n2027-01-02T13:49:08Z ok [::1]:8088 ::1 http://127.0.0.1:8080/ok"
+        masked = endurance.redact_text(combined, extra_secrets=["DESKTOP-AB12CD3"])
+        for leaked in (
+            "fe80::1234:5678",
+            "%en0",
+            "%12",
+            "2001:db8::1",
+            "fd00::1",
+            "DESKTOP-AB12CD3",
+            "Alexs-MacBook-Pro.local",
+            "DESKTOP-EF45GH6.local",
+            "E:/ox-tmp/foo.txt",
+            "C:/Users/Admin",
+            "superSecretQueryTok99",
+            "secondTok88",
+            "mySecretApiKey12345",
+            "myBearerTok98765",
+            "OXS1-INVITE:",
+        ):
+            self.assertNotIn(leaked, masked)
+        self.assertIn("2027-01-02T13:49:08Z", masked)
+        self.assertIn("[::1]:8088", masked)
+        self.assertIn(" ::1 ", masked)
+        self.assertIn("http://127.0.0.1:8080/api/status?token=<redacted>&foo=1&token=<redacted>", masked)
+        self.assertIn("http://127.0.0.1:8080/ok", masked)
+        self.assertIn("X-API-Key: <redacted>", masked)
+        self.assertIn("Bearer <redacted>", masked)
+        self.assertIn("<host>:<port>", masked)
+        self.assertIn("<host>", masked)
+        endurance.assert_record_private(masked, forbidden=["DESKTOP-AB12CD3"])
+
+    def test_quarantined_master_log_excluded_from_kept_and_returns_exit_code_2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src_log = os.path.join(td, "master-0.log")
+            with open(src_log, "w", encoding="utf-8") as f:
+                f.write("INFO still-has-leak\n")
+            target = os.path.join(td, "out", "soak-q.json")
+            quarantined_paths: list = []
+
+            # Simulate a surviving privacy hit after masking so write_masked_master_logs quarantines the file.
+            fake_hit = [{"field": "master-0:1", "reason": "simulated surviving token"}]
+            with mock.patch.object(endurance, "_scan_string_privacy", return_value=fake_hit):
+                clean_written = endurance.write_masked_master_logs(
+                    target,
+                    [("master-0", src_log)],
+                    forbidden=[],
+                    quarantined_out=quarantined_paths,
+                )
+
+            self.assertEqual(clean_written, [])
+            self.assertEqual(len(quarantined_paths), 1)
+            self.assertIn(".quarantine.", os.path.basename(quarantined_paths[0]))
+            self.assertTrue(os.path.isfile(quarantined_paths[0]))
+            self.assertFalse(os.path.exists(os.path.join(td, "out", "soak-q.master-0.log")))
+
+            # Verify cmd_soak returns exit code 2 whenever soak_res records quarantined_master_logs.
+            fake_soak_res = {
+                "passed": False,
+                "actual_duration_s": 1.0,
+                "fault_plan": [],
+                "faults_executed": [],
+                "fault_errors": [],
+                "master_audit": {},
+                "compactions": [],
+                "pass_checks": {"4_probe_p99": {"passed": False}},
+                "probe_summary": {"count": 0, "ok_count": 0, "samples": []},
+                "resource_summary": {},
+                "samples": [],
+                "quarantined_master_logs": [os.path.basename(quarantined_paths[0])],
+            }
+            fake_args = types.SimpleNamespace(
+                bin=sys.executable,
+                worker_python=sys.executable,
+                seed=1,
+                duration="60s",
+                fault_scale=1.0,
+                load_scale=1.0,
+                sample_interval=None,
+                probe_interval=None,
+                workers=1,
+                slots=1,
+                workspaces=False,
+                max_queue_size=None,
+                blob_store_mb=256,
+                blob_cache_mb=128,
+                session_resume_hold_secs=None,
+                rate_mbps=None,
+                delay_ms=0.0,
+                rtt_ms=None,
+                link="loopback",
+                label="",
+                work_dir=td,
+                keep_workdir=False,
+                out=target,
+                no_write=True,
+                master_only=False,
+                expect_workers=None,
+                control_listen=None,
+                secret_file=None,
+            )
+            fake_parsed = {
+                "duration_s": 60.0,
+                "fault_scale": 1.0,
+                "load_scale": 1.0,
+                "sample_interval_s": 5.0,
+                "probe_interval_s": 6.0,
+                "workers": 1,
+                "slots": 1,
+                "max_queue_size": 100,
+                "blob_store_mb": 256,
+                "blob_cache_mb": 128,
+                "master_only": False,
+                "link": "loopback",
+                "expect_workers": [],
+            }
+            fake_meta = {
+                "started": datetime.datetime(2027, 1, 2, tzinfo=datetime.timezone.utc),
+                "git": {},
+                "version": "0.5.1",
+                "hw": {},
+                "os_facts": {},
+                "av_realtime": False,
+                "loopback_rtt_ms": 0.1,
+            }
+            with (
+                mock.patch.object(endurance, "validate_soak_args", return_value=fake_parsed),
+                mock.patch.object(endurance, "_prepare_work_root", return_value=(td, {"ok": True})),
+                mock.patch.object(endurance, "_collect_env_metadata", return_value=fake_meta),
+                mock.patch.object(endurance, "run_soak", return_value=fake_soak_res),
+                mock.patch.object(endurance, "_save_or_print_record", return_value=False),
+            ):
+                rc = endurance.cmd_soak(fake_args)
+            self.assertEqual(rc, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
