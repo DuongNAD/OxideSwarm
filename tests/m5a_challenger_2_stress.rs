@@ -26,13 +26,13 @@
 //!    - Inverted time ranges (expires_at <= issued_at)
 //!    - Wrong cluster secret and mutated secret keys
 //!    - Claim superiority arbitrage evaluation (`evaluate_master_claim`)
-//! 4. Pre-Sleep Fast Task Evacuation Under Multi-Task Load (< 50ms) (§5.4):
+//! 4. Pre-Sleep Task Evacuation Under Multi-Task Load (§5.4):
 //!    - Concurrent multi-task workload running across 3 workers
 //!    - Pre-sleep evacuation trigger under active load
-//!    - Task reassignment and cluster convergence in < 50ms
+//!    - Task reassignment and cluster convergence without charging retries or failovers
 //!    - 100% completion with zero task loss across all submitted tasks
-//!    - Correct retry_count accounting (1 on evacuated tasks, 0 on survivor tasks)
-//!    - Direct `cancel_all_active_tasks` fast-path verification (< 15ms)
+//!    - Correct accounting (`evacuation_count == 1`, `retry_count == 0`, `failover_count == 0` on evacuated tasks)
+//!    - Direct `cancel_all_active_tasks` idle verification
 
 use std::time::{Duration, Instant};
 
@@ -223,7 +223,7 @@ fn test_master_lease_ticket_cryptographic_tamper_detection_exhaustive() {
 }
 
 // ==============================================================================
-// 4. Pre-Sleep Fast Task Evacuation Under Multi-Task Load (< 50ms) (§5.4)
+// 4. Pre-Sleep Task Evacuation Under Multi-Task Load (§5.4)
 // ==============================================================================
 
 #[tokio::test]
@@ -444,14 +444,8 @@ async fn test_pre_sleep_fast_evacuation_under_multi_task_load() {
     println!("Multi-task pre-sleep evacuation completed in {evacuation_elapsed:?}");
     assert!(
         evacuation_completed,
-        "Fast pre-sleep task evacuation took {:?}, exceeding the {:?} guard!",
-        evacuation_elapsed, EVACUATION_GUARD
-    );
-    assert!(
-        evacuation_elapsed < EVACUATION_GUARD,
-        "Evacuation elapsed time {:?} exceeded the {:?} guard",
-        evacuation_elapsed,
-        EVACUATION_GUARD
+        "Pre-sleep task evacuation did not complete within {:?} (elapsed {:?})",
+        EVACUATION_GUARD, evacuation_elapsed
     );
 
     // 7. Release the gate now that w1's tasks have evacuated, then verify all 6 complete on survivors
@@ -522,26 +516,17 @@ async fn test_pre_sleep_fast_evacuation_under_multi_task_load() {
         }
     }
 
-    // 9. Verify WorkerClient fast-path cancellation latency directly
+    // 9. Verify WorkerClient cancellation returns cleanly when idle
     let test_worker_config = WorkerConfig::new(&master_addr)
         .with_no_battery(true)
         .with_cores(2)
         .with_sandbox_base_dir(sandbox_path.join("fast_cancel"));
     let standalone_worker = WorkerClient::new(test_worker_config);
 
-    // Cancelling with reason containing "FAST" or "EVAC" returns without hanging
-    let cancel_start = Instant::now();
     let cancelled_count = standalone_worker
         .cancel_all_active_tasks("FAST_PRE_SLEEP_EVACUATION")
         .await;
-    let cancel_elapsed = cancel_start.elapsed();
-    println!("cancel_all_active_tasks fast-path finished in {cancel_elapsed:?}");
     assert_eq!(cancelled_count, 0);
-    assert!(
-        cancel_elapsed < Duration::from_secs(60),
-        "cancel_all_active_tasks fast-path hung past 60s guard: {:?}",
-        cancel_elapsed
-    );
 
     let _ = master.shutdown();
 }

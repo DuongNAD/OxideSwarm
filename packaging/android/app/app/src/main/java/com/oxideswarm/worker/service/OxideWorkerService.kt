@@ -23,6 +23,8 @@ import com.oxideswarm.worker.settings.SavedWorkerSettings
 import com.oxideswarm.worker.settings.WorkerSettings
 import com.oxideswarm.worker.util.SystemInfoHelper
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class OxideWorkerService : Service(), WorkerEngineListener {
@@ -57,7 +59,12 @@ class OxideWorkerService : Service(), WorkerEngineListener {
 
     // Mobile telemetry cache and listeners
     private var batteryReceiver: BroadcastReceiver? = null
+    private var deviceIdleReceiver: BroadcastReceiver? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
+    private val powerEventExecutor = Executors.newSingleThreadExecutor()
+    private val deviceIdleDispatcher = DeviceIdleDispatcher { isIdle ->
+        OxideWorkerBridge.onDeviceIdleModeChanged(isIdle)
+    }
     private var currentBatteryPct: Int = -1
     private var currentBatteryTemp: Float = Float.NaN
     private var currentIsCharging: Boolean = false
@@ -171,6 +178,45 @@ class OxideWorkerService : Service(), WorkerEngineListener {
                 Log.w(TAG, "Failed to register thermal status listener", e)
             }
         }
+
+        // 3. Device Idle (Doze) Sleep/Wake Monitoring (AND-3, design 0128 AN3)
+        deviceIdleReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                val isIdle = pm.isDeviceIdleMode
+                val active = isRunning.get() && activeEngine === OxideWorkerBridge
+                if (!active) return
+
+                val pendingResult = goAsync()
+                try {
+                    powerEventExecutor.execute {
+                        try {
+                            val delivered = deviceIdleDispatcher.dispatch(
+                                isWorkerActive = isRunning.get() && activeEngine === OxideWorkerBridge,
+                                isIdle = isIdle
+                            )
+                            if (delivered) {
+                                Log.i(TAG, "Delivered Android device idle transition (isIdle=$isIdle) to native worker")
+                                statusHandler.post { pollBridgeStatus() }
+                            }
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "Failed delivering device idle transition (isIdle=$isIdle)", e)
+                        } finally {
+                            pendingResult.finish()
+                        }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    pendingResult.finish()
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            this,
+            deviceIdleReceiver,
+            IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -329,6 +375,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
 
         currentConfig = config
         isRunning.set(true)
+        deviceIdleDispatcher.reset()
 
         val storageCtx = WorkerSettings.deviceProtectedContext(this)
         // Choose optimal engine: In-Process JNI if available (immune to PPK), or ManagedProcessRunner
@@ -381,6 +428,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         statusHandler.removeCallbacks(statusPollRunnable)
         if (!isRunning.get()) return
         isRunning.set(false)
+        deviceIdleDispatcher.reset()
 
         activeEngine?.stop()
         activeEngine = null
@@ -483,6 +531,16 @@ class OxideWorkerService : Service(), WorkerEngineListener {
             }
             batteryReceiver = null
         }
+
+        deviceIdleReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (e: Exception) {
+                Log.w(TAG, "Error unregistering device idle receiver", e)
+            }
+            deviceIdleReceiver = null
+        }
+        powerEventExecutor.shutdownNow()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && thermalListener != null) {
             try {

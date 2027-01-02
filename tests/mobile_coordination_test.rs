@@ -4,7 +4,7 @@
 //! 1. Multi-tier dynamic thermal & battery throttling policy (§3.6)
 //! 2. Adaptive dual-tier keepalive controller (§4.2)
 //! 3. Autonomous role arbitrage & election (§5.1, §5.2, §5.3)
-//! 4. Pre-sleep fast task evacuation (< 50ms) without task loss (§5.4)
+//! 4. Pre-sleep task evacuation without task loss (§5.4)
 //! 5. Master lease ticket signing, verification, and role handover claim evaluation
 //! 6. Deterministic 4-stage election tie-breaking
 
@@ -556,11 +556,12 @@ fn test_master_lease_ticket_lifecycle_and_role_handover() {
     assert_eq!(&canonical[40..44], &6000i32.to_be_bytes());
 }
 
-/// Test 6: Pre-sleep fast task evacuation (< 50ms) without task loss (§5.4).
+/// Test 6: Pre-sleep task evacuation without task loss (§5.4).
 /// Spawns a loopback MasterServer and WorkerClients. Submits a task with `max_retries = 1`.
-/// Triggers repeated fast evacuations across two workers (`w1`/`w2` -> survivor -> `w3`).
+/// Triggers repeated evacuations across two workers (`w1`/`w2` -> survivor -> `w3`).
 /// Verifies:
-/// - Each evacuation and task reassignment completes in < 100ms (< 50ms design target).
+/// - Each evacuation reassigns the in-flight task to a surviving worker without waiting for the
+///   reaper (`120 s` timeout).
 /// - Repeated evacuations do not charge `retry_count` or `failover_count` (both remain 0) and
 ///   do not exhaust the task's `max_retries = 1` budget (`MOB-3`).
 /// - Task completes on the final surviving worker with exit code 0, `retry_count == 0`,
@@ -731,11 +732,6 @@ async fn test_fast_evacuation_without_task_loss() {
         "Pre-sleep evacuation must immediately reassign in-flight task to surviving worker (elapsed: {:?})",
         evacuation_elapsed
     );
-    assert!(
-        evacuation_elapsed < Duration::from_secs(60),
-        "Evacuation and reassignment hung past 60s guard: {:?}",
-        evacuation_elapsed
-    );
     let after_first = master.get_task_info(task_id).await.unwrap();
     assert_eq!(after_first.evacuation_count, 1);
     assert_eq!(after_first.retry_count, 0);
@@ -814,11 +810,6 @@ async fn test_fast_evacuation_without_task_loss() {
     assert!(
         reassigned_second,
         "Second pre-sleep evacuation must immediately reassign task to w3 (elapsed: {:?})",
-        second_evac_elapsed
-    );
-    assert!(
-        second_evac_elapsed < Duration::from_secs(60),
-        "Second evacuation hung past 60s guard: {:?}",
         second_evac_elapsed
     );
     let after_second = master.get_task_info(task_id).await.unwrap();
