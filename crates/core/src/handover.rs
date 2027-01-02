@@ -331,6 +331,19 @@ impl HandoverState {
     }
 
     /// Atomically writes and syncs `handover.json` at `path` with private permissions.
+    ///
+    /// On Unix, writes a mode-`0600` temp file in the parent directory, calls `sync_all()` on the
+    /// file, renames it over `path`, and opens + calls `sync_all()` on the parent directory (a
+    /// failed directory sync is returned as an error because `role: moved` is the handover commit
+    /// point).
+    ///
+    /// On Windows, delegates to [`crate::private_file::write_private_replace`], which writes a
+    /// protected-DACL temp file, calls `sync_all()` (`FlushFileBuffers`) on the file, closes it,
+    /// and replaces `path` via `std::fs::rename` (`MoveFileExW(MOVEFILE_REPLACE_EXISTING)`).
+    /// Windows has no user-space directory `fsync`: NTFS records the rename in its metadata
+    /// journal, though the rename entry itself is not explicitly forced to non-volatile media
+    /// before `write_private_replace` returns (the same OS boundary documented by
+    /// `rusty_grid_master::store::sync_dir`).
     pub fn save_file(&self, path: &Path) -> Result<(), HandoverError> {
         self.validate()?;
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -418,12 +431,20 @@ fn write_private_atomic_unix(path: &Path, parent: &Path, data: &[u8]) -> Result<
             source,
         });
     }
-    // Best-effort directory sync so the rename survives a power loss.
+    // Sync the parent directory so the rename survives a power loss. For `role: moved` this is
+    // the handover commit point, so a failed directory open or sync must fail the commit.
     let mut dir_opts = OpenOptions::new();
     dir_opts.read(true).custom_flags(libc::O_NOFOLLOW);
-    if let Ok(dir_file) = dir_opts.open(parent) {
-        let _ = dir_file.sync_all();
-    }
+    let dir_file = dir_opts.open(parent).map_err(|source| HandoverError::Io {
+        path: parent.to_path_buf(),
+        op: "open parent directory",
+        source,
+    })?;
+    dir_file.sync_all().map_err(|source| HandoverError::Io {
+        path: parent.to_path_buf(),
+        op: "sync parent directory",
+        source,
+    })?;
     Ok(())
 }
 
