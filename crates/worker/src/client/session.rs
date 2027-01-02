@@ -556,6 +556,21 @@ fn p2p_target_display(ticket: &str) -> String {
     }
 }
 
+struct SessionControlState {
+    last_pause_announce: Option<tokio::time::Instant>,
+    handback_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    handback_notify: Arc<tokio::sync::Notify>,
+    handback_guards: Vec<AbortOnDrop>,
+    pending_resume_reconnect: bool,
+}
+
+struct SessionCloseState {
+    farewell: Option<WorkerMessage>,
+    presleep_ack: Option<crate::power::PowerAckGuard>,
+    presleep_hard_deadline: Option<tokio::time::Instant>,
+    detected_wake_jump: Option<Duration>,
+}
+
 impl WorkerClient {
     pub(super) fn spawn_limits_probe_poller(
         &self,
@@ -1543,83 +1558,13 @@ impl WorkerClient {
     /// silently dead peer, reports live mobile telemetry, and obeys the local shutdown signal.
     /// Returns `Ok(())` only for the local shutdown; every other way out is an error the
     /// supervisor answers by reconnecting.
-    pub(super) async fn run_session(
-        &mut self,
-        mut session: Session,
-        heartbeat_interval: Duration,
-        shutdown_rx: &mut watch::Receiver<bool>,
-        power_events_rx: &mut Option<mpsc::Receiver<crate::power::SystemPowerEvent>>,
-    ) -> GridResult<()> {
-        let worker_id = self.worker_id;
-        if self.current_session_hold_secs.load(Ordering::Acquire) == 0 {
-            self.expire_resume_window("reconnected to a Master with session-resume disabled")
-                .await;
-        }
-        // Blob requests ride the data queue: the QUIC data stream, never the control stream.
-        // Snapshot the outbox and publish `blob_client` + `session_data_tx` while holding the
-        // outbox lock before clearing `resume_window_active` so a task finishing right as the
-        // session starts never sees both `session_data_tx == None` and `resume_window_active == false`.
-        let blob_client = self
-            .master_has_blobs
-            .load(Ordering::Acquire)
-            .then(|| BlobClient::new(session.data_tx.clone()));
-        let (buffered_checkpoints, buffered_results) = {
-            let mut outbox = self
-                .pending_resume_outbox
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            outbox.cancelled.clear();
-            let cps: Vec<(TaskId, WorkerMessage)> = outbox.checkpoints.drain().collect();
-            let res: Vec<BufferedTaskResult> = outbox.results.clone();
-            *self.blob_client.write().unwrap_or_else(|e| e.into_inner()) = blob_client.clone();
-            *self
-                .session_data_tx
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = Some(session.data_tx.clone());
-            *self
-                .session_live_tx
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = Some(session.live_tx.clone());
-            self.resume_window_active.store(false, Ordering::Release);
-            (cps, res)
-        };
-        self.resume_deadline = None;
-
-        let adaptive_keepalive = self
-            .negotiated_features()
-            .contains(ProtocolCapabilities::ADAPTIVE_KEEPALIVE);
-        let heartbeat_handle = spawn_adaptive_heartbeat_task(
-            worker_id,
-            heartbeat_interval,
-            session.control_tx.clone(),
-            Arc::clone(&self.heartbeat_tracker),
-            adaptive_keepalive.then(|| self.mobile.clone()),
-        );
-
-        let mut dead_after =
-            self.dead_peer_timeout(self.current_keepalive_interval(heartbeat_interval));
-        let mut wake_detector = WakeDetector::new(Arc::clone(&self.wake_clock));
-        let mut detected_wake_jump: Option<Duration> = None;
-        let mut watchdog = tokio::time::interval(
-            (dead_after / 8).clamp(Duration::from_millis(25), Duration::from_secs(1)),
-        );
-        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut telemetry = if self.initial_telemetry_delay > Duration::ZERO {
-            tokio::time::interval_at(
-                tokio::time::Instant::now() + self.initial_telemetry_delay,
-                MOBILE_TELEMETRY_CHECK_INTERVAL,
-            )
-        } else {
-            tokio::time::interval(MOBILE_TELEMETRY_CHECK_INTERVAL)
-        };
-        telemetry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // `Register` carries only `MobileCapabilities` (no `network_type`, `battery_temperature`,
-        // or tiers), so send one `MobileTelemetry` right after `RegisterAck` when the Master
-        // announced `mobile-telemetry` (unless a test configured `initial_telemetry_delay`).
+    fn send_initial_mobile_telemetry(
+        &self,
+        worker_id: uuid::Uuid,
+        session: &Session,
+    ) -> Option<MobileLiveStatus> {
         let mut last_reported: Option<MobileLiveStatus> = None;
-        // Only to a Master that said it can read the report (an older one would drop us for it).
-        let report_telemetry = self.master_takes_mobile_telemetry.load(Ordering::Acquire);
-        if report_telemetry && self.initial_telemetry_delay.is_zero() {
+        if self.initial_telemetry_delay.is_zero() {
             if let Some(status) = self.mobile.live_status() {
                 let report = WorkerMessage::MobileTelemetry {
                     worker_id,
@@ -1636,50 +1581,18 @@ impl WorkerClient {
                 }
             }
         }
-        self.control.clear_session_pause_rejection();
-        self.sync_and_evaluate_limits(true).await;
-        // Subscribe BEFORE spawning the session task loop and immediately check whether a
-        // pause happened during reconnect or the resume grace window so surviving resumed tasks
-        // are handed back cleanly on session start instead of running to completion while paused.
-        let mut control_rx = self.control.subscribe();
-        let mut last_pause_announce: Option<tokio::time::Instant> = None;
-        if let Some(reason) = self.control.active_pause_or_hold_reason() {
-            self.announce_pause_or_hold(&session, &reason, &mut last_pause_announce);
-        }
-        let handback_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let handback_notify = Arc::new(tokio::sync::Notify::new());
-        let mut _handback_guards: Vec<AbortOnDrop> = Vec::new();
-        if let Some(reason) = self.control.active_pause_handback_reason() {
-            if let Some(h) = self
-                .spawn_hand_back_running_tasks_on_pause(
-                    &reason,
-                    session.data_tx.clone(),
-                    Arc::clone(&handback_in_flight),
-                    Arc::clone(&handback_notify),
-                )
-                .await
-            {
-                _handback_guards.push(AbortOnDrop::new(h));
-            }
-        }
-        let mut pending_resume_reconnect = false;
-        let mut pause_expiry_tick = tokio::time::interval(Duration::from_secs(1));
-        pause_expiry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut limit_eval_tick = tokio::time::interval(
-            self.config
-                .limit_eval_interval
-                .max(Duration::from_millis(50)),
-        );
-        limit_eval_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        last_reported
+    }
 
-        let mut farewell: Option<WorkerMessage> = None;
-        let mut presleep_ack: Option<crate::power::PowerAckGuard> = None;
-        let mut presleep_hard_deadline: Option<tokio::time::Instant> = None;
-        let _outbox_flush_guard = (!buffered_checkpoints.is_empty()
-            || !buffered_results.is_empty())
-        .then(|| {
-            let data_tx = session.data_tx.clone();
-            let flush_blob_client = blob_client.clone();
+    fn spawn_outbox_flush_guard(
+        &self,
+        data_tx: mpsc::Sender<WorkerMessage>,
+        blob_client: Option<Arc<BlobClient>>,
+        buffered_checkpoints: Vec<(TaskId, WorkerMessage)>,
+        buffered_results: Vec<BufferedTaskResult>,
+    ) -> Option<AbortOnDrop> {
+        (!buffered_checkpoints.is_empty() || !buffered_results.is_empty()).then(|| {
+            let flush_blob_client = blob_client;
             let flush_runner = Arc::clone(&self.runner);
             let flush_outbox = Arc::clone(&self.pending_resume_outbox);
             AbortOnDrop::new(tokio::spawn(async move {
@@ -1752,406 +1665,358 @@ impl WorkerClient {
                     }
                 }
             }))
-        });
+        })
+    }
 
-        let outcome: GridResult<()> = loop {
-            tokio::select! {
-                event = session.inbound_rx.recv() => {
-                    match event {
-                        Some(Inbound::Message(msg)) => match *msg {
-                            MasterMessage::HeartbeatAck { timestamp } => {
-                                self.heartbeat_tracker.record_ack(timestamp, current_epoch_secs());
-                            }
-                            MasterMessage::Shutdown { reason, .. } => {
-                                // The Master is going away (not the worker): keep `farewell = None`
-                                // so we close cleanly without sending `WorkerMessage::Disconnecting`,
-                                // preserving any `SESSION_RESUME` tasks/outbox without triggering
-                                // evacuation on the master.
-                                warn!(reason = %reason, "Master announced its shutdown; disconnecting and waiting for it to return");
-                                self.master_shutdown_announced = true;
-                                break Err(GridError::ConnectionClosed);
-                            }
-                            MasterMessage::AssignTask { task } => {
-                                debug!(task_id = %task.id, "AssignTask received; dispatching runner");
-                                let checkpoint = task.latest_checkpoint.clone();
-                                self.handle_assign_task_with_checkpoint(task, checkpoint, session.data_tx.clone()).await;
-                            }
-                            MasterMessage::AssignTaskWithCheckpoint { task, latest_checkpoint } => {
-                                debug!(task_id = %task.id, "AssignTaskWithCheckpoint received; dispatching runner");
-                                let checkpoint = latest_checkpoint.or_else(|| task.latest_checkpoint.clone());
-                                self.handle_assign_task_with_checkpoint(task, checkpoint, session.data_tx.clone()).await;
-                            }
-                            MasterMessage::CancelTask { task_id, reason } => {
-                                debug!(task_id = %task_id, reason = ?reason, "CancelTask received; aborting task");
-                                self.handle_cancel_task(task_id, reason).await;
-                            }
-                            MasterMessage::RegisterAck { .. } => {
-                                warn!("Unexpected RegisterAck during active connection");
-                            }
-                            MasterMessage::RoleHandoverAck { accepted, reason, .. } => {
-                                info!(accepted, reason = ?reason, "Received RoleHandoverAck from master");
-                            }
-                            MasterMessage::UnknownVariant { tag, ref raw_bytes } => {
-                                warn!(tag, bytes_len = raw_bytes.len(), "Ignoring unknown MasterMessage variant");
-                            }
-                            MasterMessage::BlobReply { request_id, reply } => {
-                                let delivered = blob_client
-                                    .as_ref()
-                                    .is_some_and(|client| client.deliver(request_id, reply));
-                                if !delivered {
-                                    debug!(request_id, "Blob reply for a request nobody waits for");
-                                }
-                            }
-                        },
-                        Some(Inbound::Closed(lane)) => {
-                            info!(lane, "Master closed the connection (EOF)");
-                            break Err(GridError::ConnectionClosed);
-                        }
-                        Some(Inbound::Failed(lane, e)) => {
-                            warn!(lane, error = %e, "Connection error");
-                            break Err(e.into());
-                        }
-                        None => break Err(GridError::ConnectionClosed),
+    async fn handle_session_inbound_event(
+        &mut self,
+        event: Option<Inbound>,
+        session: &Session,
+        blob_client: &Option<Arc<BlobClient>>,
+    ) -> Option<GridResult<()>> {
+        match event {
+            Some(Inbound::Message(msg)) => match *msg {
+                MasterMessage::HeartbeatAck { timestamp } => {
+                    self.heartbeat_tracker
+                        .record_ack(timestamp, current_epoch_secs());
+                }
+                MasterMessage::Shutdown { reason, .. } => {
+                    // The Master is going away (not the worker): keep `farewell = None`
+                    // so we close cleanly without sending `WorkerMessage::Disconnecting`,
+                    // preserving any `SESSION_RESUME` tasks/outbox without triggering
+                    // evacuation on the master.
+                    warn!(reason = %reason, "Master announced its shutdown; disconnecting and waiting for it to return");
+                    self.master_shutdown_announced = true;
+                    return Some(Err(GridError::ConnectionClosed));
+                }
+                MasterMessage::AssignTask { task } => {
+                    debug!(task_id = %task.id, "AssignTask received; dispatching runner");
+                    let checkpoint = task.latest_checkpoint.clone();
+                    self.handle_assign_task_with_checkpoint(
+                        task,
+                        checkpoint,
+                        session.data_tx.clone(),
+                    )
+                    .await;
+                }
+                MasterMessage::AssignTaskWithCheckpoint {
+                    task,
+                    latest_checkpoint,
+                } => {
+                    debug!(task_id = %task.id, "AssignTaskWithCheckpoint received; dispatching runner");
+                    let checkpoint = latest_checkpoint.or_else(|| task.latest_checkpoint.clone());
+                    self.handle_assign_task_with_checkpoint(
+                        task,
+                        checkpoint,
+                        session.data_tx.clone(),
+                    )
+                    .await;
+                }
+                MasterMessage::CancelTask { task_id, reason } => {
+                    debug!(task_id = %task_id, reason = ?reason, "CancelTask received; aborting task");
+                    self.handle_cancel_task(task_id, reason).await;
+                }
+                MasterMessage::RegisterAck { .. } => {
+                    warn!("Unexpected RegisterAck during active connection");
+                }
+                MasterMessage::RoleHandoverAck {
+                    accepted, reason, ..
+                } => {
+                    info!(accepted, reason = ?reason, "Received RoleHandoverAck from master");
+                }
+                MasterMessage::UnknownVariant { tag, ref raw_bytes } => {
+                    warn!(
+                        tag,
+                        bytes_len = raw_bytes.len(),
+                        "Ignoring unknown MasterMessage variant"
+                    );
+                }
+                MasterMessage::BlobReply { request_id, reply } => {
+                    let delivered = blob_client
+                        .as_ref()
+                        .is_some_and(|client| client.deliver(request_id, reply));
+                    if !delivered {
+                        debug!(request_id, "Blob reply for a request nobody waits for");
                     }
                 }
+            },
+            Some(Inbound::Closed(lane)) => {
+                info!(lane, "Master closed the connection (EOF)");
+                return Some(Err(GridError::ConnectionClosed));
+            }
+            Some(Inbound::Failed(lane, e)) => {
+                warn!(lane, error = %e, "Connection error");
+                return Some(Err(e.into()));
+            }
+            None => return Some(Err(GridError::ConnectionClosed)),
+        }
+        None
+    }
 
-                // Dead-peer watchdog + PWR-2 wake detector:
-                // 1) If wall-clock jumped more than 2x the effective heartbeat interval ahead of
-                //    `Instant`, the host resumed from sleep on a platform whose monotonic clock
-                //    pauses during suspend (macOS/Linux): drop the stale connection and reconnect
-                //    immediately instead of waiting for `dead_after`.
-                // 2) Otherwise, nothing received for `dead_after` (and no frame upload making
-                //    progress) means the Master is gone even though the socket still accepts writes.
-                _ = watchdog.tick() => {
-                    let effective_hb = self.current_keepalive_interval(heartbeat_interval);
-                    if let Some(jump) = wake_detector.observe(effective_hb) {
-                        let threshold = effective_hb.saturating_mul(WAKE_JUMP_HEARTBEAT_FACTOR);
-                        warn!(
-                            worker_id = %worker_id,
-                            wake_jump_secs = jump.as_secs_f32(),
-                            threshold_secs = threshold.as_secs_f32(),
-                            heartbeat_interval_secs = effective_hb.as_secs(),
-                            "Detected system wake from sleep (wall-clock jumped ahead of monotonic clock); dropping stale connection to reconnect immediately"
-                        );
-                        detected_wake_jump = Some(jump);
-                        *self
-                            .pending_wake_jump
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(jump);
-                        self.wake_reconnect_pending.store(true, Ordering::Release);
-                        break Err(GridError::HeartbeatTimeout {
-                            worker_id,
-                            last_seen_secs: jump.as_secs(),
-                        });
-                    }
-                    dead_after = dead_after.max(self.dead_peer_timeout(effective_hb));
-                    let silence = session.clock.silence();
-                    if silence > dead_after {
-                        warn!(
-                            silent_secs = silence.as_secs_f32(),
-                            limit_secs = dead_after.as_secs_f32(),
-                            "Master has been silent for too long; dropping the connection to reconnect"
-                        );
-                        break Err(GridError::HeartbeatTimeout {
-                            worker_id,
-                            last_seen_secs: silence.as_secs(),
-                        });
-                    }
+    fn handle_session_watchdog_tick(
+        &mut self,
+        worker_id: uuid::Uuid,
+        heartbeat_interval: Duration,
+        wake_detector: &mut WakeDetector,
+        detected_wake_jump: &mut Option<Duration>,
+        dead_after: &mut Duration,
+        session: &Session,
+    ) -> Option<GridResult<()>> {
+        let effective_hb = self.current_keepalive_interval(heartbeat_interval);
+        if let Some(jump) = wake_detector.observe(effective_hb) {
+            let threshold = effective_hb.saturating_mul(WAKE_JUMP_HEARTBEAT_FACTOR);
+            warn!(
+                worker_id = %worker_id,
+                wake_jump_secs = jump.as_secs_f32(),
+                threshold_secs = threshold.as_secs_f32(),
+                heartbeat_interval_secs = effective_hb.as_secs(),
+                "Detected system wake from sleep (wall-clock jumped ahead of monotonic clock); dropping stale connection to reconnect immediately"
+            );
+            *detected_wake_jump = Some(jump);
+            *self
+                .pending_wake_jump
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(jump);
+            self.wake_reconnect_pending.store(true, Ordering::Release);
+            return Some(Err(GridError::HeartbeatTimeout {
+                worker_id,
+                last_seen_secs: jump.as_secs(),
+            }));
+        }
+        *dead_after = (*dead_after).max(self.dead_peer_timeout(effective_hb));
+        let silence = session.clock.silence();
+        if silence > *dead_after {
+            warn!(
+                silent_secs = silence.as_secs_f32(),
+                limit_secs = (*dead_after).as_secs_f32(),
+                "Master has been silent for too long; dropping the connection to reconnect"
+            );
+            return Some(Err(GridError::HeartbeatTimeout {
+                worker_id,
+                last_seen_secs: silence.as_secs(),
+            }));
+        }
+        None
+    }
+
+    async fn handle_session_control_event(
+        &mut self,
+        worker_id: uuid::Uuid,
+        ev: Result<crate::control::ControlEvent, tokio::sync::broadcast::error::RecvError>,
+        session: &Session,
+        ctrl_state: &mut SessionControlState,
+    ) -> Option<GridResult<()>> {
+        let last_pause_announce = &mut ctrl_state.last_pause_announce;
+        let handback_in_flight = &ctrl_state.handback_in_flight;
+        let handback_notify = &ctrl_state.handback_notify;
+        let handback_guards = &mut ctrl_state.handback_guards;
+        let pending_resume_reconnect = &mut ctrl_state.pending_resume_reconnect;
+        match ev {
+            Ok(crate::control::ControlEvent::PauseHandBack { reason }) => {
+                self.announce_pause_or_hold(session, &reason, last_pause_announce);
+                if let Some(h) = self
+                    .spawn_hand_back_running_tasks_on_pause(
+                        &reason,
+                        session.data_tx.clone(),
+                        Arc::clone(handback_in_flight),
+                        Arc::clone(handback_notify),
+                    )
+                    .await
+                {
+                    handback_guards.retain(|g| !g.is_finished());
+                    handback_guards.push(AbortOnDrop::new(h));
                 }
-
-                // Live battery / thermal state: tell the Master whenever it changed.
-                _ = telemetry.tick(), if report_telemetry => {
-                    let current = self.mobile.live_status();
-                    if current != last_reported {
-                        if let Some(ref status) = current {
-                            let report = WorkerMessage::MobileTelemetry {
-                                worker_id,
-                                battery_pct: status.battery_pct,
-                                is_charging: status.is_charging,
-                                thermal_throttled: status.thermal_throttled,
-                                battery_temperature: status.battery_temperature,
-                                network_type: status.network_type.clone(),
-                                battery_tier: status.battery_tier,
-                                thermal_tier: status.thermal_tier,
-                            };
-                            if session.control_tx.try_send(report).is_ok() {
-                                last_reported = current;
-                            }
-                        }
-                    }
+            }
+            Ok(crate::control::ControlEvent::HoldAnnounce { reason }) => {
+                if last_pause_announce.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                    self.announce_pause_or_hold(session, &reason, last_pause_announce);
                 }
-
-                // Local pause / resume control transitions (`design 0113` D2/D3).
-                ev = control_rx.recv() => {
-                    match ev {
-                        Ok(crate::control::ControlEvent::PauseHandBack { reason }) => {
-                            self.announce_pause_or_hold(&session, &reason, &mut last_pause_announce);
-                            if let Some(h) = self
-                                .spawn_hand_back_running_tasks_on_pause(
-                                    &reason,
-                                    session.data_tx.clone(),
-                                    Arc::clone(&handback_in_flight),
-                                    Arc::clone(&handback_notify),
-                                )
-                                .await
-                            {
-                                _handback_guards.retain(|g| !g.is_finished());
-                                _handback_guards.push(AbortOnDrop::new(h));
-                            }
-                        }
-                        Ok(crate::control::ControlEvent::HoldAnnounce { reason }) => {
-                            if last_pause_announce.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-                                self.announce_pause_or_hold(&session, &reason, &mut last_pause_announce);
-                            }
-                        }
-                        Ok(crate::control::ControlEvent::LimitsUpdated) => {
-                            self.probe_refresh_notify.notify_one();
-                            self.sync_and_evaluate_limits(true).await;
-                            if let Some(reason) = self.control.active_pause_or_hold_reason() {
-                                if last_pause_announce.is_none() {
-                                    self.announce_pause_or_hold(
-                                        &session,
-                                        &reason,
-                                        &mut last_pause_announce,
-                                    );
-                                }
-                            } else {
-                                last_pause_announce = None;
-                                if self.should_reconnect_after_hold_clears(&session).await {
-                                    info!(
-                                        worker_id = %worker_id,
-                                        "Worker limits updated and hold cleared; closing session to re-register immediately"
-                                    );
-                                    self.resume_reconnect_pending.store(true, Ordering::Release);
-                                    break Err(GridError::ConnectionClosed);
-                                }
-                            }
-                        }
-                        Ok(crate::control::ControlEvent::ResumeReconnect) => {
-                            if !self.control.is_paused_or_held() {
-                                last_pause_announce = None;
-                            }
-                            if handback_in_flight.load(Ordering::Acquire) > 0 {
-                                pending_resume_reconnect = true;
-                            } else if self.should_reconnect_after_hold_clears(&session).await {
-                                info!(
-                                    worker_id = %worker_id,
-                                    "Worker resumed while held back; closing session to re-register immediately"
-                                );
-                                self.resume_reconnect_pending.store(true, Ordering::Release);
-                                break Err(GridError::ConnectionClosed);
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            // Events were dropped: re-read the current state instead of the lost
-                            // events, so a pause is never missed and a resume is never stuck.
-                            if let Some(reason) = self.control.active_pause_or_hold_reason() {
-                                self.announce_pause_or_hold(
-                                    &session,
-                                    &reason,
-                                    &mut last_pause_announce,
-                                );
-                            } else {
-                                last_pause_announce = None;
-                            }
-                            if let Some(reason) = self.control.active_pause_handback_reason() {
-                                if let Some(h) = self
-                                    .spawn_hand_back_running_tasks_on_pause(
-                                        &reason,
-                                        session.data_tx.clone(),
-                                        Arc::clone(&handback_in_flight),
-                                        Arc::clone(&handback_notify),
-                                    )
-                                    .await
-                                {
-                                    _handback_guards.retain(|g| !g.is_finished());
-                                    _handback_guards.push(AbortOnDrop::new(h));
-                                }
-                            } else if handback_in_flight.load(Ordering::Acquire) > 0 {
-                                pending_resume_reconnect = true;
-                            } else if self.control.take_session_pause_rejection()
-                                && self.active_task_table.read().await.is_empty()
-                            {
-                                self.resume_reconnect_pending.store(true, Ordering::Release);
-                                break Err(GridError::ConnectionClosed);
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+            }
+            Ok(crate::control::ControlEvent::LimitsUpdated) => {
+                self.probe_refresh_notify.notify_one();
+                self.sync_and_evaluate_limits(true).await;
+                if let Some(reason) = self.control.active_pause_or_hold_reason() {
+                    if last_pause_announce.is_none() {
+                        self.announce_pause_or_hold(session, &reason, last_pause_announce);
                     }
-                }
-
-                _ = limit_eval_tick.tick() => {
-                    self.sync_and_evaluate_limits(true).await;
-                    if let Some(reason) = self.control.active_pause_or_hold_reason() {
-                        if last_pause_announce
-                            .is_none_or(|t| t.elapsed() >= PAUSE_ANNOUNCE_REFRESH_INTERVAL)
-                        {
-                            self.announce_pause_or_hold(&session, &reason, &mut last_pause_announce);
-                        }
-                    } else {
-                        last_pause_announce = None;
-                        if self.should_reconnect_after_hold_clears(&session).await {
-                            info!(
-                                worker_id = %worker_id,
-                                "Contributor limit hold cleared; closing session to re-register immediately"
-                            );
-                            self.resume_reconnect_pending.store(true, Ordering::Release);
-                            break Err(GridError::ConnectionClosed);
-                        }
-                    }
-                }
-
-                _ = self.limits_reeval_notify.notified() => {
-                    self.sync_and_evaluate_limits(true).await;
-                    if let Some(reason) = self.control.active_pause_or_hold_reason() {
-                        self.announce_pause_or_hold(&session, &reason, &mut last_pause_announce);
-                    } else {
-                        last_pause_announce = None;
-                        if self.should_reconnect_after_hold_clears(&session).await {
-                            info!(
-                                worker_id = %worker_id,
-                                "Completed task idle check cleared hold; closing session to re-register immediately"
-                            );
-                            self.resume_reconnect_pending.store(true, Ordering::Release);
-                            break Err(GridError::ConnectionClosed);
-                        }
-                    }
-                }
-
-                _ = handback_notify.notified(), if pending_resume_reconnect => {
-                    if handback_in_flight.load(Ordering::Acquire) == 0 {
-                        pending_resume_reconnect = false;
-                        session.flush_data_queue_briefly(Duration::from_millis(500)).await;
-                        if self.should_reconnect_after_hold_clears(&session).await {
-                            info!(
-                                worker_id = %worker_id,
-                                "Worker resumed after pause hand-back finished; closing session to re-register immediately"
-                            );
-                            self.resume_reconnect_pending.store(true, Ordering::Release);
-                            break Err(GridError::ConnectionClosed);
-                        }
-                    }
-                }
-
-                _ = pause_expiry_tick.tick() => {
-                    let _ = self.control.check_pause_expiry();
-                    if !self.control.is_paused_or_held() {
-                        last_pause_announce = None;
-                    }
-                    if pending_resume_reconnect && handback_in_flight.load(Ordering::Acquire) == 0 {
-                        pending_resume_reconnect = false;
-                        session.flush_data_queue_briefly(Duration::from_millis(500)).await;
-                    }
-                    if self.should_reconnect_after_hold_clears(&session).await {
+                } else {
+                    *last_pause_announce = None;
+                    if self.should_reconnect_after_hold_clears(session).await {
                         info!(
                             worker_id = %worker_id,
-                            "Worker pause expired or hand-back finished while held back; closing session to re-register immediately"
+                            "Worker limits updated and hold cleared; closing session to re-register immediately"
                         );
                         self.resume_reconnect_pending.store(true, Ordering::Release);
-                        break Err(GridError::ConnectionClosed);
-                    }
-                }
-
-                // OS pre-sleep / wake power notifications (`design 0121` D4, `PWR-3`).
-                ev = crate::power::recv_power_event(power_events_rx) => {
-                    match ev {
-                        crate::power::SystemPowerEvent::WillSleep { ack } => {
-                            let hard_deadline = tokio::time::Instant::now()
-                                + crate::power::PRESLEEP_ACK_HARD_DEADLINE;
-                            self.keep_awake.set_suspended(true);
-                            info!(
-                                worker_id = %worker_id,
-                                "System sleep notice received; draining active tasks and notifying Master"
-                            );
-                            let drain_budget = hard_deadline
-                                .saturating_duration_since(tokio::time::Instant::now())
-                                .min(crate::power::PRESLEEP_DRAIN_BUDGET);
-                            let drained = self.drain_active_tasks_for_shutdown(drain_budget).await;
-                            if drained > 0
-                                || session.data_tx.capacity() < session.data_tx.max_capacity()
-                            {
-                                let flush_budget = hard_deadline
-                                    .saturating_duration_since(tokio::time::Instant::now())
-                                    .min(crate::power::PRESLEEP_FLUSH_BUDGET);
-                                if !flush_budget.is_zero() {
-                                    session.flush_data_queue_briefly(flush_budget).await;
-                                }
-                            }
-                            farewell = Some(WorkerMessage::Disconnecting {
-                                worker_id,
-                                reason: crate::power::SYSTEM_SLEEP_DISCONNECT_REASON.to_string(),
-                            });
-                            presleep_ack = ack;
-                            presleep_hard_deadline = Some(hard_deadline);
-                            self.host_sleeping = true;
-                            break Err(GridError::ConnectionClosed);
-                        }
-                        crate::power::SystemPowerEvent::DidWake => {
-                            info!(
-                                worker_id = %worker_id,
-                                "System wake notice received during active session; dropping stale connection to reconnect immediately"
-                            );
-                            self.host_sleeping = false;
-                            let ka = Arc::clone(&self.keep_awake);
-                            drop(tokio::task::spawn_blocking(move || ka.set_suspended(false)));
-                            self.power_wake_reconnect_pending
-                                .store(true, Ordering::Release);
-                            break Err(GridError::ConnectionClosed);
-                        }
-                        crate::power::SystemPowerEvent::SleepCancelled => {
-                            debug!(
-                                worker_id = %worker_id,
-                                "System sleep cancelled while session is active; continuing"
-                            );
-                            self.host_sleeping = false;
-                            let ka = Arc::clone(&self.keep_awake);
-                            drop(tokio::task::spawn_blocking(move || ka.set_suspended(false)));
-                        }
-                    }
-                }
-
-                // External shutdown signal
-                res = shutdown_rx.changed() => {
-                    if res.is_ok() && *shutdown_rx.borrow() {
-                        let evac_reason = current_evacuation_reason();
-                        if evac_reason.is_none() {
-                            let drained = self
-                                .drain_active_tasks_for_shutdown(Duration::from_secs(2))
-                                .await;
-                            if drained > 0 {
-                                let flush_deadline =
-                                    tokio::time::Instant::now() + Duration::from_millis(500);
-                                while session.data_tx.capacity() < session.data_tx.max_capacity()
-                                    && !session.data_tx.is_closed()
-                                    && tokio::time::Instant::now() < flush_deadline
-                                {
-                                    tokio::time::sleep(Duration::from_millis(5)).await;
-                                }
-                            }
-                        }
-                        let reason = evac_reason
-                            .unwrap_or_else(|| "Graceful worker shutdown".to_string());
-                        info!(worker_id = %worker_id, reason = %reason, "Worker shutdown initiated; notifying Master");
-                        farewell = Some(WorkerMessage::Disconnecting {
-                            worker_id,
-                            reason,
-                        });
-                        break Ok(());
-                    } else if res.is_err() {
-                        break Ok(());
+                        return Some(Err(GridError::ConnectionClosed));
                     }
                 }
             }
-        };
+            Ok(crate::control::ControlEvent::ResumeReconnect) => {
+                if !self.control.is_paused_or_held() {
+                    *last_pause_announce = None;
+                }
+                if handback_in_flight.load(Ordering::Acquire) > 0 {
+                    *pending_resume_reconnect = true;
+                } else if self.should_reconnect_after_hold_clears(session).await {
+                    info!(
+                        worker_id = %worker_id,
+                        "Worker resumed while held back; closing session to re-register immediately"
+                    );
+                    self.resume_reconnect_pending.store(true, Ordering::Release);
+                    return Some(Err(GridError::ConnectionClosed));
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                // Events were dropped: re-read the current state instead of the lost
+                // events, so a pause is never missed and a resume is never stuck.
+                if let Some(reason) = self.control.active_pause_or_hold_reason() {
+                    self.announce_pause_or_hold(session, &reason, last_pause_announce);
+                } else {
+                    *last_pause_announce = None;
+                }
+                if let Some(reason) = self.control.active_pause_handback_reason() {
+                    if let Some(h) = self
+                        .spawn_hand_back_running_tasks_on_pause(
+                            &reason,
+                            session.data_tx.clone(),
+                            Arc::clone(handback_in_flight),
+                            Arc::clone(handback_notify),
+                        )
+                        .await
+                    {
+                        handback_guards.retain(|g| !g.is_finished());
+                        handback_guards.push(AbortOnDrop::new(h));
+                    }
+                } else if handback_in_flight.load(Ordering::Acquire) > 0 {
+                    *pending_resume_reconnect = true;
+                } else if self.control.take_session_pause_rejection()
+                    && self.active_task_table.read().await.is_empty()
+                {
+                    self.resume_reconnect_pending.store(true, Ordering::Release);
+                    return Some(Err(GridError::ConnectionClosed));
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+        }
+        None
+    }
 
-        // Subtract any detected sleep duration (`PWR-2`) from the session-resume grace window so a
-        // worker waking after the Master already expired its hold window cancels stale runs cleanly
-        // before reconnecting instead of keeping them alive for a full fresh grace window.
+    async fn handle_session_power_event(
+        &mut self,
+        worker_id: uuid::Uuid,
+        ev: crate::power::SystemPowerEvent,
+        session: &Session,
+        close_state: &mut SessionCloseState,
+    ) -> Option<GridResult<()>> {
+        let farewell = &mut close_state.farewell;
+        let presleep_ack = &mut close_state.presleep_ack;
+        let presleep_hard_deadline = &mut close_state.presleep_hard_deadline;
+        match ev {
+            crate::power::SystemPowerEvent::WillSleep { ack } => {
+                let hard_deadline =
+                    tokio::time::Instant::now() + crate::power::PRESLEEP_ACK_HARD_DEADLINE;
+                self.keep_awake.set_suspended(true);
+                info!(
+                    worker_id = %worker_id,
+                    "System sleep notice received; draining active tasks and notifying Master"
+                );
+                let drain_budget = hard_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(crate::power::PRESLEEP_DRAIN_BUDGET);
+                let drained = self.drain_active_tasks_for_shutdown(drain_budget).await;
+                if drained > 0 || session.data_tx.capacity() < session.data_tx.max_capacity() {
+                    let flush_budget = hard_deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(crate::power::PRESLEEP_FLUSH_BUDGET);
+                    if !flush_budget.is_zero() {
+                        session.flush_data_queue_briefly(flush_budget).await;
+                    }
+                }
+                *farewell = Some(WorkerMessage::Disconnecting {
+                    worker_id,
+                    reason: crate::power::SYSTEM_SLEEP_DISCONNECT_REASON.to_string(),
+                });
+                *presleep_ack = ack;
+                *presleep_hard_deadline = Some(hard_deadline);
+                self.host_sleeping = true;
+                return Some(Err(GridError::ConnectionClosed));
+            }
+            crate::power::SystemPowerEvent::DidWake => {
+                info!(
+                    worker_id = %worker_id,
+                    "System wake notice received during active session; dropping stale connection to reconnect immediately"
+                );
+                self.host_sleeping = false;
+                let ka = Arc::clone(&self.keep_awake);
+                drop(tokio::task::spawn_blocking(move || ka.set_suspended(false)));
+                self.power_wake_reconnect_pending
+                    .store(true, Ordering::Release);
+                return Some(Err(GridError::ConnectionClosed));
+            }
+            crate::power::SystemPowerEvent::SleepCancelled => {
+                debug!(
+                    worker_id = %worker_id,
+                    "System sleep cancelled while session is active; continuing"
+                );
+                self.host_sleeping = false;
+                let ka = Arc::clone(&self.keep_awake);
+                drop(tokio::task::spawn_blocking(move || ka.set_suspended(false)));
+            }
+        }
+        None
+    }
+
+    async fn handle_session_shutdown_signal(
+        &mut self,
+        worker_id: uuid::Uuid,
+        res: Result<(), tokio::sync::watch::error::RecvError>,
+        shutdown_requested: bool,
+        session: &Session,
+        farewell: &mut Option<WorkerMessage>,
+    ) -> Option<GridResult<()>> {
+        if res.is_ok() && shutdown_requested {
+            let evac_reason = current_evacuation_reason();
+            if evac_reason.is_none() {
+                let drained = self
+                    .drain_active_tasks_for_shutdown(Duration::from_secs(2))
+                    .await;
+                if drained > 0 {
+                    let flush_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                    while session.data_tx.capacity() < session.data_tx.max_capacity()
+                        && !session.data_tx.is_closed()
+                        && tokio::time::Instant::now() < flush_deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            }
+            let reason = evac_reason.unwrap_or_else(|| "Graceful worker shutdown".to_string());
+            info!(worker_id = %worker_id, reason = %reason, "Worker shutdown initiated; notifying Master");
+            *farewell = Some(WorkerMessage::Disconnecting { worker_id, reason });
+            return Some(Ok(()));
+        } else if res.is_err() {
+            return Some(Ok(()));
+        }
+        None
+    }
+
+    async fn finalize_session_close(
+        &mut self,
+        session: Session,
+        heartbeat_handle: crate::HeartbeatHandle,
+        outcome: GridResult<()>,
+        shutdown_requested: bool,
+        close_state: SessionCloseState,
+    ) -> GridResult<()> {
+        let detected_wake_jump = close_state.detected_wake_jump;
+        let farewell = close_state.farewell;
+        let presleep_ack = close_state.presleep_ack;
+        let presleep_hard_deadline = close_state.presleep_hard_deadline;
         let grace = self
             .effective_resume_grace()
             .saturating_sub(detected_wake_jump.unwrap_or(Duration::ZERO));
         if outcome.is_err()
-            && !*shutdown_rx.borrow()
+            && !shutdown_requested
             && current_evacuation_reason().is_none()
             && !self.host_sleeping
             && !self.resume_reconnect_pending.load(Ordering::Acquire)
@@ -2206,6 +2071,408 @@ impl WorkerClient {
         drop(presleep_ack);
 
         outcome
+    }
+
+    fn handle_session_telemetry_tick(
+        &self,
+        worker_id: uuid::Uuid,
+        session: &Session,
+        last_reported: &mut Option<MobileLiveStatus>,
+    ) {
+        let current = self.mobile.live_status();
+        if current != *last_reported {
+            if let Some(ref status) = current {
+                let report = WorkerMessage::MobileTelemetry {
+                    worker_id,
+                    battery_pct: status.battery_pct,
+                    is_charging: status.is_charging,
+                    thermal_throttled: status.thermal_throttled,
+                    battery_temperature: status.battery_temperature,
+                    network_type: status.network_type.clone(),
+                    battery_tier: status.battery_tier,
+                    thermal_tier: status.thermal_tier,
+                };
+                if session.control_tx.try_send(report).is_ok() {
+                    *last_reported = current;
+                }
+            }
+        }
+    }
+
+    async fn handle_session_limit_eval_tick(
+        &mut self,
+        worker_id: uuid::Uuid,
+        session: &Session,
+        ctrl_state: &mut SessionControlState,
+    ) -> Option<GridResult<()>> {
+        self.sync_and_evaluate_limits(true).await;
+        if let Some(reason) = self.control.active_pause_or_hold_reason() {
+            if ctrl_state
+                .last_pause_announce
+                .is_none_or(|t| t.elapsed() >= PAUSE_ANNOUNCE_REFRESH_INTERVAL)
+            {
+                self.announce_pause_or_hold(session, &reason, &mut ctrl_state.last_pause_announce);
+            }
+        } else {
+            ctrl_state.last_pause_announce = None;
+            if self.should_reconnect_after_hold_clears(session).await {
+                info!(
+                    worker_id = %worker_id,
+                    "Contributor limit hold cleared; closing session to re-register immediately"
+                );
+                self.resume_reconnect_pending.store(true, Ordering::Release);
+                return Some(Err(GridError::ConnectionClosed));
+            }
+        }
+        None
+    }
+
+    async fn handle_session_limits_reeval(
+        &mut self,
+        worker_id: uuid::Uuid,
+        session: &Session,
+        ctrl_state: &mut SessionControlState,
+    ) -> Option<GridResult<()>> {
+        self.sync_and_evaluate_limits(true).await;
+        if let Some(reason) = self.control.active_pause_or_hold_reason() {
+            self.announce_pause_or_hold(session, &reason, &mut ctrl_state.last_pause_announce);
+        } else {
+            ctrl_state.last_pause_announce = None;
+            if self.should_reconnect_after_hold_clears(session).await {
+                info!(
+                    worker_id = %worker_id,
+                    "Completed task idle check cleared hold; closing session to re-register immediately"
+                );
+                self.resume_reconnect_pending.store(true, Ordering::Release);
+                return Some(Err(GridError::ConnectionClosed));
+            }
+        }
+        None
+    }
+
+    async fn handle_session_handback_notified(
+        &mut self,
+        worker_id: uuid::Uuid,
+        session: &Session,
+        ctrl_state: &mut SessionControlState,
+    ) -> Option<GridResult<()>> {
+        if ctrl_state.handback_in_flight.load(Ordering::Acquire) == 0 {
+            ctrl_state.pending_resume_reconnect = false;
+            session
+                .flush_data_queue_briefly(Duration::from_millis(500))
+                .await;
+            if self.should_reconnect_after_hold_clears(session).await {
+                info!(
+                    worker_id = %worker_id,
+                    "Worker resumed after pause hand-back finished; closing session to re-register immediately"
+                );
+                self.resume_reconnect_pending.store(true, Ordering::Release);
+                return Some(Err(GridError::ConnectionClosed));
+            }
+        }
+        None
+    }
+
+    async fn handle_session_pause_expiry_tick(
+        &mut self,
+        worker_id: uuid::Uuid,
+        session: &Session,
+        ctrl_state: &mut SessionControlState,
+    ) -> Option<GridResult<()>> {
+        let _ = self.control.check_pause_expiry();
+        if !self.control.is_paused_or_held() {
+            ctrl_state.last_pause_announce = None;
+        }
+        if ctrl_state.pending_resume_reconnect
+            && ctrl_state.handback_in_flight.load(Ordering::Acquire) == 0
+        {
+            ctrl_state.pending_resume_reconnect = false;
+            session
+                .flush_data_queue_briefly(Duration::from_millis(500))
+                .await;
+        }
+        if self.should_reconnect_after_hold_clears(session).await {
+            info!(
+                worker_id = %worker_id,
+                "Worker pause expired or hand-back finished while held back; closing session to re-register immediately"
+            );
+            self.resume_reconnect_pending.store(true, Ordering::Release);
+            return Some(Err(GridError::ConnectionClosed));
+        }
+        None
+    }
+
+    async fn publish_session_and_drain_outbox(
+        &mut self,
+        session: &Session,
+    ) -> (
+        Option<Arc<BlobClient>>,
+        Vec<(TaskId, WorkerMessage)>,
+        Vec<BufferedTaskResult>,
+    ) {
+        if self.current_session_hold_secs.load(Ordering::Acquire) == 0 {
+            self.expire_resume_window("reconnected to a Master with session-resume disabled")
+                .await;
+        }
+        // Blob requests ride the data queue: the QUIC data stream, never the control stream.
+        // Snapshot the outbox and publish `blob_client` + `session_data_tx` while holding the
+        // outbox lock before clearing `resume_window_active` so a task finishing right as the
+        // session starts never sees both `session_data_tx == None` and `resume_window_active == false`.
+        let blob_client = self
+            .master_has_blobs
+            .load(Ordering::Acquire)
+            .then(|| BlobClient::new(session.data_tx.clone()));
+        let (buffered_checkpoints, buffered_results) = {
+            let mut outbox = self
+                .pending_resume_outbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            outbox.cancelled.clear();
+            let cps: Vec<(TaskId, WorkerMessage)> = outbox.checkpoints.drain().collect();
+            let res: Vec<BufferedTaskResult> = outbox.results.clone();
+            *self.blob_client.write().unwrap_or_else(|e| e.into_inner()) = blob_client.clone();
+            *self
+                .session_data_tx
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(session.data_tx.clone());
+            *self
+                .session_live_tx
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(session.live_tx.clone());
+            self.resume_window_active.store(false, Ordering::Release);
+            (cps, res)
+        };
+        self.resume_deadline = None;
+        (blob_client, buffered_checkpoints, buffered_results)
+    }
+
+    async fn init_session_control_state(
+        &mut self,
+        session: &Session,
+    ) -> (
+        tokio::sync::broadcast::Receiver<crate::control::ControlEvent>,
+        SessionControlState,
+    ) {
+        self.control.clear_session_pause_rejection();
+        self.sync_and_evaluate_limits(true).await;
+        // Subscribe BEFORE spawning the session task loop and immediately check whether a
+        // pause happened during reconnect or the resume grace window so surviving resumed tasks
+        // are handed back cleanly on session start instead of running to completion while paused.
+        let control_rx = self.control.subscribe();
+        let mut last_pause_announce: Option<tokio::time::Instant> = None;
+        if let Some(reason) = self.control.active_pause_or_hold_reason() {
+            self.announce_pause_or_hold(session, &reason, &mut last_pause_announce);
+        }
+        let handback_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handback_notify = Arc::new(tokio::sync::Notify::new());
+        let mut handback_guards: Vec<AbortOnDrop> = Vec::new();
+        if let Some(reason) = self.control.active_pause_handback_reason() {
+            if let Some(h) = self
+                .spawn_hand_back_running_tasks_on_pause(
+                    &reason,
+                    session.data_tx.clone(),
+                    Arc::clone(&handback_in_flight),
+                    Arc::clone(&handback_notify),
+                )
+                .await
+            {
+                handback_guards.push(AbortOnDrop::new(h));
+            }
+        }
+        let ctrl_state = SessionControlState {
+            last_pause_announce,
+            handback_in_flight,
+            handback_notify,
+            handback_guards,
+            pending_resume_reconnect: false,
+        };
+        (control_rx, ctrl_state)
+    }
+
+    pub(super) async fn run_session(
+        &mut self,
+        mut session: Session,
+        heartbeat_interval: Duration,
+        shutdown_rx: &mut watch::Receiver<bool>,
+        power_events_rx: &mut Option<mpsc::Receiver<crate::power::SystemPowerEvent>>,
+    ) -> GridResult<()> {
+        let worker_id = self.worker_id;
+        let (blob_client, buffered_checkpoints, buffered_results) =
+            self.publish_session_and_drain_outbox(&session).await;
+
+        let adaptive_keepalive = self
+            .negotiated_features()
+            .contains(ProtocolCapabilities::ADAPTIVE_KEEPALIVE);
+        let heartbeat_handle = spawn_adaptive_heartbeat_task(
+            worker_id,
+            heartbeat_interval,
+            session.control_tx.clone(),
+            Arc::clone(&self.heartbeat_tracker),
+            adaptive_keepalive.then(|| self.mobile.clone()),
+        );
+
+        let mut dead_after =
+            self.dead_peer_timeout(self.current_keepalive_interval(heartbeat_interval));
+        let mut wake_detector = WakeDetector::new(Arc::clone(&self.wake_clock));
+        let mut watchdog = tokio::time::interval(
+            (dead_after / 8).clamp(Duration::from_millis(25), Duration::from_secs(1)),
+        );
+        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut telemetry = if self.initial_telemetry_delay > Duration::ZERO {
+            tokio::time::interval_at(
+                tokio::time::Instant::now() + self.initial_telemetry_delay,
+                MOBILE_TELEMETRY_CHECK_INTERVAL,
+            )
+        } else {
+            tokio::time::interval(MOBILE_TELEMETRY_CHECK_INTERVAL)
+        };
+        telemetry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // `Register` carries only `MobileCapabilities` (no `network_type`, `battery_temperature`,
+        // or tiers), so send one `MobileTelemetry` right after `RegisterAck` when the Master
+        // announced `mobile-telemetry` (unless a test configured `initial_telemetry_delay`).
+        let report_telemetry = self.master_takes_mobile_telemetry.load(Ordering::Acquire);
+        let mut last_reported = if report_telemetry {
+            self.send_initial_mobile_telemetry(worker_id, &session)
+        } else {
+            None
+        };
+        let (mut control_rx, mut ctrl_state) = self.init_session_control_state(&session).await;
+        let mut pause_expiry_tick = tokio::time::interval(Duration::from_secs(1));
+        pause_expiry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut limit_eval_tick = tokio::time::interval(
+            self.config
+                .limit_eval_interval
+                .max(Duration::from_millis(50)),
+        );
+        limit_eval_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut close_state = SessionCloseState {
+            farewell: None,
+            presleep_ack: None,
+            presleep_hard_deadline: None,
+            detected_wake_jump: None,
+        };
+        let _outbox_flush_guard = self.spawn_outbox_flush_guard(
+            session.data_tx.clone(),
+            blob_client.clone(),
+            buffered_checkpoints,
+            buffered_results,
+        );
+
+        let outcome: GridResult<()> = loop {
+            tokio::select! {
+                event = session.inbound_rx.recv() => {
+                    if let Some(res) = self.handle_session_inbound_event(event, &session, &blob_client).await {
+                        break res;
+                    }
+                }
+
+                _ = watchdog.tick() => {
+                    if let Some(res) = self.handle_session_watchdog_tick(
+                        worker_id,
+                        heartbeat_interval,
+                        &mut wake_detector,
+                        &mut close_state.detected_wake_jump,
+                        &mut dead_after,
+                        &session,
+                    ) {
+                        break res;
+                    }
+                }
+
+                // Live battery / thermal state: tell the Master whenever it changed.
+                _ = telemetry.tick(), if report_telemetry => {
+                    self.handle_session_telemetry_tick(worker_id, &session, &mut last_reported);
+                }
+
+                ev = control_rx.recv() => {
+                    if let Some(res) = self.handle_session_control_event(
+                        worker_id,
+                        ev,
+                        &session,
+                        &mut ctrl_state,
+                    ).await {
+                        break res;
+                    }
+                }
+
+                _ = limit_eval_tick.tick() => {
+                    if let Some(res) = self.handle_session_limit_eval_tick(
+                        worker_id,
+                        &session,
+                        &mut ctrl_state,
+                    ).await {
+                        break res;
+                    }
+                }
+
+                _ = self.limits_reeval_notify.notified() => {
+                    if let Some(res) = self.handle_session_limits_reeval(
+                        worker_id,
+                        &session,
+                        &mut ctrl_state,
+                    ).await {
+                        break res;
+                    }
+                }
+
+                _ = ctrl_state.handback_notify.notified(), if ctrl_state.pending_resume_reconnect => {
+                    if let Some(res) = self.handle_session_handback_notified(
+                        worker_id,
+                        &session,
+                        &mut ctrl_state,
+                    ).await {
+                        break res;
+                    }
+                }
+
+                _ = pause_expiry_tick.tick() => {
+                    if let Some(res) = self.handle_session_pause_expiry_tick(
+                        worker_id,
+                        &session,
+                        &mut ctrl_state,
+                    ).await {
+                        break res;
+                    }
+                }
+
+                // OS pre-sleep / wake power notifications (`design 0121` D4, `PWR-3`).
+                ev = crate::power::recv_power_event(power_events_rx) => {
+                    if let Some(res) = self.handle_session_power_event(
+                        worker_id,
+                        ev,
+                        &session,
+                        &mut close_state,
+                    ).await {
+                        break res;
+                    }
+                }
+
+                // External shutdown signal
+                res = shutdown_rx.changed() => {
+                    let shutdown_requested = *shutdown_rx.borrow();
+                    if let Some(done) = self.handle_session_shutdown_signal(
+                        worker_id,
+                        res,
+                        shutdown_requested,
+                        &session,
+                        &mut close_state.farewell,
+                    ).await {
+                        break done;
+                    }
+                }
+            }
+        };
+
+        let shutdown_requested = *shutdown_rx.borrow();
+        self.finalize_session_close(
+            session,
+            heartbeat_handle,
+            outcome,
+            shutdown_requested,
+            close_state,
+        )
+        .await
     }
 
     /// Executes the cluster authentication (when a secret is configured) and the atomic
