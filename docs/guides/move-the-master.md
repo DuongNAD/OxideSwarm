@@ -15,10 +15,10 @@
 > ```text
 > # On the old master (give):
 > Handover aborted before commit; the old master process is resuming automatically.
-> Error: Operation 'dial <NEW_IP>:18288 for handover verification' timed out after 5s
+> Error: Connection failed: The new machine does not answer on port 8088, so nothing was moved. Allow oxideswarm for private networks in Windows Defender Firewall, then run both commands again.
 >
 > # On the new Windows machine (take):
-> Error: Configuration error: giver aborted before commit: Operation 'dial <NEW_IP>:18288 for handover verification' timed out after 5s
+> Error: Connection failed: The new machine does not answer on port 8088, so nothing was moved. Allow oxideswarm for private networks in Windows Defender Firewall, then run both commands again.
 > ```
 
 ## Goal
@@ -105,18 +105,20 @@ Workers keep running tasks in flight across the switch, reconnect to the new mas
 
 ## After a restart
 
+Both `handover take` and `handover give` save each machine's own absolute `state_dir` and proved `listen` address under `[master]` in `~/.oxideswarm/rusty-grid.toml` (leaving any config file that already points to another cluster untouched unless `--replace` was passed to `take`) and print the exact next-start command when they finish.
+
 When either machine reboots (or after you close the terminal that ran `handover take`):
 
-- **On the new machine:** start the master against the handed-over state directory so it resumes your queue, members, and cluster identity:
+- **On the new machine:** run a plain master command with no extra flags — it reads `[master].state_dir` and `[master].listen` from `~/.oxideswarm/rusty-grid.toml` and resumes your queue, members, and cluster identity:
   ```bash
-  oxideswarm master --state-dir <NEW_STATE_DIR> --listen 0.0.0.0:8088
+  oxideswarm master
   ```
   On Windows PowerShell:
   ```powershell
-  oxideswarm.exe master --state-dir <NEW_STATE_DIR> --listen 0.0.0.0:8088
+  oxideswarm.exe master
   ```
-  Once `state_dir` is saved under `[master]` in `~/.oxideswarm/rusty-grid.toml` (`BUG-184`), a plain `oxideswarm master` (or `oxideswarm.exe master`) picks up the handed-over directory automatically — without `--state-dir` or `[master].state_dir`, a plain `oxideswarm master` starts an empty in-memory master.
-- **On the old machine:** starting the master against `<OLD_STATE_DIR>` (`oxideswarm master --state-dir <OLD_STATE_DIR> --listen 0.0.0.0:8088`, or plain `oxideswarm master` when `state_dir` is in `rusty-grid.toml`) sees `handover.json` (`role: moved`) and **automatically starts the signpost instead of a second master**, so existing autostart entries keep pointing late-returning workers to the new machine until you run `handover retire`.
+- **On the old machine:** run the same plain command (`oxideswarm master` / `oxideswarm.exe master`). It reads the old machine's saved `[master].state_dir` and `[master].listen`, sees `handover.json` (`role: moved`), and **automatically starts the signpost on its original port instead of a second master**, so existing autostart entries keep pointing late-returning workers to the new machine until you run `handover retire`.
+- **If you use a non-default config file or another cluster's `rusty-grid.toml` was left untouched:** run the exact command printed in the `For the next start, run: ...` line (which includes `--config <PATH>` or explicit `--state-dir` and `--listen` flags).
 
 ## Check progress and retire the old machine
 
