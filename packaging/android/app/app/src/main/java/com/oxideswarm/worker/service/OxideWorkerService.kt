@@ -12,13 +12,17 @@ import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
-import com.oxideswarm.worker.receiver.BootCompletedReceiver
 import com.oxideswarm.worker.runner.*
+import com.oxideswarm.worker.settings.SavedWorkerSettings
+import com.oxideswarm.worker.settings.WorkerSettings
 import com.oxideswarm.worker.util.SystemInfoHelper
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 class OxideWorkerService : Service(), WorkerEngineListener {
@@ -33,17 +37,29 @@ class OxideWorkerService : Service(), WorkerEngineListener {
     private val isRunning = AtomicBoolean(false)
 
     // Current state caching
+    private var currentSettings: SavedWorkerSettings? = null
     private var currentConfig: WorkerConfig? = null
     private var currentState: WorkerState = WorkerState.STOPPED
     private var currentMessage: String = "Service initialized"
     private var activeTasks: Int = 0
     private var totalExecutedTasks: Int = 0
+    private var lastNotificationText: String = ""
+
+    // 1-second status poller for nativeGetWorkerStatus() truth (AND-4)
+    private val statusHandler = Handler(Looper.getMainLooper())
+    private val statusPollRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning.get()) return
+            pollBridgeStatus()
+            statusHandler.postDelayed(this, STATUS_POLL_INTERVAL_MS)
+        }
+    }
 
     // Mobile telemetry cache and listeners
     private var batteryReceiver: BroadcastReceiver? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
     private var currentBatteryPct: Int = -1
-    private var currentBatteryTemp: Float = -1.0f
+    private var currentBatteryTemp: Float = Float.NaN
     private var currentIsCharging: Boolean = false
     private var currentThermalThrottled: Boolean = false
     private var currentNetworkType: String = "unknown"
@@ -93,25 +109,35 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         }
     }
 
+    private fun parseBatteryTempCelsius(intent: Intent): Float {
+        if (!intent.hasExtra(BatteryManager.EXTRA_TEMPERATURE)) return Float.NaN
+        val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+        if (tempTenths == Int.MIN_VALUE) return Float.NaN
+        val tempC = tempTenths / 10.0f
+        return if (tempC in -50.0f..120.0f) tempC else Float.NaN
+    }
+
+    private fun handleBatteryIntent(intent: Intent) {
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        val batteryTemp = parseBatteryTempCelsius(intent)
+        val netType = getActiveNetworkType()
+
+        currentBatteryPct = pct
+        currentIsCharging = isCharging
+        currentBatteryTemp = batteryTemp
+        currentNetworkType = netType
+        OxideWorkerBridge.updateTelemetry(pct, isCharging, currentThermalThrottled, batteryTemp, netType)
+    }
+
     private fun setupTelemetryMonitoring() {
         // 1. Battery State Monitoring
         batteryReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent == null) return
-                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-                val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
-                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-                val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-                val tempInt = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
-                val batteryTemp = if (tempInt > 0) tempInt / 10.0f else -1.0f
-                val netType = getActiveNetworkType()
-
-                currentBatteryPct = pct
-                currentIsCharging = isCharging
-                currentBatteryTemp = batteryTemp
-                currentNetworkType = netType
-                OxideWorkerBridge.updateTelemetry(pct, isCharging, currentThermalThrottled, batteryTemp, netType)
+                if (intent != null) handleBatteryIntent(intent)
             }
         }
         val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
@@ -122,20 +148,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         if (stickyIntent != null) {
-            val level = stickyIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val scale = stickyIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-            val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
-            val status = stickyIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-            val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-            val tempInt = stickyIntent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
-            val batteryTemp = if (tempInt > 0) tempInt / 10.0f else -1.0f
-            val netType = getActiveNetworkType()
-
-            currentBatteryPct = pct
-            currentIsCharging = isCharging
-            currentBatteryTemp = batteryTemp
-            currentNetworkType = netType
-            OxideWorkerBridge.updateTelemetry(pct, isCharging, currentThermalThrottled, batteryTemp, netType)
+            handleBatteryIntent(stickyIntent)
         }
 
         // 2. Thermal Throttling Monitoring (API 29+)
@@ -171,36 +184,34 @@ class OxideWorkerService : Service(), WorkerEngineListener {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val master = intent?.getStringExtra(EXTRA_MASTER) ?: "127.0.0.1:8088"
-                val p2pTicket = intent?.getStringExtra(EXTRA_P2P_TICKET)
-                val name = intent?.getStringExtra(EXTRA_NAME) ?: SystemInfoHelper.getDefaultWorkerName()
-                val cores = intent?.getIntExtra(EXTRA_CORES, SystemInfoHelper.getAvailableCores())
-                    ?: SystemInfoHelper.getAvailableCores()
-                val ramMb = intent?.getLongExtra(EXTRA_RAM_MB, SystemInfoHelper.getTotalRamMb(this))
-                    ?: SystemInfoHelper.getTotalRamMb(this)
-                val simulateGpu = intent?.getBooleanExtra(EXTRA_SIMULATE_GPU, false) ?: false
-                // The secret is not carried in the Intent. It is read from the app's own storage,
-                // the device-protected store the activity saves it to and the boot receiver reads.
-                val secretStorage = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    createDeviceProtectedStorageContext()
-                } else {
-                    this
-                }
-
-                val config = WorkerConfig(
-                    masterAddress = master,
-                    p2pTicket = p2pTicket,
-                    workerName = name,
-                    cores = cores,
-                    ramMb = ramMb,
-                    simulateGpu = simulateGpu,
-                    clusterSecret = BootCompletedReceiver.loadClusterSecret(secretStorage)
+                // Always load from unified WorkerSettings (handles normal start, boot start, and
+                // empty START_STICKY resurrections identically; never carries secrets in Intents).
+                val settings = WorkerSettings.fromContext(this).load(
+                    defaultWorkerName = SystemInfoHelper.getDefaultWorkerName(),
+                    defaultCores = SystemInfoHelper.getAvailableCores(),
+                    defaultRamMb = SystemInfoHelper.getTotalRamMb(this)
                 )
-                startWorkerEngine(config)
+                val config = settings.toWorkerConfig()
+                if (config == null) {
+                    val msg = "Not configured: set a master address or P2P ticket first"
+                    Log.w(TAG, "$msg; refusing to start worker")
+                    currentSettings = settings
+                    currentConfig = null
+                    currentState = WorkerState.ERROR
+                    currentMessage = msg
+                    notifyStateChanged(currentState, currentMessage)
+                    releaseWakeLocks()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                currentSettings = settings
+                startWorkerEngine(config, settings.redactedTarget())
             }
         }
 
-        // START_STICKY tells OS to resurrect the service if it ever terminates under RAM pressure
+        // START_STICKY tells OS to resurrect the service if it ever terminates under RAM pressure;
+        // on resurrection `intent` is null and WorkerSettings reloads the exact saved configuration.
         return START_STICKY
     }
 
@@ -310,7 +321,7 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         }
     }
 
-    private fun startWorkerEngine(config: WorkerConfig) {
+    private fun startWorkerEngine(config: WorkerConfig, targetLabel: String) {
         if (isRunning.get()) {
             Log.i(TAG, "Worker engine is already active")
             return
@@ -319,13 +330,16 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         currentConfig = config
         isRunning.set(true)
 
+        val storageCtx = WorkerSettings.deviceProtectedContext(this)
         // Choose optimal engine: In-Process JNI if available (immune to PPK), or ManagedProcessRunner
         val engine: WorkerEngine = if (OxideWorkerBridge.isAvailable()) {
             Log.i(TAG, "Using In-Process JNI Engine (liboxideworker.so)")
             // The default sandbox location (/data/local/tmp) is closed to apps, and the in-process
-            // worker refuses to start without a writable one: same directory ManagedProcessRunner uses.
-            val sandboxDir = java.io.File(cacheDir, "sandboxes").apply { mkdirs() }
+            // worker refuses to start without a writable one.
+            val sandboxDir = File(storageCtx.cacheDir, "sandboxes").apply { mkdirs() }
+            val workerIdFile = File(storageCtx.filesDir, "worker_id")
             OxideWorkerBridge.setSandboxDir(sandboxDir.absolutePath)
+            OxideWorkerBridge.setWorkerIdFile(workerIdFile.absolutePath)
             OxideWorkerBridge
         } else {
             Log.i(TAG, "Using ManagedProcessRunner (Binary Executor)")
@@ -333,19 +347,44 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         }
         activeEngine = engine
 
-        val statusText = "Connecting to Master: ${config.masterAddress}"
+        val statusText = "Starting | $targetLabel"
         val details = "Node: ${config.workerName} | Cores: ${config.cores} | Engine: ${engine.getEngineName()}"
         notificationManager.updateNotification(statusText, details)
 
-        engine.start(config, this)
+        val started = engine.start(config, this)
+        if (started && engine === OxideWorkerBridge) {
+            statusHandler.removeCallbacks(statusPollRunnable)
+            statusHandler.postDelayed(statusPollRunnable, STATUS_POLL_INTERVAL_MS)
+        } else if (!started) {
+            isRunning.set(false)
+        }
+    }
+
+    private fun pollBridgeStatus() {
+        if (activeEngine !== OxideWorkerBridge) return
+        val targetLabel = currentSettings?.redactedTarget() ?: "master"
+        val view = WorkerStatusMapper.parseStatusJson(OxideWorkerBridge.getWorkerStatus(), targetLabel)
+        currentState = view.workerState
+        currentMessage = view.detail
+        activeTasks = view.activeTasks
+        totalExecutedTasks = view.totalTasks
+
+        val notifKey = "${view.notificationTitle}\n${view.notificationDetail}"
+        if (notifKey != lastNotificationText) {
+            lastNotificationText = notifKey
+            notificationManager.updateNotification(view.notificationTitle, view.notificationDetail)
+        }
+        notifyStateChanged(currentState, currentMessage)
     }
 
     fun stopWorkerService() {
+        statusHandler.removeCallbacks(statusPollRunnable)
         if (!isRunning.get()) return
         isRunning.set(false)
 
         activeEngine?.stop()
         activeEngine = null
+        lastNotificationText = ""
 
         releaseWakeLocks()
         currentState = WorkerState.STOPPED
@@ -359,16 +398,24 @@ class OxideWorkerService : Service(), WorkerEngineListener {
         currentState = state
         currentMessage = message
 
-        val master = currentConfig?.masterAddress ?: "Unknown"
+        val target = currentSettings?.redactedTarget() ?: "master"
         val statusText = when (state) {
-            WorkerState.RUNNING -> "Active | Connected: $master"
-            WorkerState.STARTING -> "Starting | $message"
+            WorkerState.RUNNING -> "Connected | $target"
+            WorkerState.STARTING -> "Starting | $target"
             WorkerState.STOPPED -> "Stopped"
-            WorkerState.ERROR -> "Error | $message"
+            WorkerState.ERROR -> "Error | $target"
         }
 
-        val details = "Active Tasks: $activeTasks | Completed: $totalExecutedTasks | PID: ${SystemInfoHelper.getCurrentPid()}"
-        notificationManager.updateNotification(statusText, details)
+        val details = if (state == WorkerState.ERROR) {
+            message
+        } else {
+            "Active Tasks: $activeTasks | Started: $totalExecutedTasks | PID: ${SystemInfoHelper.getCurrentPid()}"
+        }
+        val notifKey = "$statusText\n$details"
+        if (notifKey != lastNotificationText) {
+            lastNotificationText = notifKey
+            notificationManager.updateNotification(statusText, details)
+        }
 
         notifyStateChanged(state, message)
     }
@@ -452,26 +499,14 @@ class OxideWorkerService : Service(), WorkerEngineListener {
 
     companion object {
         private const val TAG = "OxideWorkerService"
+        private const val STATUS_POLL_INTERVAL_MS = 1000L
 
         const val ACTION_START = "com.oxideswarm.worker.action.START"
         const val ACTION_STOP = "com.oxideswarm.worker.action.STOP"
 
-        const val EXTRA_MASTER = "EXTRA_MASTER"
-        const val EXTRA_P2P_TICKET = "EXTRA_P2P_TICKET"
-        const val EXTRA_NAME = "EXTRA_NAME"
-        const val EXTRA_CORES = "EXTRA_CORES"
-        const val EXTRA_RAM_MB = "EXTRA_RAM_MB"
-        const val EXTRA_SIMULATE_GPU = "EXTRA_SIMULATE_GPU"
-
-        fun startService(context: Context, config: WorkerConfig) {
+        fun startService(context: Context) {
             val intent = Intent(context, OxideWorkerService::class.java).apply {
                 action = ACTION_START
-                putExtra(EXTRA_MASTER, config.masterAddress)
-                putExtra(EXTRA_P2P_TICKET, config.p2pTicket)
-                putExtra(EXTRA_NAME, config.workerName)
-                putExtra(EXTRA_CORES, config.cores)
-                putExtra(EXTRA_RAM_MB, config.ramMb)
-                putExtra(EXTRA_SIMULATE_GPU, config.simulateGpu)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

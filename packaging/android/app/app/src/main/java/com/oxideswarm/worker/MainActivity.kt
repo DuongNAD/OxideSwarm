@@ -6,7 +6,9 @@ import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -14,11 +16,14 @@ import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.switchmaterial.SwitchMaterial
 import com.google.android.material.textfield.TextInputEditText
-import com.oxideswarm.worker.receiver.BootCompletedReceiver
 import com.oxideswarm.worker.runner.OxideWorkerBridge
-import com.oxideswarm.worker.runner.WorkerConfig
+import com.oxideswarm.worker.runner.WorkerConnectionState
 import com.oxideswarm.worker.runner.WorkerState
+import com.oxideswarm.worker.runner.WorkerStatusMapper
+import com.oxideswarm.worker.runner.WorkerStatusView
 import com.oxideswarm.worker.service.OxideWorkerService
+import com.oxideswarm.worker.settings.SavedWorkerSettings
+import com.oxideswarm.worker.settings.WorkerSettings
 import com.oxideswarm.worker.util.BatteryOptimizationHelper
 import com.oxideswarm.worker.util.SystemInfoHelper
 
@@ -57,6 +62,14 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
     // True when the last scan found a master whose beacon advertises no dashboard URL: its
     // dashboard listens on the master machine only (the default), so there is nothing to open.
     private var lastDiscoveryHasNoDashboard = false
+    private var lastSavedSettings: SavedWorkerSettings? = null
+    private val uiStatusHandler = Handler(Looper.getMainLooper())
+    private val uiStatusPoller = object : Runnable {
+        override fun run() {
+            pollLiveBridgeStatus()
+            uiStatusHandler.postDelayed(this, UI_STATUS_POLL_MS)
+        }
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -93,9 +106,9 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
         checkPermissions()
         refreshBatteryOptimizationStatus()
 
-        // If master is loopback or empty, attempt auto-scan in background
-        val currentMaster = etMasterAddress.text?.toString().orEmpty()
-        if (currentMaster.contains("127.0.0.1") || currentMaster.isEmpty() || currentMaster.equals("auto", ignoreCase = true)) {
+        // If no master/ticket is saved yet, attempt UDP beacon auto-scan via native library
+        val currentMaster = etMasterAddress.text?.toString()?.trim().orEmpty()
+        if (currentMaster.isEmpty() || currentMaster.equals("auto", ignoreCase = true)) {
             scanForMaster(showToast = false)
         }
 
@@ -188,41 +201,25 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
     }
 
     private fun loadPreferences() {
-        val storageContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) createDeviceProtectedStorageContext() else this
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            storageContext.moveSharedPreferencesFrom(this, BootCompletedReceiver.PREFS_NAME)
-        }
-        val prefs = storageContext.getSharedPreferences(BootCompletedReceiver.PREFS_NAME, Context.MODE_PRIVATE)
+        val loaded = WorkerSettings.fromContext(this).load(
+            defaultWorkerName = SystemInfoHelper.getDefaultWorkerName(),
+            defaultCores = SystemInfoHelper.getAvailableCores(),
+            defaultRamMb = SystemInfoHelper.getTotalRamMb(this)
+        )
+        lastSavedSettings = loaded
 
-        val defaultMaster = prefs.getString(BootCompletedReceiver.KEY_MASTER, "127.0.0.1:8088")
-        val defaultName = prefs.getString(BootCompletedReceiver.KEY_WORKER_NAME, SystemInfoHelper.getDefaultWorkerName())
-        val defaultCores = prefs.getInt(BootCompletedReceiver.KEY_CORES, SystemInfoHelper.getAvailableCores())
-        val defaultRam = prefs.getLong(BootCompletedReceiver.KEY_RAM_MB, SystemInfoHelper.getTotalRamMb(this))
-        val defaultSimulateGpu = prefs.getBoolean(BootCompletedReceiver.KEY_SIMULATE_GPU, false)
-        val defaultAutoStart = prefs.getBoolean(BootCompletedReceiver.KEY_AUTO_START, true)
-        val defaultSecret = BootCompletedReceiver.loadClusterSecret(storageContext) ?: ""
-
-        etMasterAddress.setText(defaultMaster)
-        etWorkerName.setText(defaultName)
-        etCores.setText(defaultCores.toString())
-        etRamMb.setText(defaultRam.toString())
-        etClusterSecret.setText(defaultSecret)
-        switchSimulateGpu.isChecked = defaultSimulateGpu
-        switchAutoStart.isChecked = defaultAutoStart
+        etMasterAddress.setText(loaded.inputFieldValue())
+        etWorkerName.setText(loaded.workerName)
+        etCores.setText(loaded.cores.toString())
+        etRamMb.setText(loaded.ramMb.toString())
+        etClusterSecret.setText(loaded.clusterSecret.orEmpty())
+        switchSimulateGpu.isChecked = loaded.simulateGpu
+        switchAutoStart.isChecked = loaded.autoStartOnBoot
     }
 
-    private fun savePreferences(config: WorkerConfig, autoStart: Boolean) {
-        val storageContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) createDeviceProtectedStorageContext() else this
-        val prefs = storageContext.getSharedPreferences(BootCompletedReceiver.PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putString(BootCompletedReceiver.KEY_MASTER, config.masterAddress)
-            .putString(BootCompletedReceiver.KEY_WORKER_NAME, config.workerName)
-            .putInt(BootCompletedReceiver.KEY_CORES, config.cores)
-            .putLong(BootCompletedReceiver.KEY_RAM_MB, config.ramMb)
-            .putBoolean(BootCompletedReceiver.KEY_SIMULATE_GPU, config.simulateGpu)
-            .putBoolean(BootCompletedReceiver.KEY_AUTO_START, autoStart)
-            .apply()
-        BootCompletedReceiver.saveClusterSecret(storageContext, config.clusterSecret)
+    private fun savePreferences(settings: SavedWorkerSettings) {
+        WorkerSettings.fromContext(this).save(settings)
+        lastSavedSettings = settings
     }
 
     private fun checkPermissions() {
@@ -257,30 +254,26 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
         val simulateGpu = switchSimulateGpu.isChecked
         val autoStart = switchAutoStart.isChecked
         val secret = etClusterSecret.text?.toString()?.trim().orEmpty()
-        val clusterSecret = if (secret.isEmpty()) null else secret
 
-        if (master.isEmpty()) {
+        val settings = WorkerSettings.fromUserInput(
+            masterOrTicket = master,
+            workerName = name,
+            defaultWorkerName = SystemInfoHelper.getDefaultWorkerName(),
+            cores = cores,
+            ramMb = ramMb,
+            simulateGpu = simulateGpu,
+            autoStartOnBoot = autoStart,
+            clusterSecret = secret
+        )
+        if (!settings.hasTarget()) {
             etMasterAddress.error = "Master address or P2P ticket required (cluster port, e.g. 192.168.1.100:8088 - not the dashboard port 8080 - or {\"id\":...})"
             return
         }
 
-        val isTicket = master.trim().startsWith("{") && (master.contains("\"id\"") || master.contains("relay"))
-        val p2pTicket = if (isTicket) master.trim() else null
-        val resolvedMaster = if (isTicket) "iroh-p2p" else master
+        savePreferences(settings)
 
-        val config = WorkerConfig(
-            masterAddress = resolvedMaster,
-            p2pTicket = p2pTicket,
-            workerName = if (name.isEmpty()) SystemInfoHelper.getDefaultWorkerName() else name,
-            cores = cores,
-            ramMb = ramMb,
-            simulateGpu = simulateGpu,
-            clusterSecret = clusterSecret
-        )
-        savePreferences(config, autoStart)
-
-        appendLog("[UI] Requesting Worker Service Start -> $master...")
-        OxideWorkerService.startService(this, config)
+        appendLog("[UI] Requesting Worker Service Start -> ${settings.redactedTarget()}...")
+        OxideWorkerService.startService(this)
 
         val serviceIntent = Intent(this, OxideWorkerService::class.java)
         bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
@@ -300,21 +293,16 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
 
     private fun scanForMaster(showToast: Boolean = false) {
         if (showToast) {
-            Toast.makeText(this, "Đang quét tìm Master trong mạng LAN...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Scanning LAN for Master via UDP discovery...", Toast.LENGTH_SHORT).show()
         }
-        appendLog("[DISCOVERY] Bắt đầu quét tìm Master trong mạng LAN...")
-
-        // The HTTP fallback below only probes the host typed in the address field (if any): there is
-        // no built-in list of addresses, and no subnet is scanned.
-        val typedMaster = etMasterAddress.text?.toString()?.trim().orEmpty()
-        val typedHost = if (typedMaster.contains(":")) typedMaster.split(":")[0] else typedMaster
+        appendLog("[DISCOVERY] Probing LAN via nativeDiscoverMaster...")
 
         Thread {
             var discoveredMasterCluster: String? = null
             var discoveredHostName: String? = null
             var discoveredWebUi: String? = null
 
-            // Method 1: JNI UDP Beacon Discovery (with Android MulticastLock)
+            // AND-2: use native UDP beacon discovery only (no cleartext HTTP :8080 probe).
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val multicastLock = wm?.createMulticastLock("OxideSwarm::MainScanMulticastLock")?.apply {
                 setReferenceCounted(false)
@@ -326,9 +314,9 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
                         val jsonStr = OxideWorkerBridge.discoverMaster(1800)
                         val json = org.json.JSONObject(jsonStr)
                         if (json.optBoolean("found", false)) {
-                            discoveredMasterCluster = json.optString("cluster_addr")
-                            discoveredHostName = json.optString("hostname")
-                            discoveredWebUi = json.optString("web_ui_url")
+                            discoveredMasterCluster = json.optString("cluster_addr").takeIf { it.isNotBlank() }
+                            discoveredHostName = json.optString("hostname").takeIf { it.isNotBlank() }
+                            discoveredWebUi = if (json.isNull("web_ui_url")) "" else json.optString("web_ui_url", "")
                         }
                     } catch (e: Exception) {
                         android.util.Log.w("MainActivity", "JNI discovery exception", e)
@@ -340,74 +328,6 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
                 } catch (_: Exception) {}
             }
 
-            // Method 2: HTTP probe of the host typed in the address field (dashboard / standby portal on :8080)
-            val candidateIps = listOf(typedHost).filter {
-                it.isNotEmpty() && !it.equals("auto", ignoreCase = true) && !it.startsWith("{")
-            }
-            if (discoveredMasterCluster == null && candidateIps.isNotEmpty()) {
-                val executor = java.util.concurrent.Executors.newFixedThreadPool(candidateIps.size)
-                val completionService = java.util.concurrent.ExecutorCompletionService<org.json.JSONObject?>(executor)
-
-                for (ip in candidateIps) {
-                    completionService.submit {
-                        try {
-                            val url = java.net.URL("http://$ip:8080/api/status")
-                            val conn = url.openConnection() as java.net.HttpURLConnection
-                            conn.connectTimeout = 700
-                            conn.readTimeout = 700
-                            conn.requestMethod = "GET"
-                            if (conn.responseCode == 200) {
-                                val resp = conn.inputStream.bufferedReader().use { it.readText() }
-                                val json = org.json.JSONObject(resp)
-                                json.put("_probed_ip", ip)
-                                json
-                            } else {
-                                null
-                            }
-                        } catch (_: Exception) {
-                            null
-                        }
-                    }
-                }
-
-                var remaining = candidateIps.size
-                while (remaining > 0 && discoveredMasterCluster == null) {
-                    try {
-                        val future = completionService.poll(800, java.util.concurrent.TimeUnit.MILLISECONDS)
-                        remaining--
-                        val json = future?.get()
-                        if (json != null) {
-                            val probedIp = json.optString("_probed_ip", "")
-                            if (json.has("master") && json.getJSONObject("master").optString("role") == "MASTER") {
-                                discoveredMasterCluster = "$probedIp:8088"
-                                discoveredHostName = json.getJSONObject("master").optString("host", "OxideMaster")
-                                discoveredWebUi = "http://$probedIp:8080"
-                                break
-                            } else if (json.optString("role") == "WORKER_PORTAL") {
-                                val redirectUrl = json.optString("redirect_url")
-                                val masterCluster = json.optString("master_cluster_addr")
-                                if (masterCluster.isNotEmpty() && !masterCluster.equals("auto", ignoreCase = true)) {
-                                    discoveredMasterCluster = masterCluster
-                                    // JSON null = the master it follows has no dashboard to open (org.json
-                                    // would turn that null into the text "null").
-                                    discoveredWebUi = if (json.isNull("master_web_ui")) "" else json.optString("master_web_ui", redirectUrl)
-                                    discoveredHostName = "PortalRedirect"
-                                    break
-                                } else if (redirectUrl.isNotEmpty() && !redirectUrl.contains("127.0.0.1")) {
-                                    val clean = redirectUrl.removePrefix("http://").removePrefix("https://")
-                                    val redirectHost = clean.split(":")[0].split("/")[0]
-                                    discoveredMasterCluster = "$redirectHost:8088"
-                                    discoveredWebUi = redirectUrl
-                                    discoveredHostName = "PortalRedirect"
-                                    break
-                                }
-                            }
-                        }
-                    } catch (_: Exception) {}
-                }
-                executor.shutdownNow()
-            }
-
             runOnUiThread {
                 if (discoveredMasterCluster != null) {
                     val advertisedWebUi = discoveredWebUi
@@ -415,14 +335,14 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
                     lastDiscoveryHasNoDashboard = advertisedWebUi != null && advertisedWebUi.isBlank()
                     etMasterAddress.setText(discoveredMasterCluster)
                     val hostDisplay = discoveredHostName ?: "OxideMaster"
-                    appendLog("[DISCOVERY] ✅ Đã tìm thấy Master: $hostDisplay ($discoveredMasterCluster)")
+                    appendLog("[DISCOVERY] Found Master: $hostDisplay ($discoveredMasterCluster)")
                     tvStatusDetails.text = "Master: $hostDisplay ($discoveredMasterCluster)"
-                    btnOpenDashboard.text = "🌐 Mở Dashboard ($hostDisplay)"
-                    Toast.makeText(this, "Đã tìm thấy Master: $hostDisplay ($discoveredMasterCluster)", Toast.LENGTH_LONG).show()
+                    btnOpenDashboard.text = "Open Dashboard ($hostDisplay)"
+                    Toast.makeText(this, "Found Master: $hostDisplay ($discoveredMasterCluster)", Toast.LENGTH_LONG).show()
                 } else {
-                    appendLog("[DISCOVERY] ⚠️ Không nhận được phản hồi từ Master nào trong LAN.")
+                    appendLog("[DISCOVERY] No Master beacon received on LAN.")
                     if (showToast) {
-                        Toast.makeText(this, "Không tìm thấy Master nào đang chạy trong LAN", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "No Master found on LAN", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -496,18 +416,55 @@ class MainActivity : AppCompatActivity(), OxideWorkerService.WorkerServiceListen
         scrollLogs.post { scrollLogs.fullScroll(ScrollView.FOCUS_DOWN) }
     }
 
+    private fun pollLiveBridgeStatus() {
+        if (!OxideWorkerBridge.isAvailable()) return
+        val targetLabel = lastSavedSettings?.redactedTarget() ?: "master"
+        val view = WorkerStatusMapper.parseStatusJson(OxideWorkerBridge.getWorkerStatus(), targetLabel)
+        applyStatusView(view)
+    }
+
+    private fun applyStatusView(view: WorkerStatusView) {
+        val (colorRes, canStart, canStop) = when (view.connectionState) {
+            WorkerConnectionState.CONNECTED -> Triple(R.color.status_green, false, true)
+            WorkerConnectionState.STARTING -> Triple(R.color.status_amber, false, true)
+            WorkerConnectionState.LOST -> Triple(R.color.status_amber, false, true)
+            WorkerConnectionState.REFUSED -> Triple(R.color.status_red, !OxideWorkerBridge.isRunning(), OxideWorkerBridge.isRunning())
+            WorkerConnectionState.STOPPED -> Triple(R.color.status_red, true, false)
+        }
+        tvStatusTitle.text = view.statusLabel
+        tvStatusTitle.setTextColor(ContextCompat.getColor(this, colorRes))
+        viewStatusDot.backgroundTintList = ContextCompat.getColorStateList(this, colorRes)
+        btnStart.isEnabled = canStart
+        btnStop.isEnabled = canStop
+        tvStatusDetails.text = view.detail
+        updateOomDisplay()
+    }
+
     override fun onResume() {
         super.onResume()
         refreshBatteryOptimizationStatus()
         updateOomDisplay()
+        pollLiveBridgeStatus()
+        uiStatusHandler.removeCallbacks(uiStatusPoller)
+        uiStatusHandler.postDelayed(uiStatusPoller, UI_STATUS_POLL_MS)
+    }
+
+    override fun onPause() {
+        uiStatusHandler.removeCallbacks(uiStatusPoller)
+        super.onPause()
     }
 
     override fun onDestroy() {
+        uiStatusHandler.removeCallbacks(uiStatusPoller)
         if (isBound) {
             workerService?.unregisterUiListener(this)
             unbindService(serviceConnection)
             isBound = false
         }
         super.onDestroy()
+    }
+
+    companion object {
+        private const val UI_STATUS_POLL_MS = 1000L
     }
 }

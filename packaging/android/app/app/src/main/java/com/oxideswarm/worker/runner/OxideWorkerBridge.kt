@@ -33,6 +33,20 @@ object OxideWorkerBridge : WorkerEngine {
     }
 
     /**
+     * Tells the native worker where to persist its worker UUID (inside app private storage, e.g.
+     * `<filesDir>/worker_id`) so restarts and reboots keep the same `worker_id` (`AND-2`).
+     */
+    fun setWorkerIdFile(path: String): Boolean {
+        if (!isLibraryAvailable) return false
+        return try {
+            nativeSetWorkerIdFile(path)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Exception in nativeSetWorkerIdFile (older liboxideworker.so?)", e)
+            false
+        }
+    }
+
+    /**
      * Tells the native worker where to create task sandboxes (use a directory inside the app's
      * cache dir). Call it before [start]: without it the worker falls back to /data/local/tmp,
      * which an app cannot write, and refuses to start.
@@ -105,7 +119,10 @@ object OxideWorkerBridge : WorkerEngine {
             )
             if (started) {
                 running = true
-                listener.onStateChanged(WorkerState.RUNNING, "Worker running in-process (PID ${android.os.Process.myPid()})")
+                // AND-4: do not claim RUNNING before the worker has actually registered with
+                // the master. Service/UI polling of nativeGetWorkerStatus() advances to RUNNING
+                // once registration succeeds.
+                listener.onStateChanged(WorkerState.STARTING, "Connecting to master...")
             } else {
                 listener.onStateChanged(WorkerState.ERROR, startFailureReason())
             }
@@ -134,7 +151,7 @@ object OxideWorkerBridge : WorkerEngine {
         batteryPct: Int,
         isCharging: Boolean,
         thermalThrottled: Boolean,
-        batteryTemperature: Float = -1.0f,
+        batteryTemperature: Float = Float.NaN,
         networkType: String = "unknown"
     ): Boolean {
         if (!isLibraryAvailable) return false
@@ -200,6 +217,8 @@ object OxideWorkerBridge : WorkerEngine {
     ): Boolean
 
     private external fun nativeSetSandboxDir(sandboxDir: String): Boolean
+
+    private external fun nativeSetWorkerIdFile(idFilePath: String): Boolean
 
     external fun nativeSetClusterSecret(clusterSecret: String): Boolean
 

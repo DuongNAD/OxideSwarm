@@ -18,6 +18,8 @@ use tokio::sync::watch;
 use tracing::{error, info};
 use uuid::Uuid;
 
+pub mod logging;
+
 use jni::objects::{JClass, JString};
 use jni::refs::Reference;
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
@@ -25,7 +27,8 @@ use jni::{Env, EnvUnowned};
 use rusty_grid_core::capabilities::MobileLiveStatus;
 use rusty_grid_core::cluster_auth::ClusterSecret;
 use rusty_grid_worker::{
-    MobileTelemetryHandle, SandboxConfig, SandboxError, WorkerClient, WorkerConfig,
+    ControlHandle, ControlStatusSnapshot, MobileTelemetryHandle, SandboxConfig, SandboxError,
+    WorkerClient, WorkerConfig,
 };
 
 // ==============================================================================
@@ -58,9 +61,12 @@ struct WorkerState {
     lifecycle: Mutex<()>,
     running: AtomicBool,
     stopping: AtomicBool,
+    ever_connected: AtomicBool,
     generation: AtomicU64,
     p2p_minimal_preset: AtomicBool,
     worker_id: Mutex<Option<Uuid>>,
+    worker_id_file: Mutex<Option<PathBuf>>,
+    control_handle: Mutex<Option<Arc<ControlHandle>>>,
     p2p_ticket: Mutex<Option<String>>,
     cluster_secret: Mutex<Option<ClusterSecret>>,
     status: Mutex<String>,
@@ -82,9 +88,12 @@ impl WorkerState {
             lifecycle: Mutex::new(()),
             running: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            ever_connected: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             p2p_minimal_preset: AtomicBool::new(false),
             worker_id: Mutex::new(None),
+            worker_id_file: Mutex::new(None),
+            control_handle: Mutex::new(None),
             p2p_ticket: Mutex::new(None),
             cluster_secret: Mutex::new(None),
             status: Mutex::new("STOPPED".to_string()),
@@ -153,10 +162,30 @@ static WORKER_STATE: OnceLock<Arc<WorkerState>> = OnceLock::new();
 fn get_worker_state() -> Arc<WorkerState> {
     WORKER_STATE
         .get_or_init(|| {
+            logging::init_android_logging();
             rusty_grid_worker::client::set_evacuation_reason_hook(get_evacuation_reason_impl);
             Arc::new(WorkerState::new())
         })
         .clone()
+}
+
+/// Names the persistent worker identity file inside the app's private storage (for example
+/// `<filesDir>/worker_id`) so process restarts and device reboots reuse the same `worker_id`
+/// (`AND-2`, design 0128 AN2 (b)). An empty string clears the setting.
+pub fn set_worker_id_file_impl(path: String) -> bool {
+    let trimmed = path.trim();
+    *lock_unpoisoned(&get_worker_state().worker_id_file) =
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    true
+}
+
+fn resolve_android_worker_id(state: &WorkerState, config: &WorkerConfig) -> Uuid {
+    if let Some(id_path) = lock_unpoisoned(&state.worker_id_file).clone() {
+        if let Some(persisted) = rusty_grid_worker::identity::load_or_create_worker_id(&id_path) {
+            return persisted;
+        }
+    }
+    config.worker_id.unwrap_or_else(Uuid::new_v4)
 }
 
 /// Names the directory task sandboxes are created in (the app's cache directory, for example
@@ -187,6 +216,7 @@ pub fn set_cluster_secret_impl(secret_text: &str) -> bool {
     let trimmed = secret_text.trim();
     if trimmed.is_empty() {
         *lock_unpoisoned(&state.cluster_secret) = None;
+        logging::set_redacted_secret(None);
         return true;
     }
 
@@ -205,6 +235,7 @@ pub fn set_cluster_secret_impl(secret_text: &str) -> bool {
         }
     };
 
+    logging::set_redacted_secret(Some(secret.to_hex()));
     *lock_unpoisoned(&state.cluster_secret) = Some(secret);
     true
 }
@@ -331,9 +362,12 @@ pub fn start_worker_impl(
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let worker_id = config.worker_id.unwrap_or_else(Uuid::new_v4);
+    let worker_id = resolve_android_worker_id(&state, &config);
     config = config.with_worker_id(worker_id);
 
+    logging::set_redacted_ticket(p2p_ticket.clone());
+    state.ever_connected.store(false, Ordering::SeqCst);
+    *lock_unpoisoned(&state.control_handle) = None;
     *lock_unpoisoned(&state.worker_id) = Some(worker_id);
     *lock_unpoisoned(&state.p2p_ticket) = p2p_ticket;
     *lock_unpoisoned(&state.shutdown_tx) = Some(shutdown_tx);
@@ -359,14 +393,6 @@ pub fn start_worker_impl(
                                 if *shutdown_rx.borrow() {
                                     return None;
                                 }
-                                {
-                                    let _lifecycle_guard = lock_unpoisoned(&state_clone.lifecycle);
-                                    if state_clone.generation.load(Ordering::SeqCst) == my_generation
-                                        && !state_clone.stopping.load(Ordering::SeqCst)
-                                    {
-                                        *lock_unpoisoned(&state_clone.status) = "RUNNING".to_string();
-                                    }
-                                }
                                 let mut init_shutdown_rx = shutdown_rx.clone();
                                 let client_opt = tokio::select! {
                                     biased;
@@ -380,6 +406,15 @@ pub fn start_worker_impl(
                                 if *shutdown_rx.borrow() {
                                     return None;
                                 }
+                                {
+                                    let _lifecycle_guard = lock_unpoisoned(&state_clone.lifecycle);
+                                    if state_clone.generation.load(Ordering::SeqCst) == my_generation
+                                        && !state_clone.stopping.load(Ordering::SeqCst)
+                                    {
+                                        *lock_unpoisoned(&state_clone.control_handle) =
+                                            Some(client.control_handle());
+                                    }
+                                }
                                 info!(worker_id = %worker_id, "In-process Android worker starting run loop");
                                 let stop_check_rx = shutdown_rx.clone();
                                 let outcome = client.run(shutdown_rx).await;
@@ -390,7 +425,7 @@ pub fn start_worker_impl(
                                         Ok(()) => "STOPPED".to_string(),
                                         Err(e) => {
                                             error!(worker_id = %worker_id, error = %e, "Worker supervisor exited with error");
-                                            format!("ERROR: {e}")
+                                            format!("ERROR: {}", logging::redact_log_line(&e.to_string()))
                                         }
                                     })
                                 }
@@ -411,6 +446,7 @@ pub fn start_worker_impl(
                 if state_clone.generation.load(Ordering::SeqCst) == my_generation
                     && !state_clone.stopping.load(Ordering::SeqCst)
                 {
+                    *lock_unpoisoned(&state_clone.control_handle) = None;
                     *lock_unpoisoned(&state_clone.status) = final_status;
                     state_clone.running.store(false, Ordering::SeqCst);
                 }
@@ -517,10 +553,14 @@ pub fn stop_worker_impl() -> bool {
         std::thread::spawn(move || {
             let _ = h.join();
             let _lifecycle_guard = lock_unpoisoned(&state_clone.lifecycle);
+            *lock_unpoisoned(&state_clone.control_handle) = None;
+            state_clone.ever_connected.store(false, Ordering::SeqCst);
             *lock_unpoisoned(&state_clone.status) = "STOPPED".to_string();
             state_clone.stopping.store(false, Ordering::SeqCst);
         });
     } else if !was_stopping {
+        *lock_unpoisoned(&state.control_handle) = None;
+        state.ever_connected.store(false, Ordering::SeqCst);
         state.stopping.store(false, Ordering::SeqCst);
         *lock_unpoisoned(&state.status) = "STOPPED".to_string();
     }
@@ -533,25 +573,201 @@ pub fn is_running_impl() -> bool {
     state.running.load(Ordering::SeqCst)
 }
 
+fn is_refusal_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("auth")
+        || lower.contains("secret")
+        || lower.contains("rejected")
+        || lower.contains("refused by master")
+        || lower.contains("registration rejected")
+        || lower.contains("protocol")
+        || lower.contains("incompatible")
+        || lower.contains("revoked")
+        || lower.contains("not have the worker role")
+        || lower.contains("invalid p2p ticket")
+}
+
+/// Sanitizes a raw battery temperature received across JNI (`AND-4`, design 0128 AN2 (f)).
+///
+/// Unknown sentinels (`NaN`, `±inf`, legacy `-1.0`) and physically impossible readings outside
+/// `[-50.0, 120.0]` map to `None` ("unknown"), never `-1.0`.
+pub fn sanitize_jni_battery_temperature(raw: f32) -> Option<f32> {
+    if !raw.is_finite() || raw == -1.0 || !(-50.0..=120.0).contains(&raw) {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+/// Formats an optional battery temperature for display, returning `"unknown"` when absent.
+pub fn format_battery_temperature(temp: Option<f32>) -> String {
+    match temp {
+        Some(t) if t.is_finite() => format!("{t:.1} C"),
+        _ => "unknown".to_string(),
+    }
+}
+
+struct LiveStatusView {
+    status: String,
+    connection_state: &'static str,
+    connected: bool,
+    reason: Option<String>,
+    active_tasks: usize,
+    tasks_started: u64,
+    link_kind: Option<String>,
+}
+
+fn derive_live_status(
+    base_status: &str,
+    is_running: bool,
+    is_stopping: bool,
+    ever_connected: &AtomicBool,
+    snapshot: Option<&ControlStatusSnapshot>,
+) -> LiveStatusView {
+    let active_tasks = snapshot.map_or(0, |s| s.active_tasks);
+    let tasks_started = snapshot.map_or(0, |s| s.tasks_started);
+    let link_kind = snapshot.and_then(|s| s.link_kind.map(|k| k.as_str().to_string()));
+
+    if is_stopping {
+        return LiveStatusView {
+            status: "STOPPING".to_string(),
+            connection_state: "stopping",
+            connected: false,
+            reason: None,
+            active_tasks,
+            tasks_started,
+            link_kind,
+        };
+    }
+
+    if !is_running {
+        if let Some(err) = base_status
+            .strip_prefix("ERROR: ")
+            .or_else(|| base_status.strip_prefix("SPAWN_ERROR: "))
+        {
+            let clean = logging::redact_log_line(err);
+            return LiveStatusView {
+                status: logging::redact_log_line(base_status),
+                connection_state: "refused",
+                connected: false,
+                reason: Some(clean),
+                active_tasks: 0,
+                tasks_started: 0,
+                link_kind: None,
+            };
+        }
+        return LiveStatusView {
+            status: "STOPPED".to_string(),
+            connection_state: "stopped",
+            connected: false,
+            reason: None,
+            active_tasks: 0,
+            tasks_started: 0,
+            link_kind: None,
+        };
+    }
+
+    if let Some(snap) = snapshot {
+        if snap.connected == Some(true) {
+            ever_connected.store(true, Ordering::SeqCst);
+            return LiveStatusView {
+                status: "RUNNING".to_string(),
+                connection_state: "connected",
+                connected: true,
+                reason: None,
+                active_tasks,
+                tasks_started,
+                link_kind,
+            };
+        }
+        if let Some(ref raw_err) = snap.last_error {
+            let err = logging::redact_log_line(raw_err);
+            if is_refusal_error(&err) {
+                return LiveStatusView {
+                    status: format!("REFUSED: {err}"),
+                    connection_state: "refused",
+                    connected: false,
+                    reason: Some(err),
+                    active_tasks,
+                    tasks_started,
+                    link_kind: None,
+                };
+            }
+            return LiveStatusView {
+                status: "LOST".to_string(),
+                connection_state: "lost",
+                connected: false,
+                reason: Some(err),
+                active_tasks,
+                tasks_started,
+                link_kind: None,
+            };
+        }
+        if ever_connected.load(Ordering::SeqCst) {
+            return LiveStatusView {
+                status: "LOST".to_string(),
+                connection_state: "lost",
+                connected: false,
+                reason: Some("Connection to master lost; reconnecting".to_string()),
+                active_tasks,
+                tasks_started,
+                link_kind: None,
+            };
+        }
+    }
+
+    LiveStatusView {
+        status: "STARTING".to_string(),
+        connection_state: "starting",
+        connected: false,
+        reason: None,
+        active_tasks,
+        tasks_started,
+        link_kind: None,
+    }
+}
+
 /// Core implementation for querying detailed worker status JSON.
+///
+/// Reports `RUNNING` (`connection_state = "connected"`) only after the worker has registered with
+/// the master (`AND-4`, design 0128 AN2 (d)).
 pub fn get_worker_status_impl() -> String {
     let state = get_worker_state();
-    let status = lock_unpoisoned(&state.status).clone();
+    let base_status = lock_unpoisoned(&state.status).clone();
     let worker_id_str = lock_unpoisoned(&state.worker_id)
         .map(|u| u.to_string())
         .unwrap_or_default();
     let is_running = state.running.load(Ordering::SeqCst);
+    let is_stopping = state.stopping.load(Ordering::SeqCst);
     let p2p_ticket = lock_unpoisoned(&state.p2p_ticket).clone();
     let telemetry = lock_unpoisoned(&state.telemetry).clone();
+    let snap = lock_unpoisoned(&state.control_handle)
+        .clone()
+        .map(|h| h.snapshot());
+    let live = derive_live_status(
+        &base_status,
+        is_running,
+        is_stopping,
+        &state.ever_connected,
+        snap.as_ref(),
+    );
+    let temp_display = format_battery_temperature(telemetry.battery_temperature);
 
     serde_json::json!({
-        "status": status,
+        "status": live.status,
+        "connection_state": live.connection_state,
+        "connected": live.connected,
+        "reason": live.reason,
+        "active_tasks": live.active_tasks,
+        "tasks_started": live.tasks_started,
+        "link_kind": live.link_kind,
         "running": is_running,
         "worker_id": worker_id_str,
         "p2p_ticket": p2p_ticket,
         "telemetry": {
             "battery_pct": telemetry.battery_pct,
             "battery_temperature": telemetry.battery_temperature,
+            "battery_temperature_display": temp_display,
             "is_charging": telemetry.is_charging,
             "thermal_throttled": telemetry.thermal_throttled,
             "network_type": telemetry.network_type,
@@ -799,6 +1015,29 @@ pub extern "system" fn Java_com_oxideswarm_worker_runner_OxideWorkerBridge_nativ
     }
 }
 
+/// Hands the app's persistent worker identity file path to the worker; call it before
+/// `nativeStartWorker` so restarts and reboots keep the same `worker_id`.
+// LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn Java_com_oxideswarm_worker_runner_OxideWorkerBridge_nativeSetWorkerIdFile<
+    'local,
+>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id_file_path: JString<'local>,
+) -> jboolean {
+    let path: String = match jstring_to_string(&mut env, &id_file_path) {
+        Ok(s) => s,
+        Err(_) => return JNI_FALSE,
+    };
+    if set_worker_id_file_impl(path) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
 /// Sets the shared cluster secret before starting the worker.
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
 #[allow(unsafe_code)]
@@ -865,11 +1104,7 @@ pub extern "system" fn Java_com_oxideswarm_worker_runner_OxideWorkerBridge_nativ
         }
         Err(_) => None,
     };
-    let temp_opt = if battery_temperature < -40.0 {
-        None
-    } else {
-        Some(battery_temperature)
-    };
+    let temp_opt = sanitize_jni_battery_temperature(battery_temperature);
 
     if update_telemetry_detailed_impl(
         battery_pct,
@@ -1025,6 +1260,8 @@ mod tests {
         *lock_unpoisoned(&ws.telemetry) = MobileTelemetry::default();
         ws.mobile.set(None);
         *lock_unpoisoned(&ws.worker_id) = None;
+        *lock_unpoisoned(&ws.worker_id_file) = None;
+        *lock_unpoisoned(&ws.control_handle) = None;
         *lock_unpoisoned(&ws.p2p_ticket) = None;
         *lock_unpoisoned(&ws.cluster_secret) = None;
         *lock_unpoisoned(&ws.sandbox_dir) = None;
@@ -1032,6 +1269,9 @@ mod tests {
         *lock_unpoisoned(&ws.status) = "STOPPED".to_string();
         ws.running.store(false, Ordering::SeqCst);
         ws.stopping.store(false, Ordering::SeqCst);
+        ws.ever_connected.store(false, Ordering::SeqCst);
+        logging::set_redacted_secret(None);
+        logging::set_redacted_ticket(None);
     }
 
     #[test]
@@ -1781,5 +2021,281 @@ mod tests {
 
         reset_test_state();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an2_b_worker_id_persists_across_restarts_when_id_file_configured() {
+        let _guard = lock_unpoisoned(&TEST_MUTEX);
+        reset_test_state();
+        let dir = scratch_dir("persist-id");
+        let id_file = dir.join("private").join("worker_id");
+        assert!(set_sandbox_dir_impl(
+            dir.join("sandboxes").display().to_string()
+        ));
+        assert!(set_worker_id_file_impl(id_file.display().to_string()));
+
+        assert!(start_worker_impl(
+            "127.0.0.1:59998".into(),
+            None,
+            "PersistWorker".into(),
+            2,
+            1024,
+            false,
+            5,
+        ));
+        let first_json: serde_json::Value =
+            serde_json::from_str(&get_worker_status_impl()).unwrap();
+        let first_id = first_json["worker_id"].as_str().unwrap().to_string();
+        assert!(!first_id.is_empty());
+        assert!(id_file.is_file(), "identity file must be written on disk");
+        assert_eq!(std::fs::read_to_string(&id_file).unwrap().trim(), first_id);
+
+        assert!(stop_worker_impl());
+        wait_until_not_stopping();
+
+        assert!(start_worker_impl(
+            "127.0.0.1:59998".into(),
+            None,
+            "PersistWorker".into(),
+            2,
+            1024,
+            false,
+            5,
+        ));
+        let second_json: serde_json::Value =
+            serde_json::from_str(&get_worker_status_impl()).unwrap();
+        let second_id = second_json["worker_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            first_id, second_id,
+            "worker_id must persist across stop/start when worker_id_file is configured"
+        );
+
+        assert!(stop_worker_impl());
+        wait_until_not_stopping();
+        reset_test_state();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an2_d_status_reports_starting_refused_connected_lost_and_stopped() {
+        let _guard = lock_unpoisoned(&TEST_MUTEX);
+        reset_test_state();
+        let dir = scratch_dir("live-status");
+        assert!(set_sandbox_dir_impl(
+            dir.join("sandboxes").display().to_string()
+        ));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let secret = ClusterSecret::generate().unwrap();
+        let wrong_secret = ClusterSecret::generate().unwrap();
+        let master = rt
+            .block_on(async {
+                rusty_grid_master::server::MasterServer::spawn(
+                    rusty_grid_master::server::ServerConfig::new("127.0.0.1:0".parse().unwrap())
+                        .with_cluster_secret(secret.clone())
+                        .with_handshake_timeout(2)
+                        .with_discovery(false)
+                        .with_web_ui(false),
+                )
+                .await
+            })
+            .expect("spawn master");
+        let addr = master.server_addr().to_string();
+
+        // 1. Wrong secret -> must report REFUSED (never RUNNING).
+        assert!(set_cluster_secret_impl(&wrong_secret.to_hex()));
+        assert!(start_worker_impl(
+            addr.clone(),
+            None,
+            "StatusWorker".into(),
+            2,
+            1024,
+            false,
+            2,
+        ));
+        let deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+        let refused_json = loop {
+            let v: serde_json::Value = serde_json::from_str(&get_worker_status_impl()).unwrap();
+            assert_ne!(
+                v["status"].as_str(),
+                Some("RUNNING"),
+                "unregistered worker with wrong secret must never report RUNNING: {v}"
+            );
+            if v["connection_state"].as_str() == Some("refused") {
+                break v;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected refused status, last={v}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(refused_json["connected"], serde_json::json!(false));
+        assert!(
+            refused_json["status"]
+                .as_str()
+                .unwrap()
+                .starts_with("REFUSED: "),
+            "{refused_json}"
+        );
+        assert!(refused_json["reason"].as_str().is_some(), "{refused_json}");
+        assert!(stop_worker_impl());
+        wait_until_not_stopping();
+
+        // 2. Correct secret -> transitions to RUNNING / connected once registered.
+        assert!(set_cluster_secret_impl(&secret.to_hex()));
+        assert!(start_worker_impl(
+            addr,
+            None,
+            "StatusWorker".into(),
+            2,
+            1024,
+            false,
+            2,
+        ));
+        let deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+        let connected_json = loop {
+            let v: serde_json::Value = serde_json::from_str(&get_worker_status_impl()).unwrap();
+            if v["connection_state"].as_str() == Some("connected") {
+                break v;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected connected status, last={v}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(connected_json["status"], serde_json::json!("RUNNING"));
+        assert_eq!(connected_json["connected"], serde_json::json!(true));
+
+        // 3. Master shuts down -> transitions to LOST (not RUNNING).
+        let _ = master.shutdown();
+        let deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+        let lost_json = loop {
+            let v: serde_json::Value = serde_json::from_str(&get_worker_status_impl()).unwrap();
+            if v["connection_state"].as_str() == Some("lost") {
+                break v;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected lost status after master shutdown, last={v}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(lost_json["status"], serde_json::json!("LOST"));
+        assert_eq!(lost_json["connected"], serde_json::json!(false));
+
+        // 4. Stop -> STOPPED.
+        assert!(stop_worker_impl());
+        wait_until_not_stopping();
+        let stopped_json: serde_json::Value =
+            serde_json::from_str(&get_worker_status_impl()).unwrap();
+        assert_eq!(stopped_json["status"], serde_json::json!("STOPPED"));
+        assert_eq!(
+            stopped_json["connection_state"],
+            serde_json::json!("stopped")
+        );
+
+        reset_test_state();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an2_e_logcat_subscriber_routes_logs_and_redacts_secret_and_ticket() {
+        let _guard = lock_unpoisoned(&TEST_MUTEX);
+        reset_test_state();
+        let _ = get_worker_state(); // ensures init_android_logging() ran
+
+        let secret_hex = "deadbeef0123456789abcdef01234567deadbeef0123456789abcdef01234567";
+        let ticket = "{\"id\":\"secret_node_id_999\",\"addrs\":[{\"type\":\"relay\",\"url\":\"https://relay.example/\"}]}";
+        assert!(set_cluster_secret_impl(secret_hex));
+        logging::set_redacted_ticket(Some(ticket.to_string()));
+
+        logging::enable_log_capture_for_testing();
+        info!(
+            secret = secret_hex,
+            upper_secret = %secret_hex.to_ascii_uppercase(),
+            ticket = ticket,
+            "an2_log_marker connecting to master"
+        );
+        let lines = logging::take_captured_logs_for_testing();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("an2_log_marker connecting to master")),
+            "expected tracing line to reach Android log writer, got: {lines:?}"
+        );
+        for line in &lines {
+            assert!(
+                !line.to_ascii_lowercase().contains(secret_hex),
+                "cluster secret leaked into log line: {line}"
+            );
+            assert!(
+                !line.contains("secret_node_id_999"),
+                "P2P ticket leaked into log line: {line}"
+            );
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("[REDACTED_SECRET]") && l.contains("[REDACTED_TICKET]")),
+            "expected redaction markers in captured logs: {lines:?}"
+        );
+
+        reset_test_state();
+    }
+
+    #[test]
+    fn an2_f_unknown_temperature_sentinel_maps_to_none_and_unknown_display() {
+        let _guard = lock_unpoisoned(&TEST_MUTEX);
+        reset_test_state();
+
+        assert_eq!(sanitize_jni_battery_temperature(f32::NAN), None);
+        assert_eq!(sanitize_jni_battery_temperature(f32::INFINITY), None);
+        assert_eq!(sanitize_jni_battery_temperature(f32::NEG_INFINITY), None);
+        assert_eq!(sanitize_jni_battery_temperature(-1.0), None);
+        assert_eq!(sanitize_jni_battery_temperature(-50.1), None);
+        assert_eq!(sanitize_jni_battery_temperature(120.1), None);
+        assert_eq!(sanitize_jni_battery_temperature(0.0), Some(0.0));
+        assert_eq!(sanitize_jni_battery_temperature(36.5), Some(36.5));
+
+        assert_eq!(format_battery_temperature(None), "unknown");
+        assert_eq!(format_battery_temperature(Some(36.5)), "36.5 C");
+
+        assert!(update_telemetry_detailed_impl(
+            70,
+            false,
+            false,
+            sanitize_jni_battery_temperature(-1.0),
+            Some("wifi".into())
+        ));
+        let v: serde_json::Value = serde_json::from_str(&get_worker_status_impl()).unwrap();
+        assert!(v["telemetry"]["battery_temperature"].is_null(), "{v}");
+        assert_eq!(
+            v["telemetry"]["battery_temperature_display"],
+            serde_json::json!("unknown")
+        );
+
+        assert!(update_telemetry_detailed_impl(
+            70,
+            false,
+            false,
+            sanitize_jni_battery_temperature(36.5),
+            Some("wifi".into())
+        ));
+        let v2: serde_json::Value = serde_json::from_str(&get_worker_status_impl()).unwrap();
+        assert_eq!(
+            v2["telemetry"]["battery_temperature"],
+            serde_json::json!(36.5)
+        );
+        assert_eq!(
+            v2["telemetry"]["battery_temperature_display"],
+            serde_json::json!("36.5 C")
+        );
+
+        reset_test_state();
     }
 }
