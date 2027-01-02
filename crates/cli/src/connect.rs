@@ -81,6 +81,16 @@ pub async fn connect_master(
     connect_master_with_relay(addr, secret, relay_url.as_deref()).await
 }
 
+fn is_non_secret_auth_failure(detail: &str) -> bool {
+    detail.contains("no longer a member")
+        || detail.contains("no longer enrolled")
+        || detail.contains("wrong pinned key")
+        || detail.contains("admits enrolled machines only")
+        || detail.contains("does not speak OXS-AUTH v3")
+        || detail.contains("enrollment handshake")
+        || detail.contains("member does not have")
+}
+
 /// One-line, actionable text for an authentication error from `master_addr`, or `None` for any
 /// other error.
 pub fn describe_auth_error(master_addr: &str, err: &GridError) -> Option<String> {
@@ -88,6 +98,9 @@ pub fn describe_auth_error(master_addr: &str, err: &GridError) -> Option<String>
         GridError::AuthRequired(detail) => Some(format!(
             "Authentication required: {detail} (Master: {master_addr}; you can also pass --secret-file PATH)"
         )),
+        GridError::AuthFailed(detail) if is_non_secret_auth_failure(detail) => {
+            Some(format!("Authentication failed: {detail} (Master: {master_addr})"))
+        }
         GridError::AuthFailed(detail) => Some(format!(
             "Authentication failed: {detail} (Master: {master_addr}). Master and client must use the same cluster secret: --secret-file PATH, OXIDESWARM_SECRET, or ~/.oxideswarm/cluster.secret"
         )),
@@ -441,7 +454,73 @@ mod tests {
         assert!(text.starts_with("Authentication failed"), "{text}");
         assert!(text.contains("same cluster secret"), "{text}");
 
+        // BUG-181: revoked v3 member and `--auth members` refusals must not blame cluster.secret.
+        let revoked = GridError::AuthFailed(
+            "this device is no longer a member of this cluster (its key was revoked or is not enrolled); ask an admin for a fresh invite and run `oxideswarm join`".into(),
+        );
+        let revoked_text = describe_auth_error("10.0.0.7:8088", &revoked).unwrap();
+        assert!(
+            revoked_text.contains("no longer a member"),
+            "{revoked_text}"
+        );
+        assert!(
+            !revoked_text.to_ascii_lowercase().contains("cluster secret"),
+            "{revoked_text}"
+        );
+        let members_only = GridError::AuthFailed(
+            "the master rejected authentication: this master admits enrolled machines only; join with an invite".into(),
+        );
+        let members_text = describe_auth_error("10.0.0.7:8088", &members_only).unwrap();
+        assert!(
+            members_text.contains("admits enrolled machines only"),
+            "{members_text}"
+        );
+        assert!(
+            !members_text.to_ascii_lowercase().contains("cluster secret"),
+            "{members_text}"
+        );
+
         assert!(describe_auth_error("x", &GridError::ConnectionClosed).is_none());
+    }
+
+    #[tokio::test]
+    async fn bug181_connect_master_revoked_v3_under_auth_members_reports_membership_not_secret() {
+        use rusty_grid_master::server::{AuthMode, MasterServer, MemberStore, ServerConfig};
+
+        let _env_guard = crate::test_env_lock::lock_read_async().await;
+        let master_kp = NodeKeypair::generate().unwrap();
+        let revoked_kp = NodeKeypair::generate().unwrap();
+        let master_pub = *master_kp.public_key();
+
+        let mut cfg = ServerConfig::default()
+            .with_auth_mode(AuthMode::Members)
+            .with_ephemeral_key(true)
+            .with_master_noise_key(master_kp)
+            .with_members(MemberStore::new());
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.enable_p2p = false;
+        cfg.enable_discovery = false;
+        cfg.enable_web_ui = false;
+        let master = MasterServer::spawn(cfg).await.unwrap();
+        let addr = master.server_addr().to_string();
+
+        let err = with_client_v3_auth(Some((revoked_kp, master_pub)), async {
+            connect_master(&addr, None).await
+        })
+        .await
+        .err()
+        .expect("revoked v3 member must be refused under --auth members");
+
+        let rendered = describe_auth_error(&addr, &err).expect("must format as auth error");
+        assert!(
+            rendered.contains("no longer a member"),
+            "expected revoked-member text, got: {rendered}"
+        );
+        assert!(
+            !rendered.to_ascii_lowercase().contains("cluster secret"),
+            "must not blame cluster secret under --auth members, got: {rendered}"
+        );
+        let _ = master.shutdown();
     }
 
     #[tokio::test]
