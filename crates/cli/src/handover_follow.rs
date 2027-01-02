@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use rusty_grid_core::cluster_auth::ClusterSecret;
-use rusty_grid_core::handover::{ensure_blocking_snapshot_header, HandoverRole, HandoverState};
+use rusty_grid_core::handover::{
+    ensure_blocking_snapshot_header, HandoverRole, HandoverState, HANDOVER_REQUEST_FILE,
+};
+use rusty_grid_master::reaper::{consume_state_dir_request, MAX_STATE_DIR_REQUEST_BYTES};
 use rusty_grid_master::server::{AuthMode, ServerConfig};
+use rusty_grid_master::store::{try_acquire_state_dir_lock, StateDirLockGuard};
 use rusty_grid_master::{SignpostConfig, SignpostServer};
 use rusty_grid_worker::{MasterHandoverCallback, MasterHandoverEvent};
 
@@ -306,73 +310,248 @@ pub(crate) async fn maybe_run_master_handover_guard(
 }
 
 /// Runs the HAND-3 TCP-only [`SignpostServer`] on `server_config.bind_addr` for a committed
-/// `role: moved` state directory until a shutdown signal arrives.
+/// `role: moved` state directory until a shutdown signal arrives or a move-back commits on this
+/// machine (design 0127 D5, design 0131 D6a).
 ///
-/// Retries `AddrInUse` briefly (up to 10 s) so an in-process handover transition from a live
-/// master into the signpost succeeds cleanly even while `handover give` is still closing its
-/// temporary `[oxs-moved]` listener on the same port.
+/// Holds `<dir>/store.lock` while listening and polls `<dir>/handover.request` (same file and
+/// safety checks as a running master). On a local `handover.request`, stops the signpost and
+/// frees both the TCP port and `store.lock`, waits while `handover take` holds its sibling lock,
+/// then either exits cleanly when `handover.json` is `active` or restarts the signpost when the
+/// move-back failed before commit.
 pub(crate) async fn run_moved_signpost_with_signals(
     dir: &Path,
-    state: &HandoverState,
+    _initial_state: &HandoverState,
     server_config: &ServerConfig,
     secret: Option<&ClusterSecret>,
     auth_mode: AuthMode,
     shutdown_signals: &mut crate::cli_app::ShutdownSignals,
 ) -> ExitCode {
-    // D5 crash-recovery window between commit steps (2) and (3): if the process crashed after
-    // writing `handover.json = moved` and before writing the `0xFFFF_FFFF` blocking header into
-    // `snapshot.bin`, finish writing and syncing the blocking header now.
-    match ensure_blocking_snapshot_header(dir, state.epoch) {
-        Ok(true) => {
-            info!(
-                state_dir = %dir.display(),
-                epoch = state.epoch,
-                "Completed D5 handover recovery: wrote blocking 0xFFFF_FFFF header into snapshot.bin"
-            );
+    loop {
+        let state = match HandoverState::load(dir) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Refusing to start handover signpost: cannot load handover.json: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match state.role {
+            HandoverRole::Active => {
+                println!(
+                    "Master moved back to this machine (epoch {}); stopping handover signpost.",
+                    state.epoch
+                );
+                return ExitCode::SUCCESS;
+            }
+            HandoverRole::Incoming => {
+                eprintln!(
+                    "Refusing to start handover signpost on '{}': handover is incomplete (role: incoming, epoch {}).",
+                    dir.display(),
+                    state.epoch
+                );
+                return ExitCode::FAILURE;
+            }
+            HandoverRole::Moved => {}
         }
-        Ok(false) => {}
-        Err(e) => {
-            eprintln!(
-                "Refusing to start handover signpost: could not write blocking snapshot.bin header: {e}"
+
+        // D5 crash-recovery window between commit steps (2) and (3): if the process crashed after
+        // writing `handover.json = moved` and before writing the `0xFFFF_FFFF` blocking header into
+        // `snapshot.bin`, finish writing and syncing the blocking header now.
+        match ensure_blocking_snapshot_header(dir, state.epoch) {
+            Ok(true) => {
+                info!(
+                    state_dir = %dir.display(),
+                    epoch = state.epoch,
+                    "Completed D5 handover recovery: wrote blocking 0xFFFF_FFFF header into snapshot.bin"
+                );
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!(
+                    "Refusing to start handover signpost: could not write blocking snapshot.bin header: {e}"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+
+        let store_lock = match acquire_signpost_store_lock(dir, shutdown_signals).await {
+            Some(Ok(guard)) => guard,
+            Some(Err(e)) => {
+                eprintln!("Failed to acquire state directory lock for handover signpost: {e}");
+                return ExitCode::FAILURE;
+            }
+            None => return ExitCode::SUCCESS,
+        };
+
+        let mut signpost_cfg = match SignpostConfig::from_moved_state_dir(
+            server_config.bind_addr,
+            dir,
+            secret.cloned(),
+            auth_mode,
+        ) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                drop(store_lock);
+                eprintln!("Failed to initialize handover signpost: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        signpost_cfg.port_file = server_config.port_file.clone();
+        signpost_cfg.wire_codec = server_config.wire_codec;
+        signpost_cfg.max_connections = server_config.max_connections;
+        signpost_cfg.max_pending_handshakes = server_config.max_pending_handshakes;
+
+        let handle = match spawn_signpost_retrying_addr_in_use(signpost_cfg, shutdown_signals).await
+        {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => {
+                drop(store_lock);
+                eprintln!("Failed to start handover signpost: {e}");
+                return ExitCode::FAILURE;
+            }
+            None => {
+                drop(store_lock);
+                return ExitCode::SUCCESS;
+            }
+        };
+        println!(
+            "This master moved to {} (epoch {}). Running handover signpost on {} (P2P, discovery, and queue disabled).",
+            state.moved_to.join(", "),
+            state.epoch,
+            handle.local_addr()
+        );
+        println!("Run `oxideswarm handover retire` on this machine once all peers have moved.");
+
+        let stop_for_handover_request =
+            await_signpost_stop_or_handover_request(dir, shutdown_signals).await;
+        handle.stop().await;
+        drop(store_lock);
+
+        if !stop_for_handover_request {
+            return ExitCode::SUCCESS;
+        }
+        println!(
+            "Handover signpost stopped cleanly for move-back; waiting for handover take to finish..."
+        );
+        if !wait_for_handover_take_lock_cycle(dir, shutdown_signals).await {
+            return ExitCode::SUCCESS;
+        }
+        if HandoverState::load(dir).is_ok_and(|s| s.role == HandoverRole::Moved) {
+            println!(
+                "Move-back did not commit; restarting handover signpost on {}...",
+                server_config.bind_addr
             );
-            return ExitCode::FAILURE;
         }
     }
-    let mut signpost_cfg = match SignpostConfig::from_moved_state_dir(
-        server_config.bind_addr,
-        dir,
-        secret.cloned(),
-        auth_mode,
-    ) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("Failed to initialize handover signpost: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    signpost_cfg.port_file = server_config.port_file.clone();
-    signpost_cfg.wire_codec = server_config.wire_codec;
-    signpost_cfg.max_connections = server_config.max_connections;
-    signpost_cfg.max_pending_handshakes = server_config.max_pending_handshakes;
+}
 
-    let handle = match spawn_signpost_retrying_addr_in_use(signpost_cfg, shutdown_signals).await {
-        Some(Ok(h)) => h,
-        Some(Err(e)) => {
-            eprintln!("Failed to start handover signpost: {e}");
-            return ExitCode::FAILURE;
+async fn acquire_signpost_store_lock(
+    dir: &Path,
+    shutdown_signals: &mut crate::cli_app::ShutdownSignals,
+) -> Option<rusty_grid_core::GridResult<StateDirLockGuard>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match try_acquire_state_dir_lock(dir) {
+            Ok(Some(guard)) => return Some(Ok(guard)),
+            Ok(None) if Instant::now() < deadline => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_signals.wait() => return None,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+            Ok(None) => {
+                return Some(Err(rusty_grid_core::GridError::Config(format!(
+                    "state directory '{}' is locked by another process (store.lock)",
+                    dir.display()
+                ))));
+            }
+            Err(e) => return Some(Err(e)),
         }
-        None => return ExitCode::SUCCESS,
-    };
-    println!(
-        "This master moved to {} (epoch {}). Running handover signpost on {} (P2P, discovery, and queue disabled).",
-        state.moved_to.join(", "),
-        state.epoch,
-        handle.local_addr()
-    );
-    println!("Run `oxideswarm handover retire` on this machine once all peers have moved.");
-    shutdown_signals.wait().await;
-    handle.stop().await;
-    ExitCode::SUCCESS
+    }
+}
+
+async fn await_signpost_stop_or_handover_request(
+    dir: &Path,
+    shutdown_signals: &mut crate::cli_app::ShutdownSignals,
+) -> bool {
+    let mut poll = tokio::time::interval(Duration::from_millis(100));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_signals.wait() => return false,
+            _ = poll.tick() => {
+                let dir_owned = dir.to_path_buf();
+                let res = tokio::task::spawn_blocking(move || {
+                    consume_state_dir_request(
+                        &dir_owned,
+                        HANDOVER_REQUEST_FILE,
+                        MAX_STATE_DIR_REQUEST_BYTES,
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(Some(_))) => {
+                        info!(
+                            state_dir = %dir.display(),
+                            request_file = HANDOVER_REQUEST_FILE,
+                            "Signpost received local handover.request; freeing port and store.lock"
+                        );
+                        return true;
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        warn!(
+                            state_dir = %dir.display(),
+                            request_file = HANDOVER_REQUEST_FILE,
+                            error = %e,
+                            "Ignoring invalid handover.request in moved state directory"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Signpost handover.request poll task panicked");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn wait_for_handover_take_lock_cycle(
+    dir: &Path,
+    shutdown_signals: &mut crate::cli_app::ShutdownSignals,
+) -> bool {
+    let acquire_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut saw_take_lock = false;
+
+    while tokio::time::Instant::now() < acquire_deadline {
+        if crate::handover::try_probe_take_lock_held(dir) {
+            saw_take_lock = true;
+            break;
+        }
+        if HandoverState::load(dir).is_ok_and(|s| s.role != HandoverRole::Moved) {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown_signals.wait() => return false,
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+
+    if saw_take_lock || crate::handover::try_probe_take_lock_held(dir) {
+        loop {
+            if !crate::handover::try_probe_take_lock_held(dir) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_signals.wait() => return false,
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    }
+    true
 }
 
 async fn spawn_signpost_retrying_addr_in_use(

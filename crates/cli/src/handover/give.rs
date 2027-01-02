@@ -227,7 +227,7 @@ where
 
     // Step 2: check compatibility, free disk, revoked_keys, cluster-key conflicts, and `[y/N]`.
     if let Err(reason) =
-        validate_taker_compat_and_disk(&hello, &summary, &paths, config_file, secret_opts)
+        validate_taker_compat_and_disk(&hello, &summary, &paths, config_file, secret_opts, false)
     {
         let _ = send_giver_control_reply(
             &mut ctrl_stream,
@@ -456,7 +456,7 @@ where
     }
 
     if let Err(reason) =
-        validate_taker_compat_and_disk(&hello, &summary, &paths, config_file, secret_opts)
+        validate_taker_compat_and_disk(&hello, &summary, &paths, config_file, secret_opts, true)
     {
         let _ = send_data_msg(
             &mut data_tx,
@@ -827,6 +827,7 @@ fn validate_taker_compat_and_disk(
     paths: &ResolvedMasterPaths,
     config_file: Option<&ConfigFile>,
     secret_opts: &SecretOpts,
+    remote_mode: bool,
 ) -> Result<(), String> {
     if hello.store_format_version < STORE_FORMAT_VERSION
         || hello.min_store_format_version > STORE_FORMAT_VERSION
@@ -848,7 +849,7 @@ fn validate_taker_compat_and_disk(
     }
     check_taker_not_revoked_on_giver(&paths.members_path, hello.node_public_key_hex.as_deref())
         .map_err(|e| e.to_string())?;
-    check_taker_cluster_key_conflicts(hello, paths, config_file, secret_opts)
+    check_taker_cluster_key_conflicts(hello, paths, config_file, secret_opts, remote_mode)
 }
 
 fn check_taker_cluster_key_conflicts(
@@ -856,6 +857,7 @@ fn check_taker_cluster_key_conflicts(
     paths: &ResolvedMasterPaths,
     config_file: Option<&ConfigFile>,
     secret_opts: &SecretOpts,
+    remote_mode: bool,
 ) -> Result<(), String> {
     if hello.replace {
         return Ok(());
@@ -864,17 +866,19 @@ fn check_taker_cluster_key_conflicts(
         match resolve_giver_secret_bytes(paths, config_file, secret_opts) {
             Ok(Some(giver_secret)) => {
                 if secret_bytes_blake3_hex(&giver_secret) != *taker_secret_hash {
-                    return Err(
-                        "target machine already has a different cluster.secret belonging to another cluster; pass --replace on the taker to rename it aside (it is never overwritten or deleted)"
-                            .into(),
-                    );
+                    return Err(if remote_mode {
+                        "target machine already has a different cluster.secret belonging to another cluster; remove or move that file on the target machine before moving".into()
+                    } else {
+                        "target machine already has a different cluster.secret belonging to another cluster; pass --replace on the taker to rename it aside (it is never overwritten or deleted)".into()
+                    });
                 }
             }
             Ok(None) => {
-                return Err(
-                    "target machine already has a cluster.secret belonging to another cluster, whereas this cluster has no cluster.secret; pass --replace on the taker to rename it aside so the new master does not adopt the foreign secret"
-                        .into(),
-                );
+                return Err(if remote_mode {
+                    "target machine already has a cluster.secret belonging to another cluster, whereas this cluster has no cluster.secret; remove or move that file on the target machine before moving".into()
+                } else {
+                    "target machine already has a cluster.secret belonging to another cluster, whereas this cluster has no cluster.secret; pass --replace on the taker to rename it aside so the new master does not adopt the foreign secret".into()
+                });
             }
             Err(_) => {}
         }
@@ -887,17 +891,19 @@ fn check_taker_cluster_key_conflicts(
         match giver_p2p {
             Some(giver_bytes) => {
                 if raw_bytes_blake3_hex(&giver_bytes) != *taker_p2p_hash {
-                    return Err(
-                        "target machine already has a different master_key.bin belonging to another cluster; pass --replace on the taker to rename it aside (it is never overwritten or deleted)"
-                            .into(),
-                    );
+                    return Err(if remote_mode {
+                        "target machine already has a different master_key.bin belonging to another cluster; remove or move that file on the target machine before moving".into()
+                    } else {
+                        "target machine already has a different master_key.bin belonging to another cluster; pass --replace on the taker to rename it aside (it is never overwritten or deleted)".into()
+                    });
                 }
             }
             None => {
-                return Err(
-                    "target machine already has a master_key.bin belonging to another cluster, whereas this cluster has no master_key.bin; pass --replace on the taker to rename it aside"
-                        .into(),
-                );
+                return Err(if remote_mode {
+                    "target machine already has a master_key.bin belonging to another cluster, whereas this cluster has no master_key.bin; remove or move that file on the target machine before moving".into()
+                } else {
+                    "target machine already has a master_key.bin belonging to another cluster, whereas this cluster has no master_key.bin; pass --replace on the taker to rename it aside".into()
+                });
             }
         }
     }

@@ -224,11 +224,11 @@ async fn wait_for_giver_data_port(
                 if let Some(mut se) = stderr.take() {
                     let _ = tokio::io::AsyncReadExt::read_to_string(&mut se, &mut err_buf).await;
                 }
-                let detail = err_buf.trim();
+                let detail = clean_giver_error_message(&err_buf);
                 return Err(if detail.is_empty() {
                     format!("`handover give` exited before opening data listener ({status:?})")
                 } else {
-                    format!("`handover give` failed before opening data listener: {detail}")
+                    detail
                 });
             }
             Ok(Err(e)) => {
@@ -257,6 +257,40 @@ async fn wait_explicit_cancel(rx: &mut Option<oneshot::Receiver<()>>) {
         },
         None => std::future::pending().await,
     }
+}
+
+/// Strips outer CLI/GridError wrappers (`Error: `, `Configuration error: `, etc.) from a
+/// child `handover give` stderr block so the owner device sees only the single actionable
+/// sentence reported by the giver or target (design 0131 D6a).
+pub(crate) fn clean_giver_error_message(stderr_text: &str) -> String {
+    let last_line = stderr_text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let mut s = last_line;
+    const PREFIXES: &[&str] = &[
+        "Error: ",
+        "Configuration error: ",
+        "Connection failed: ",
+        "Storage error: ",
+        "Authentication failed: ",
+        "Handshake failed: ",
+    ];
+    loop {
+        let mut stripped = false;
+        for prefix in PREFIXES {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start();
+                stripped = true;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s.to_string()
 }
 
 async fn forward_giver_process(
@@ -303,12 +337,13 @@ async fn forward_giver_process(
         Some(handle) => handle.await.unwrap_or_default(),
         None => String::new(),
     };
+    let cleaned_stderr = clean_giver_error_message(&stderr_text);
     let outcome = match child.wait().await {
         Ok(status) if status.success() => Ok(()),
-        Ok(status) if stderr_text.is_empty() => {
+        Ok(status) if cleaned_stderr.is_empty() => {
             Err(format!("handover give aborted with status {status}"))
         }
-        Ok(status) => Err(format!("handover give aborted ({status}): {stderr_text}")),
+        Ok(_) => Err(cleaned_stderr),
         Err(e) => Err(format!("failed waiting for handover give: {e}")),
     };
     let _ = done_tx.send(outcome);
@@ -1843,5 +1878,22 @@ mod tests {
         ));
 
         let _ = handle.shutdown();
+    }
+
+    #[test]
+    fn p13i_clean_giver_error_message_strips_nested_wrappers() {
+        assert_eq!(
+            clean_giver_error_message(
+                "Error: Configuration error: Configuration error: the folder for the master on this machine is not empty: E:\\state"
+            ),
+            "the folder for the master on this machine is not empty: E:\\state"
+        );
+        assert_eq!(
+            clean_giver_error_message(
+                "some warning line\nError: Connection failed: The new machine does not answer on port 8088"
+            ),
+            "The new machine does not answer on port 8088"
+        );
+        assert_eq!(clean_giver_error_message("   \n  "), "");
     }
 }

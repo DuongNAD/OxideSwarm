@@ -37,6 +37,7 @@ use self::give::{format_give_host_hint, run_give_with_hooks, GiveOptions};
 pub(crate) use self::protocol::{
     HandoverMasterSettings, LocalHandoverSettingsFile, HANDOVER_SETTINGS_FILE,
 };
+pub(crate) use self::take::try_probe_take_lock_held;
 use self::take::{list_sibling_incoming_dirs, run_take_finish, run_take_with_hooks, TakeOptions};
 
 /// Arguments for `oxideswarm handover`.
@@ -206,6 +207,9 @@ pub struct HandoverTakeArgs {
 
     #[arg(long, hide = true, value_name = "HOST:PORT")]
     pub old_master_probe_addr: Option<String>,
+
+    #[arg(long, hide = true, value_name = "HEX")]
+    pub expected_master_pubkey: Option<String>,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -253,6 +257,7 @@ pub async fn run_handover(
     if let HandoverCommand::Take(t) = args.command {
         return run_take_cli_and_maybe_start(t, config_file, secret_opts).await;
     }
+    let is_remote_give = matches!(&args.command, HandoverCommand::Give(g) if g.to.is_some());
     let res = match args.command {
         HandoverCommand::Give(g) => run_give_cli(g, config_file.as_ref(), &secret_opts).await,
         HandoverCommand::Take(_) => unreachable!(),
@@ -262,6 +267,10 @@ pub async fn run_handover(
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
+        Err(GridError::Config(msg)) if is_remote_give => {
+            eprintln!("{msg}");
+            ExitCode::FAILURE
+        }
         Err(e) => {
             eprintln!("Error: {e}");
             ExitCode::FAILURE
@@ -808,11 +817,17 @@ async fn run_take_cli(
             commit_poll_interval: Duration::from_secs(1),
             fault: None,
         };
+        let expected_master_pubkey = args
+            .expected_master_pubkey
+            .as_deref()
+            .map(rusty_grid_core::noise_auth::PublicKey::from_hex)
+            .transpose()?;
         return take::run_take_with_preshared_secret(
             &giver_data_addr,
             &handover_secret,
             next_epoch,
             args.old_master_probe_addr.as_deref(),
+            expected_master_pubkey,
             opts,
         )
         .await;

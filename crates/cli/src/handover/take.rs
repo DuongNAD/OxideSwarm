@@ -11,7 +11,7 @@ use rusty_grid_core::error::{GridError, GridResult};
 use rusty_grid_core::fs_safety::is_link_or_reparse;
 use rusty_grid_core::handover::{
     incoming_state_dir_path, now_unix_secs, validate_target_addr, HandoverNotice, HandoverRole,
-    HandoverState,
+    HandoverState, HANDOVER_REQUEST_FILE, HANDOVER_STATE_FILE,
 };
 use rusty_grid_core::noise_auth::{default_node_key_path, NodeKeypair, PublicKey};
 use rusty_grid_core::protocol::PROTOCOL_VERSION_CURRENT;
@@ -238,6 +238,12 @@ where
     })?;
     prepare_incoming_dir(&incoming_dir, next_epoch)?;
 
+    let _take_lock = if opts.replace && is_moved_state_dir(&opts.state_dir) {
+        Some(TakeLockGuard::acquire(&opts.state_dir)?)
+    } else {
+        None
+    };
+
     let res = run_taker_data_steps(
         SocketAddr::new(giver_ip, data_port),
         &handover_secret,
@@ -246,6 +252,7 @@ where
         next_epoch,
         &node_key,
         old_master_probe_addr.as_deref(),
+        false,
     )
     .await;
 
@@ -260,7 +267,7 @@ where
 }
 
 /// Runs `handover take` steps 2–7 using a pre-shared 32-byte handover secret delivered via
-/// `MasterMessage::PrepareTakeover` and piped on stdin (design 0131 D6).
+/// `MasterMessage::PrepareTakeover` and piped on stdin (design 0131 D6, D6a).
 ///
 /// Reuses `run_taker_data_steps_on_channel` directly (no second handover implementation).
 /// Connects the encrypted data channel first so any local pre-flight refusal (non-empty state
@@ -271,6 +278,7 @@ pub(crate) async fn run_take_with_preshared_secret(
     handover_secret: &ClusterSecret,
     next_epoch: u64,
     old_master_probe_addr: Option<&str>,
+    expected_master_pubkey: Option<PublicKey>,
     opts: TakeOptions,
 ) -> GridResult<TakeOutcome> {
     let data_addr = tokio::net::lookup_host(giver_data_addr)
@@ -295,14 +303,19 @@ pub(crate) async fn run_take_with_preshared_secret(
         return Err(GridError::ConnectionClosed);
     }
 
-    let (node_key, hello, incoming_dir) =
-        match prepare_remote_taker_preflight(&opts, local_data_ip, next_epoch) {
+    let (node_key, hello, incoming_dir, auto_replace_moved, _take_lock) =
+        match prepare_remote_taker_preflight(
+            &opts,
+            local_data_ip,
+            next_epoch,
+            expected_master_pubkey,
+        ) {
             Ok(prepared) => prepared,
             Err(err) => {
                 let _ = send_data_msg(
                     &mut data_tx,
                     &DataMessage::Abort {
-                        reason: err.to_string(),
+                        reason: unwrap_error_sentence(&err),
                     },
                     HANDOVER_DATA_STEP_TIMEOUT,
                 )
@@ -330,6 +343,7 @@ pub(crate) async fn run_take_with_preshared_secret(
         next_epoch,
         &node_key,
         old_master_probe_addr,
+        auto_replace_moved,
     )
     .await;
 
@@ -347,8 +361,20 @@ fn prepare_remote_taker_preflight(
     opts: &TakeOptions,
     local_data_ip: IpAddr,
     next_epoch: u64,
-) -> GridResult<(NodeKeypair, TakerHello, PathBuf)> {
-    check_taker_target_state_dir_inner(&opts.state_dir, opts.replace, true)?;
+    expected_master_pubkey: Option<PublicKey>,
+) -> GridResult<(
+    NodeKeypair,
+    TakerHello,
+    PathBuf,
+    bool,
+    Option<TakeLockGuard>,
+)> {
+    let auto_replace_moved = evaluate_remote_target_state_dir(
+        &opts.state_dir,
+        next_epoch,
+        expected_master_pubkey,
+        opts.replace,
+    )?;
     if check_taker_config_state_dir(opts.config_path.as_deref(), &opts.state_dir, opts.replace)
         .is_err()
     {
@@ -386,6 +412,11 @@ fn prepare_remote_taker_preflight(
         replace: opts.replace,
         os: Some(std::env::consts::OS.to_string()),
     };
+    let take_lock = if auto_replace_moved || (opts.replace && is_moved_state_dir(&opts.state_dir)) {
+        Some(TakeLockGuard::acquire(&opts.state_dir)?)
+    } else {
+        None
+    };
     let incoming_dir = incoming_state_dir_path(&opts.state_dir, next_epoch).ok_or_else(|| {
         GridError::Config(format!(
             "cannot determine staging directory for {}",
@@ -393,7 +424,7 @@ fn prepare_remote_taker_preflight(
         ))
     })?;
     prepare_incoming_dir(&incoming_dir, next_epoch)?;
-    Ok((node_key, hello, incoming_dir))
+    Ok((node_key, hello, incoming_dir, auto_replace_moved, take_lock))
 }
 
 enum TakerStepError {
@@ -404,6 +435,7 @@ enum TakerStepError {
     KeepIncomingForFinish(GridError),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_taker_data_steps(
     data_addr: SocketAddr,
     handover_secret: &ClusterSecret,
@@ -412,6 +444,7 @@ async fn run_taker_data_steps(
     next_epoch: u64,
     node_key: &NodeKeypair,
     old_master_probe_addr: Option<&str>,
+    auto_replace_moved: bool,
 ) -> Result<TakeOutcome, TakerStepError> {
     let (data_tx, local_data_ip) =
         connect_encrypted_data_channel(data_addr, handover_secret, HANDOVER_DATA_STEP_TIMEOUT)
@@ -425,10 +458,12 @@ async fn run_taker_data_steps(
         next_epoch,
         node_key,
         old_master_probe_addr,
+        auto_replace_moved,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_taker_data_steps_on_channel(
     mut data_tx: rusty_grid_core::protocol::MessageTransport<TcpStream>,
     local_data_ip: IpAddr,
@@ -437,6 +472,7 @@ async fn run_taker_data_steps_on_channel(
     next_epoch: u64,
     node_key: &NodeKeypair,
     old_master_probe_addr: Option<&str>,
+    auto_replace_moved: bool,
 ) -> Result<TakeOutcome, TakerStepError> {
     let incoming_blobs = incoming_dir.join("blobs");
 
@@ -493,14 +529,23 @@ async fn run_taker_data_steps_on_channel(
         .transpose()
         .map_err(TakerStepError::CleanupIncoming)?;
 
+    let replace_state_dir = opts.replace || auto_replace_moved;
+    // Design 0131 D6a rule 2: if moving back onto a moved state directory whose signpost is still
+    // running, ask the signpost to stop cleanly via `<state_dir>/handover.request` and wait until
+    // both `store.lock` and the grid port are free before binding the step-5 verify listener.
+    if replace_state_dir && is_moved_state_dir(&opts.state_dir) {
+        stop_moved_signpost_if_running(&opts.state_dir, Duration::from_secs(15))
+            .await
+            .map_err(TakerStepError::CleanupIncoming)?;
+    }
+
     // Bind Step 5 verify-only listener on the taker's grid port (accepts ONLY giver's probe key).
-    let mut verify_listener = TempAuthListener::bind(
+    let mut verify_listener = bind_verify_listener_stopping_signpost(
         opts.listen_addr,
-        TempListenerMode::VerifyOnly { allowed_v3_peer },
-        staged_creds.master_noise_key.clone(),
-        Arc::clone(&staged_creds.members),
-        staged_creds.cluster_secret.clone(),
-        staged_creds.auth_mode,
+        &opts.state_dir,
+        replace_state_dir,
+        allowed_v3_peer,
+        &staged_creds,
     )
     .await
     .map_err(TakerStepError::CleanupIncoming)?;
@@ -631,6 +676,7 @@ async fn run_taker_data_steps_on_channel(
         &opts.state_dir,
         bound_addr,
         next_epoch,
+        replace_state_dir,
         opts.replace,
         opts.p2p_key_path.as_deref(),
         opts.secret_file_path.as_deref(),
@@ -751,11 +797,20 @@ where
         })
         .unwrap_or_else(|| "0.0.0.0:8088".parse().expect("valid default socket addr"));
 
+    let _take_lock = if replace && is_moved_state_dir(state_dir) {
+        let guard = TakeLockGuard::acquire(state_dir)?;
+        stop_moved_signpost_if_running(state_dir, Duration::from_secs(15)).await?;
+        Some(guard)
+    } else {
+        None
+    };
+
     let promoted = promote_incoming_dir_to_active(
         &incoming_dir,
         state_dir,
         persisted_listen,
         epoch,
+        replace,
         replace,
         p2p_key_path,
         secret_file_path,
@@ -824,15 +879,327 @@ pub(crate) fn list_sibling_incoming_dirs(state_dir: &Path) -> GridResult<Vec<(Pa
     Ok(found)
 }
 
-fn check_taker_target_state_dir(state_dir: &Path, replace: bool) -> GridResult<()> {
-    check_taker_target_state_dir_inner(state_dir, replace, false)
+fn unwrap_error_sentence(err: &GridError) -> String {
+    let raw = err.to_string();
+    let mut s = raw.trim();
+    const PREFIXES: &[&str] = &[
+        "Error: ",
+        "Configuration error: ",
+        "Connection failed: ",
+        "Storage error: ",
+        "Authentication failed: ",
+        "Handshake failed: ",
+    ];
+    loop {
+        let mut stripped = false;
+        for prefix in PREFIXES {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start();
+                stripped = true;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s.to_string()
 }
 
-fn check_taker_target_state_dir_inner(
+pub(crate) fn handover_take_lock_path(state_dir: &Path) -> Option<PathBuf> {
+    let name = state_dir.file_name()?.to_string_lossy();
+    if name.is_empty() {
+        return None;
+    }
+    let parent = state_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Some(parent.join(format!("{name}.take.lock")))
+}
+
+/// Exclusive sibling lock `<state_dir_name>.take.lock` held outside both `state_dir` and
+/// `incoming_dir` so neither directory has open handles during Windows `fs::rename` while a
+/// stepped-aside signpost waits for `handover take` to finish or roll back (design 0131 D6a).
+struct TakeLockGuard {
+    file: Option<fs::File>,
+    path: PathBuf,
+}
+
+impl TakeLockGuard {
+    fn acquire(state_dir: &Path) -> GridResult<Self> {
+        let path = handover_take_lock_path(state_dir).ok_or_else(|| {
+            GridError::Config(format!(
+                "cannot determine move-back lock path for {}",
+                state_dir.display()
+            ))
+        })?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            create_private_dir(parent).map_err(GridError::Io)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if is_link_or_reparse(&meta) || !meta.is_file() {
+                return Err(GridError::Storage(format!(
+                    "refusing non-regular or linked handover lock file {}",
+                    path.display()
+                )));
+            }
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(&path).map_err(GridError::Io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                file: Some(file),
+                path,
+            }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(GridError::Config(
+                "another handover take is already running on this machine".into(),
+            )),
+            Err(std::fs::TryLockError::Error(e)) => Err(GridError::Io(e)),
+        }
+    }
+}
+
+impl Drop for TakeLockGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Non-blocking probe returning `true` iff `<state_dir_name>.take.lock` is currently exclusively
+/// locked by an in-flight `handover take` process (design 0131 D6a).
+pub(crate) fn try_probe_take_lock_held(state_dir: &Path) -> bool {
+    let Some(path) = handover_take_lock_path(state_dir) else {
+        return false;
+    };
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if is_link_or_reparse(&meta) || !meta.is_file() {
+        return false;
+    }
+    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
+fn try_probe_store_lock_held(state_dir: &Path) -> bool {
+    let lock_path = state_dir.join("store.lock");
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
+fn is_moved_state_dir(state_dir: &Path) -> bool {
+    let state_file = state_dir.join(HANDOVER_STATE_FILE);
+    fs::symlink_metadata(&state_file).is_ok_and(|m| !is_link_or_reparse(&m) && m.is_file())
+        && HandoverState::load(state_dir).is_ok_and(|s| s.role == HandoverRole::Moved)
+}
+
+async fn stop_moved_signpost_if_running(
     state_dir: &Path,
-    replace: bool,
-    remote_mode: bool,
+    stop_timeout: Duration,
 ) -> GridResult<()> {
+    if !try_probe_store_lock_held(state_dir) {
+        return Ok(());
+    }
+    let req_path = state_dir.join(HANDOVER_REQUEST_FILE);
+    write_private_durable(&req_path, b"handover\n").map_err(GridError::Io)?;
+    let deadline = Instant::now() + stop_timeout;
+    loop {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if !try_probe_store_lock_held(state_dir) {
+            let _ = fs::remove_file(&req_path);
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = fs::remove_file(&req_path);
+            return Err(GridError::Timeout {
+                operation: "wait for handover signpost on target machine to stop cleanly".into(),
+                duration_secs: stop_timeout.as_secs(),
+            });
+        }
+    }
+}
+
+async fn bind_verify_listener_stopping_signpost(
+    listen_addr: SocketAddr,
+    state_dir: &Path,
+    replace_state_dir: bool,
+    allowed_v3_peer: Option<PublicKey>,
+    staged_creds: &StagedAuthCreds,
+) -> GridResult<TempAuthListener> {
+    let allow_retry = replace_state_dir && is_moved_state_dir(state_dir);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut requested = false;
+    loop {
+        match TempAuthListener::bind(
+            listen_addr,
+            TempListenerMode::VerifyOnly { allowed_v3_peer },
+            staged_creds.master_noise_key.clone(),
+            Arc::clone(&staged_creds.members),
+            staged_creds.cluster_secret.clone(),
+            staged_creds.auth_mode,
+        )
+        .await
+        {
+            Ok(listener) => return Ok(listener),
+            Err(GridError::Io(ref io_err))
+                if allow_retry
+                    && io_err.kind() == std::io::ErrorKind::AddrInUse
+                    && Instant::now() < deadline =>
+            {
+                if !requested {
+                    let req_path = state_dir.join(HANDOVER_REQUEST_FILE);
+                    let _ = write_private_durable(&req_path, b"handover\n");
+                    requested = true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => {
+                if requested {
+                    let _ = fs::remove_file(state_dir.join(HANDOVER_REQUEST_FILE));
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Evaluates an existing target state directory for remote handover (`--pre-shared-secret-stdin`,
+/// design 0131 D6a rules 1 & 4).
+///
+/// Returns `Ok(true)` (`auto_replace_moved`) ONLY when ALL of the following hold:
+/// - `state_dir` is a non-empty real directory (not a symlink/reparse point),
+/// - `handover.json` is a readable regular non-link file with `role: moved`,
+/// - `state.epoch < next_epoch`, and
+/// - `master_noise.key` is a readable regular non-link file whose public key matches the
+///   worker session's pinned `expected_master_pubkey`.
+///
+/// Everything else (active, incoming, equal/higher epoch, foreign cluster, missing/unreadable
+/// `handover.json`, other files) is refused with an actionable sentence never naming `--replace`.
+pub(crate) fn evaluate_remote_target_state_dir(
+    state_dir: &Path,
+    next_epoch: u64,
+    expected_master_pubkey: Option<PublicKey>,
+    replace: bool,
+) -> GridResult<bool> {
+    rusty_grid_core::private_file::ensure_volume_keeps_permissions(state_dir, "state directory")
+        .map_err(GridError::Config)?;
+    if !state_dir.exists() {
+        return Ok(false);
+    }
+    let meta = fs::symlink_metadata(state_dir).map_err(GridError::Io)?;
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
+        return Err(GridError::Config(format!(
+            "target state directory {} is a link or not a directory",
+            state_dir.display()
+        )));
+    }
+    let has_any_entry = fs::read_dir(state_dir)
+        .map_err(GridError::Io)?
+        .next()
+        .is_some();
+    if !has_any_entry || replace {
+        return Ok(false);
+    }
+
+    let state_file = state_dir.join(HANDOVER_STATE_FILE);
+    let state_file_regular =
+        fs::symlink_metadata(&state_file).is_ok_and(|m| !is_link_or_reparse(&m) && m.is_file());
+    if !state_file_regular {
+        return Err(GridError::Config(format!(
+            "the folder for the master on this machine is not empty: {}",
+            state_dir.display()
+        )));
+    }
+    let Ok(state) = HandoverState::load(state_dir) else {
+        return Err(GridError::Config(format!(
+            "the folder for the master on this machine is not empty: {}",
+            state_dir.display()
+        )));
+    };
+    match state.role {
+        HandoverRole::Active => {
+            return Err(GridError::Config(format!(
+                "the folder for the master on this machine already holds an active master: {}",
+                state_dir.display()
+            )));
+        }
+        HandoverRole::Incoming => {
+            return Err(GridError::Config(
+                "the folder for the master on this machine has an unfinished handover; run `oxideswarm handover cancel` there"
+                    .to_string(),
+            ));
+        }
+        HandoverRole::Moved => {}
+    }
+    let Some(expected_pk) = expected_master_pubkey else {
+        return Err(GridError::Config(
+            "this machine still holds the state of an earlier move; run `oxideswarm handover retire` there"
+                .to_string(),
+        ));
+    };
+    let key_path = state_dir.join("master_noise.key");
+    let key_regular =
+        fs::symlink_metadata(&key_path).is_ok_and(|m| !is_link_or_reparse(&m) && m.is_file());
+    if !key_regular {
+        return Err(GridError::Config(
+            "this machine holds state from another cluster; run `oxideswarm handover retire` there"
+                .to_string(),
+        ));
+    }
+    let Ok(existing_kp) = NodeKeypair::load_file(&key_path) else {
+        return Err(GridError::Config(
+            "this machine holds state from another cluster; run `oxideswarm handover retire` there"
+                .to_string(),
+        ));
+    };
+    if *existing_kp.public_key() != expected_pk {
+        return Err(GridError::Config(
+            "this machine holds state from another cluster; run `oxideswarm handover retire` there"
+                .to_string(),
+        ));
+    }
+    if state.epoch >= next_epoch {
+        return Err(GridError::Config(format!(
+            "this machine still holds state from an equal or newer move (epoch {}); run `oxideswarm handover retire` there",
+            state.epoch
+        )));
+    }
+    Ok(true)
+}
+
+fn check_taker_target_state_dir(state_dir: &Path, replace: bool) -> GridResult<()> {
     rusty_grid_core::private_file::ensure_volume_keeps_permissions(state_dir, "state directory")
         .map_err(GridError::Config)?;
     if !state_dir.exists() {
@@ -850,7 +1217,7 @@ fn check_taker_target_state_dir_inner(
         "journal.bin",
         "master_noise.key",
         MEMBERS_FILE_NAME,
-        rusty_grid_core::handover::HANDOVER_STATE_FILE,
+        HANDOVER_STATE_FILE,
     ]
     .iter()
     .any(|name| state_dir.join(name).exists());
@@ -859,24 +1226,6 @@ fn check_taker_target_state_dir_inner(
         .next()
         .is_some();
     if !replace && (has_master_state || has_any_entry) {
-        if remote_mode {
-            // Design 0131 D6a rule 4: a refusal shown on an owner device names what to do at
-            // the target machine, never a CLI flag (`--replace`) the caller did not type.
-            let is_moved = state_dir
-                .join(rusty_grid_core::handover::HANDOVER_STATE_FILE)
-                .is_file()
-                && HandoverState::load(state_dir).is_ok_and(|s| s.role == HandoverRole::Moved);
-            if is_moved {
-                return Err(GridError::Config(
-                    "this machine still holds the state of an earlier move; run `oxideswarm handover retire` there"
-                        .to_string(),
-                ));
-            }
-            return Err(GridError::Config(format!(
-                "the folder for the master on this machine is not empty: {}",
-                state_dir.display()
-            )));
-        }
         if has_master_state {
             return Err(GridError::Config(format!(
                 "state directory {} already belongs to another master; pass --replace to rename the old directory aside (it is never deleted)",
@@ -1080,6 +1429,7 @@ async fn poll_old_master_for_commit(
     }
 }
 
+#[derive(Debug)]
 struct PromoteResult {
     abs_state_dir: PathBuf,
     replaced_backup: Option<PathBuf>,
@@ -1155,7 +1505,8 @@ fn promote_incoming_dir_to_active(
     state_dir: &Path,
     listen_addr: SocketAddr,
     epoch: u64,
-    replace: bool,
+    replace_state_dir: bool,
+    replace_keys_and_config: bool,
     p2p_key_path: Option<&Path>,
     secret_file_path: Option<&Path>,
     config_path: Option<&Path>,
@@ -1163,7 +1514,7 @@ fn promote_incoming_dir_to_active(
     // Parse staged metadata and validate all target paths (including existing config state_dir)
     // BEFORE mutating anything on disk so corrupt metadata, another cluster's key file, or a
     // conflicting config leaves `incoming_dir` and `STAGED_META_FILE` completely intact.
-    check_taker_config_state_dir(config_path, state_dir, replace)?;
+    check_taker_config_state_dir(config_path, state_dir, replace_keys_and_config)?;
     let meta = read_staged_extra_meta_strict(incoming_dir)?;
 
     let resolved_p2p_dst = p2p_key_path
@@ -1175,17 +1526,27 @@ fn promote_incoming_dir_to_active(
 
     if let Some(ref m) = meta {
         if let Some(dst) = resolved_p2p_dst.as_deref() {
-            check_home_key_install_allowed(dst, m.p2p_key_bytes.as_deref(), false, replace)?;
+            check_home_key_install_allowed(
+                dst,
+                m.p2p_key_bytes.as_deref(),
+                false,
+                replace_keys_and_config,
+            )?;
         }
         if let Some(dst) = resolved_secret_dst.as_deref() {
-            check_home_key_install_allowed(dst, m.cluster_secret_bytes.as_deref(), true, replace)?;
+            check_home_key_install_allowed(
+                dst,
+                m.cluster_secret_bytes.as_deref(),
+                true,
+                replace_keys_and_config,
+            )?;
         }
     }
 
     let mut replaced_backup = None;
     if incoming_dir != state_dir {
         if state_dir.exists() {
-            if !replace {
+            if !replace_state_dir {
                 let is_empty_dir = fs::symlink_metadata(state_dir)
                     .map(|m| !is_link_or_reparse(&m) && m.is_dir())
                     .unwrap_or(false)
@@ -1207,9 +1568,19 @@ fn promote_incoming_dir_to_active(
             }
         }
         if let Some(parent) = state_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            create_private_dir(parent).map_err(GridError::Io)?;
+            if let Err(e) = create_private_dir(parent) {
+                if let Some(ref backup) = replaced_backup {
+                    let _ = fs::rename(backup, state_dir);
+                }
+                return Err(GridError::Io(e));
+            }
         }
-        fs::rename(incoming_dir, state_dir).map_err(GridError::Io)?;
+        if let Err(e) = fs::rename(incoming_dir, state_dir) {
+            if let Some(ref backup) = replaced_backup {
+                let _ = fs::rename(backup, state_dir);
+            }
+            return Err(GridError::Io(e));
+        }
     }
 
     // Install home-level identity files (`master_key.bin`, `cluster.secret`) safely (no-op on
@@ -1219,9 +1590,12 @@ fn promote_incoming_dir_to_active(
     let mut master_settings = None;
     if let Some(ref m) = meta {
         if let Some(dst) = resolved_p2p_dst.as_deref() {
-            if let Some(b) =
-                install_or_clear_home_key_file(dst, m.p2p_key_bytes.as_deref(), false, replace)?
-            {
+            if let Some(b) = install_or_clear_home_key_file(
+                dst,
+                m.p2p_key_bytes.as_deref(),
+                false,
+                replace_keys_and_config,
+            )? {
                 replaced_key_backups.push(b);
             }
         }
@@ -1230,7 +1604,7 @@ fn promote_incoming_dir_to_active(
                 dst,
                 m.cluster_secret_bytes.as_deref(),
                 true,
-                replace,
+                replace_keys_and_config,
             )? {
                 replaced_key_backups.push(b);
             }
@@ -1246,7 +1620,7 @@ fn promote_incoming_dir_to_active(
             master_settings.as_ref(),
             &abs_state_dir,
             listen_addr,
-            replace,
+            replace_keys_and_config,
         )?;
         config_written = Some(cfg_path.to_path_buf());
     }
@@ -1307,4 +1681,48 @@ fn build_taker_advertised_addrs(listen_addr: SocketAddr, fallback_ip: IpAddr) ->
         ip
     };
     vec![SocketAddr::new(chosen, port).to_string()]
+}
+
+#[cfg(test)]
+mod p13i_promotion_rollback_tests {
+    use super::*;
+
+    #[test]
+    fn p13i_promote_rename_failure_restores_old_moved_dir_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("master-state");
+        create_private_dir(&state_dir).unwrap();
+        HandoverState::moved(1, vec!["127.0.0.1:18088".into()], 1_700_000_000)
+            .unwrap()
+            .save(&state_dir)
+            .unwrap();
+        fs::write(state_dir.join("sentinel.txt"), b"keep-me").unwrap();
+
+        // Point incoming_dir at a non-existent path so `fs::rename(incoming_dir, state_dir)` fails
+        // right AFTER `state_dir` was renamed to `master-state.replaced-*`.
+        let missing_incoming = tmp.path().join("master-state.incoming-2");
+        let err = promote_incoming_dir_to_active(
+            &missing_incoming,
+            &state_dir,
+            "127.0.0.1:18088".parse().unwrap(),
+            2,
+            true,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, GridError::Io(_)), "expected Io error: {err}");
+
+        // The old moved directory MUST have its original name and contents back intact!
+        assert!(state_dir.is_dir(), "old state_dir must be restored");
+        assert_eq!(
+            fs::read(state_dir.join("sentinel.txt")).unwrap(),
+            b"keep-me"
+        );
+        let restored = HandoverState::load(&state_dir).unwrap();
+        assert_eq!(restored.role, HandoverRole::Moved);
+        assert_eq!(restored.epoch, 1);
+    }
 }

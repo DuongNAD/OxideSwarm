@@ -2334,6 +2334,7 @@ async fn p13f_remote_handover_fault_table_steps_1_to_7_and_wrong_pubkey_refusal(
                 &taker_secret,
                 1,
                 old_probe.as_deref(),
+                None,
                 TakeOptions {
                     state_dir: fx.taker_state.clone(),
                     p2p_key_path: Some(fx.taker_p2p_key.clone()),
@@ -2548,6 +2549,7 @@ async fn p13f_remote_taker_sends_abort_immediately_on_non_empty_state_dir() {
             &secret,
             1,
             None,
+            None,
             TakeOptions {
                 state_dir: fx.taker_state.clone(),
                 p2p_key_path: Some(fx.taker_p2p_key.clone()),
@@ -2636,6 +2638,7 @@ async fn p13f_remote_taker_sends_abort_immediately_on_non_empty_state_dir() {
             &secret2,
             2,
             None,
+            None,
             TakeOptions {
                 state_dir: fx.taker_state.clone(),
                 p2p_key_path: Some(fx.taker_p2p_key.clone()),
@@ -2666,4 +2669,364 @@ async fn p13f_remote_taker_sends_abort_immediately_on_non_empty_state_dir() {
     );
     assert!(!moved_err.contains("--replace"), "{moved_err}");
     assert!(rt2.is_err());
+}
+
+#[test]
+fn p13i_evaluate_remote_target_state_dir_enforces_all_d6a_rule1_conditions() {
+    use super::take::evaluate_remote_target_state_dir;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cluster_kp = NodeKeypair::generate().unwrap();
+    let cluster_pk = *cluster_kp.public_key();
+    let other_kp = NodeKeypair::generate().unwrap();
+
+    // 1. Fresh non-existent dir -> Ok(false) (no auto-replace needed).
+    let fresh = tmp.path().join("fresh");
+    assert!(!evaluate_remote_target_state_dir(&fresh, 2, Some(cluster_pk), false).unwrap());
+
+    // 2. Empty existing dir -> Ok(false).
+    let empty = tmp.path().join("empty");
+    create_private_dir(&empty).unwrap();
+    assert!(!evaluate_remote_target_state_dir(&empty, 2, Some(cluster_pk), false).unwrap());
+
+    // 3. Non-empty dir with arbitrary file and no handover.json -> refused without --replace.
+    let foreign_file_dir = tmp.path().join("arbitrary");
+    create_private_dir(&foreign_file_dir).unwrap();
+    fs::write(foreign_file_dir.join("notes.txt"), b"hello").unwrap();
+    let err = evaluate_remote_target_state_dir(&foreign_file_dir, 2, Some(cluster_pk), false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("the folder for the master on this machine is not empty:"),
+        "{err}"
+    );
+    assert!(!err.contains("--replace"), "{err}");
+
+    // 4. role: active -> refused without --replace.
+    let active_dir = tmp.path().join("active");
+    create_private_dir(&active_dir).unwrap();
+    cluster_kp
+        .save_file(&active_dir.join("master_noise.key"), false)
+        .unwrap();
+    HandoverState::active(1, 1_700_000_000)
+        .save(&active_dir)
+        .unwrap();
+    let err = evaluate_remote_target_state_dir(&active_dir, 2, Some(cluster_pk), false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already holds an active master"), "{err}");
+    assert!(!err.contains("--replace"), "{err}");
+
+    // 5. role: incoming -> refused naming handover cancel (never --replace).
+    let incoming_dir = tmp.path().join("incoming");
+    create_private_dir(&incoming_dir).unwrap();
+    cluster_kp
+        .save_file(&incoming_dir.join("master_noise.key"), false)
+        .unwrap();
+    HandoverState::incoming(1, 1_700_000_000)
+        .save(&incoming_dir)
+        .unwrap();
+    let err = evaluate_remote_target_state_dir(&incoming_dir, 2, Some(cluster_pk), false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("handover cancel"), "{err}");
+    assert!(!err.contains("--replace"), "{err}");
+
+    // 6. role: moved, epoch >= next_epoch -> refused without --replace.
+    let moved_dir = tmp.path().join("moved-ok");
+    create_private_dir(&moved_dir).unwrap();
+    cluster_kp
+        .save_file(&moved_dir.join("master_noise.key"), false)
+        .unwrap();
+    HandoverState::moved(2, vec!["127.0.0.1:18088".into()], 1_700_000_000)
+        .unwrap()
+        .save(&moved_dir)
+        .unwrap();
+    for bad_next in [1, 2] {
+        let err = evaluate_remote_target_state_dir(&moved_dir, bad_next, Some(cluster_pk), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("equal or newer move"), "{err}");
+        assert!(!err.contains("--replace"), "{err}");
+    }
+
+    // 7. role: moved, epoch < next_epoch, wrong pinned master key -> refused ("another cluster").
+    let err = evaluate_remote_target_state_dir(&moved_dir, 3, Some(*other_kp.public_key()), false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another cluster"), "{err}");
+    assert!(!err.contains("--replace"), "{err}");
+
+    // 8. role: moved, epoch < next_epoch, missing expected_master_pubkey -> refused.
+    let err = evaluate_remote_target_state_dir(&moved_dir, 3, None, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("handover retire"), "{err}");
+    assert!(!err.contains("--replace"), "{err}");
+
+    // 9. role: moved, epoch < next_epoch, missing master_noise.key -> refused.
+    let moved_no_key = tmp.path().join("moved-no-key");
+    create_private_dir(&moved_no_key).unwrap();
+    HandoverState::moved(1, vec!["127.0.0.1:18088".into()], 1_700_000_000)
+        .unwrap()
+        .save(&moved_no_key)
+        .unwrap();
+    let err = evaluate_remote_target_state_dir(&moved_no_key, 2, Some(cluster_pk), false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another cluster"), "{err}");
+    assert!(!err.contains("--replace"), "{err}");
+
+    // 10. ALL conditions hold (moved, epoch 2 < 3, master_noise.key matches cluster_pk) -> Ok(true)!
+    assert!(evaluate_remote_target_state_dir(&moved_dir, 3, Some(cluster_pk), false).unwrap());
+}
+
+#[tokio::test]
+async fn p13i_remote_move_back_auto_replaces_moved_dir_renames_aside_and_refuses_foreign_cluster() {
+    use super::give::run_give_with_preshared_secret;
+    use super::take::run_take_with_preshared_secret;
+
+    let fx = make_fixture();
+    let cluster_master_pk = *NodeKeypair::load_file(&fx.giver_state.join("master_noise.key"))
+        .unwrap()
+        .public_key();
+    let taker_b_pk = *NodeKeypair::load_file(&fx.taker_node_key)
+        .unwrap()
+        .public_key();
+    let giver_a_pk = *NodeKeypair::load_file(&fx.giver_node_key)
+        .unwrap()
+        .public_key();
+    let secret_opts = SecretOpts::default();
+
+    // Move 1: A -> B (epoch 1).
+    let sec1 = ClusterSecret::generate().unwrap();
+    let (p1_tx, p1_rx) = tokio::sync::oneshot::channel::<u16>();
+    let mut p1_tx = Some(p1_tx);
+    let g1 = run_give_with_preshared_secret(
+        GiveOptions {
+            state_dir: fx.giver_state.clone(),
+            blob_dir: None,
+            p2p_key_file: Some(fx.giver_p2p_key.clone()),
+            node_key_path: Some(fx.giver_node_key.clone()),
+            secret_file_path: Some(fx.giver_secret_file.clone()),
+            config_path: Some(fx.giver_config.clone()),
+            old_master_listen: None,
+            default_old_master_listen: None,
+            stop_timeout: Duration::from_secs(5),
+            control_accept_timeout: Duration::from_secs(10),
+            data_step_timeout: Duration::from_secs(30),
+            code_override: None,
+            bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            udp_port_override: Some(0),
+            post_commit_grace: Duration::ZERO,
+            fault: None,
+        },
+        sec1.clone(),
+        taker_b_pk,
+        None,
+        &secret_opts,
+        |port| {
+            if let Some(tx) = p1_tx.take() {
+                let _ = tx.send(port);
+            }
+        },
+        |_| {},
+        || {},
+    );
+    let t1 = async {
+        let port = p1_rx.await.unwrap();
+        run_take_with_preshared_secret(
+            &format!("127.0.0.1:{port}"),
+            &sec1,
+            1,
+            None,
+            Some(cluster_master_pk),
+            TakeOptions {
+                state_dir: fx.taker_state.clone(),
+                p2p_key_path: Some(fx.taker_p2p_key.clone()),
+                secret_file_path: Some(fx.taker_secret_file.clone()),
+                node_key_path: Some(fx.taker_node_key.clone()),
+                config_path: Some(fx.taker_config.clone()),
+                host: None,
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                advertise_addr: None,
+                replace: false,
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                free_disk_override: None,
+                commit_poll_timeout: Duration::from_millis(200),
+                commit_poll_interval: Duration::from_millis(50),
+                fault: None,
+            },
+        )
+        .await
+    };
+    let (rg1, rt1) = tokio::join!(g1, t1);
+    assert!(rg1.unwrap().committed);
+    assert_eq!(rt1.unwrap().epoch, 1);
+    assert_eq!(
+        HandoverState::load(&fx.giver_state).unwrap().role,
+        HandoverRole::Moved
+    );
+
+    // Move 2 (negative): B -> A with WRONG pinned master key MUST be refused without --replace.
+    let foreign_pk = *NodeKeypair::generate().unwrap().public_key();
+    let sec_bad = ClusterSecret::generate().unwrap();
+    let (pb_tx, pb_rx) = tokio::sync::oneshot::channel::<u16>();
+    let mut pb_tx = Some(pb_tx);
+    let gb = run_give_with_preshared_secret(
+        GiveOptions {
+            state_dir: fx.taker_state.clone(),
+            blob_dir: None,
+            p2p_key_file: Some(fx.taker_p2p_key.clone()),
+            node_key_path: Some(fx.taker_node_key.clone()),
+            secret_file_path: Some(fx.taker_secret_file.clone()),
+            config_path: Some(fx.taker_config.clone()),
+            old_master_listen: None,
+            default_old_master_listen: None,
+            stop_timeout: Duration::from_secs(5),
+            control_accept_timeout: Duration::from_secs(10),
+            data_step_timeout: Duration::from_secs(30),
+            code_override: None,
+            bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            udp_port_override: Some(0),
+            post_commit_grace: Duration::ZERO,
+            fault: None,
+        },
+        sec_bad.clone(),
+        giver_a_pk,
+        None,
+        &secret_opts,
+        |port| {
+            if let Some(tx) = pb_tx.take() {
+                let _ = tx.send(port);
+            }
+        },
+        |_| {},
+        || {},
+    );
+    let tb = async {
+        let port = pb_rx.await.unwrap();
+        run_take_with_preshared_secret(
+            &format!("127.0.0.1:{port}"),
+            &sec_bad,
+            2,
+            None,
+            Some(foreign_pk),
+            TakeOptions {
+                state_dir: fx.giver_state.clone(),
+                p2p_key_path: Some(fx.giver_p2p_key.clone()),
+                secret_file_path: Some(fx.giver_secret_file.clone()),
+                node_key_path: Some(fx.giver_node_key.clone()),
+                config_path: Some(fx.giver_config.clone()),
+                host: None,
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                advertise_addr: None,
+                replace: false,
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                free_disk_override: None,
+                commit_poll_timeout: Duration::from_millis(200),
+                commit_poll_interval: Duration::from_millis(50),
+                fault: None,
+            },
+        )
+        .await
+    };
+    let (rgb, rtb) = tokio::join!(gb, tb);
+    let err = rgb.unwrap_err().to_string();
+    assert!(
+        err.contains(
+            "this machine holds state from another cluster; run `oxideswarm handover retire` there"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("--replace"), "{err}");
+    assert!(rtb.is_err());
+
+    // Move 2 (happy path): B -> A with matching pinned cluster_master_pk and replace=false!
+    let sec2 = ClusterSecret::generate().unwrap();
+    let (p2_tx, p2_rx) = tokio::sync::oneshot::channel::<u16>();
+    let mut p2_tx = Some(p2_tx);
+    let g2 = run_give_with_preshared_secret(
+        GiveOptions {
+            state_dir: fx.taker_state.clone(),
+            blob_dir: None,
+            p2p_key_file: Some(fx.taker_p2p_key.clone()),
+            node_key_path: Some(fx.taker_node_key.clone()),
+            secret_file_path: Some(fx.taker_secret_file.clone()),
+            config_path: Some(fx.taker_config.clone()),
+            old_master_listen: None,
+            default_old_master_listen: None,
+            stop_timeout: Duration::from_secs(5),
+            control_accept_timeout: Duration::from_secs(10),
+            data_step_timeout: Duration::from_secs(30),
+            code_override: None,
+            bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            udp_port_override: Some(0),
+            post_commit_grace: Duration::ZERO,
+            fault: None,
+        },
+        sec2.clone(),
+        giver_a_pk,
+        None,
+        &secret_opts,
+        |port| {
+            if let Some(tx) = p2_tx.take() {
+                let _ = tx.send(port);
+            }
+        },
+        |_| {},
+        || {},
+    );
+    let t2 = async {
+        let port = p2_rx.await.unwrap();
+        run_take_with_preshared_secret(
+            &format!("127.0.0.1:{port}"),
+            &sec2,
+            2,
+            None,
+            Some(cluster_master_pk),
+            TakeOptions {
+                state_dir: fx.giver_state.clone(),
+                p2p_key_path: Some(fx.giver_p2p_key.clone()),
+                secret_file_path: Some(fx.giver_secret_file.clone()),
+                node_key_path: Some(fx.giver_node_key.clone()),
+                config_path: Some(fx.giver_config.clone()),
+                host: None,
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                advertise_addr: None,
+                replace: false,
+                bind_ip_override: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                udp_port_override: Some(0),
+                free_disk_override: None,
+                commit_poll_timeout: Duration::from_millis(200),
+                commit_poll_interval: Duration::from_millis(50),
+                fault: None,
+            },
+        )
+        .await
+    };
+    let (rg2, rt2) = tokio::join!(g2, t2);
+    assert!(rg2.unwrap().committed);
+    let take2 = rt2.unwrap();
+    assert_eq!(take2.epoch, 2);
+    let backup = take2
+        .replaced_backup
+        .expect("old moved state dir must be renamed aside, never deleted");
+    assert!(
+        backup.is_dir(),
+        "backup dir must exist: {}",
+        backup.display()
+    );
+    let backup_state = HandoverState::load(&backup).unwrap();
+    assert_eq!(backup_state.role, HandoverRole::Moved);
+    assert_eq!(backup_state.epoch, 1);
+
+    let active_a = HandoverState::load(&fx.giver_state).unwrap();
+    assert_eq!(active_a.role, HandoverRole::Active);
+    assert_eq!(active_a.epoch, 2);
+    let moved_b = HandoverState::load(&fx.taker_state).unwrap();
+    assert_eq!(moved_b.role, HandoverRole::Moved);
+    assert_eq!(moved_b.epoch, 2);
 }

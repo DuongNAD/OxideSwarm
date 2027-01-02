@@ -1891,6 +1891,7 @@ impl WorkerClient {
             giver_data_addr: resolved_data_addr,
             next_epoch,
             old_master_probe_addr: resolved_probe_addr,
+            expected_master_pubkey: self.config.master_public_key,
         });
     }
 

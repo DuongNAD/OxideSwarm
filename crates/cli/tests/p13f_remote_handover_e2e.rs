@@ -612,9 +612,13 @@ async fn p13f_live_binary_non_empty_target_returns_abort_reason_not_timeout() {
         "expected refusal on non-empty target dir"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("the folder for the master on this machine is not empty:"),
-        "owner must see the actionable target refusal reason via DataMessage::Abort, got stderr={stderr}"
+    assert_eq!(
+        stderr.trim(),
+        format!(
+            "the folder for the master on this machine is not empty: {}",
+            cluster.new_state.display()
+        ),
+        "owner must see only the single clean target refusal sentence (no nested Error/Configuration wrappers), got stderr={stderr:?}"
     );
     assert!(
         !stderr.contains("--replace"),

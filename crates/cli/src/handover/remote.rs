@@ -212,6 +212,9 @@ fn spawn_detached_handover_take(
     if let Some(ref probe) = directive.old_master_probe_addr {
         cmd.arg("--old-master-probe-addr").arg(probe);
     }
+    if let Some(ref master_pk) = directive.expected_master_pubkey {
+        cmd.arg("--expected-master-pubkey").arg(master_pk.to_hex());
+    }
     if let Some(p2p) = p2p_key_file {
         cmd.arg("--p2p-key-file").arg(p2p);
     }

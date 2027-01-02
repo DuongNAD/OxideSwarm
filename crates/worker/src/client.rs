@@ -123,6 +123,8 @@ pub struct TakeoverDirective {
     pub next_epoch: u64,
     /// Optional old-master grid `HOST:PORT` for step-7 fallback polling.
     pub old_master_probe_addr: Option<String>,
+    /// Pinned master v3 public key authenticated by this worker session (design 0131 D6a).
+    pub expected_master_pubkey: Option<rusty_grid_core::noise_auth::PublicKey>,
 }
 
 impl std::fmt::Debug for TakeoverDirective {
@@ -132,6 +134,13 @@ impl std::fmt::Debug for TakeoverDirective {
             .field("giver_data_addr", &self.giver_data_addr)
             .field("next_epoch", &self.next_epoch)
             .field("old_master_probe_addr", &self.old_master_probe_addr)
+            .field(
+                "expected_master_pubkey",
+                &self
+                    .expected_master_pubkey
+                    .as_ref()
+                    .map(|pk| pk.fingerprint()),
+            )
             .finish()
     }
 }

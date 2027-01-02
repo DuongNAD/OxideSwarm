@@ -7070,9 +7070,13 @@ fn p13f_prepare_takeover_uses_live_tcp_peer_for_second_move_and_master_auto() {
 
     let captured: Arc<Mutex<Vec<crate::TakeoverDirective>>> = Arc::new(Mutex::new(Vec::new()));
     let cap_clone = Arc::clone(&captured);
+    let pinned_master_pk = *rusty_grid_core::noise_auth::NodeKeypair::generate()
+        .unwrap()
+        .public_key();
     let make_worker = |startup_master_addr: &str| {
         let cap = Arc::clone(&cap_clone);
         let cfg = WorkerConfig::new(startup_master_addr)
+            .with_master_public_key(pinned_master_pk)
             .with_standby_master(true)
             .with_standby_takeover_callback(crate::StandbyTakeoverCallback(Arc::new(move |d| {
                 cap.lock().unwrap().push(d);
@@ -7104,6 +7108,7 @@ fn p13f_prepare_takeover_uses_live_tcp_peer_for_second_move_and_master_auto() {
             items[0].old_master_probe_addr.as_deref(),
             Some("127.0.0.1:18111")
         );
+        assert_eq!(items[0].expected_master_pubkey, Some(pinned_master_pk));
     }
 
     // 2. Second move while running: startup config still holds old master M (198.51.100.1:8088),
