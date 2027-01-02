@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rusty_grid_core::capabilities::{is_nvidia_adapter_name, query_nvidia_smi_memory_csv};
+use tracing::warn;
 
 /// How often an idle worker polls `nvidia-smi` for free GPU memory (design 0129 D1).
 pub const GPU_MEMORY_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -277,6 +278,8 @@ pub struct GpuMemoryTracker {
     ambiguous_logged: bool,
     drift: Option<DriftState>,
     last_report: Option<tokio::time::Instant>,
+    prev_drift: Option<DriftState>,
+    prev_last_report: Option<tokio::time::Instant>,
 }
 
 impl GpuMemoryTracker {
@@ -310,6 +313,8 @@ impl GpuMemoryTracker {
             ambiguous_logged: false,
             drift: None,
             last_report: None,
+            prev_drift: None,
+            prev_last_report: None,
         }
     }
 
@@ -370,6 +375,17 @@ impl GpuMemoryTracker {
     /// clears any in-progress drift timer and suppresses reporting.
     pub fn on_busy(&mut self) {
         self.drift = None;
+    }
+
+    /// Reverts the state updates made when [`Self::observe_idle`] returned
+    /// [`GpuMemoryDecision::Report`] after a non-terminal enqueue failure (e.g. control channel
+    /// `TrySendError::Full`). Restores `reported_vram_mb`, the sustained drift start instant, and
+    /// `last_report` so the very next idle poll (15 s later) retries sending without waiting for
+    /// another full sustain or rate-limit window.
+    pub fn revert_unsent_report(&mut self, old_mb: u64) {
+        self.reported_vram_mb = Some(old_mb);
+        self.drift = self.prev_drift.take();
+        self.last_report = self.prev_last_report.take();
     }
 
     /// Evaluates one probe outcome collected while the worker is idle (design 0129 D1-D3).
@@ -435,6 +451,8 @@ impl GpuMemoryTracker {
                 }) {
                     return GpuMemoryDecision::NoChange;
                 }
+                self.prev_drift = self.drift;
+                self.prev_last_report = self.last_report;
                 self.reported_vram_mb = Some(effective);
                 self.drift = None;
                 self.last_report = Some(now);
@@ -513,8 +531,91 @@ impl GpuMemoryMonitor {
         self.tracker.observe_idle(now, outcome)
     }
 
+    pub fn revert_unsent_report(&mut self, old_mb: u64) {
+        self.tracker.revert_unsent_report(old_mb);
+    }
+
+    pub fn reported_vram_mb(&self) -> Option<u64> {
+        self.tracker.reported_vram_mb()
+    }
+
     pub fn take_ambiguous_warning_needed(&mut self) -> bool {
         self.tracker.take_ambiguous_warning_needed()
+    }
+}
+
+/// Applies one idle GPU free-memory poll result against the active session's control channel.
+///
+/// Updates `capabilities.vram_mb` only after `control_tx.try_send` succeeds (or when the channel
+/// is already closed so the upcoming `Register` carries the new figure). When `control_tx` is
+/// full, reverts `monitor` back to `old_mb` and leaves `capabilities.vram_mb` unchanged so the
+/// next 15 s poll retries immediately instead of staying silent for hours.
+pub(crate) fn apply_idle_gpu_memory_poll(
+    monitor: &mut GpuMemoryMonitor,
+    capabilities: &mut rusty_grid_core::WorkerCapabilities,
+    worker_id: uuid::Uuid,
+    negotiated_gpu_memory: bool,
+    now: tokio::time::Instant,
+    outcome: GpuFreeMemoryProbeOutcome,
+    control_tx: &tokio::sync::mpsc::Sender<rusty_grid_core::WorkerMessage>,
+) {
+    match monitor.observe_idle(now, outcome) {
+        GpuMemoryDecision::NoChange => {
+            if monitor.take_ambiguous_warning_needed() {
+                warn!(
+                    worker_id = %worker_id,
+                    "Multiple NVIDIA GPUs detected and adapter name did not uniquely match one; keeping initial VRAM figure"
+                );
+            }
+        }
+        GpuMemoryDecision::DisabledAfterFailures { failures, kept_mb } => {
+            warn!(
+                worker_id = %worker_id,
+                consecutive_failures = failures,
+                kept_vram_mb = kept_mb,
+                "Live GPU free-memory probe failed repeatedly; stopping live VRAM polling and keeping start value"
+            );
+        }
+        GpuMemoryDecision::Report { old_mb, new_mb } => {
+            if !negotiated_gpu_memory {
+                capabilities.vram_mb = Some(new_mb);
+                return;
+            }
+            let msg = rusty_grid_core::WorkerMessage::GpuMemory {
+                worker_id,
+                free_mb: new_mb,
+            };
+            match control_tx.try_send(msg) {
+                Ok(()) => {
+                    capabilities.vram_mb = Some(new_mb);
+                    tracing::info!(
+                        worker_id = %worker_id,
+                        old_vram_mb = old_mb,
+                        new_vram_mb = new_mb,
+                        "Idle GPU free memory changed by more than 1 GiB for 30 s; sent GpuMemory update"
+                    );
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    monitor.revert_unsent_report(old_mb);
+                    warn!(
+                        worker_id = %worker_id,
+                        old_vram_mb = old_mb,
+                        new_vram_mb = new_mb,
+                        "Control channel full; deferred GpuMemory update until next idle poll"
+                    );
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    // Channel closed means the session is ending; the next Register carries `new_mb`.
+                    capabilities.vram_mb = Some(new_mb);
+                    warn!(
+                        worker_id = %worker_id,
+                        old_vram_mb = old_mb,
+                        new_vram_mb = new_mb,
+                        "Control channel closed while sending GpuMemory; next Register will carry updated VRAM"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1257,5 +1358,119 @@ mod tests {
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), worker_handle).await;
         let _ = master.shutdown();
+    }
+
+    #[test]
+    fn full_control_channel_reverts_tracker_and_retries_on_next_poll() {
+        let probe = Arc::new(AtomicFakeGpuProbe::new(15_000, 16_384, 0));
+        let mut monitor = GpuMemoryMonitor::with_probe(
+            probe,
+            Some(15_000),
+            Duration::from_secs(15),
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        );
+        let mut caps = rusty_grid_core::WorkerCapabilities::new(
+            "rtx-full-q",
+            4,
+            16_384,
+            true,
+            false,
+            Some("RTX".into()),
+        )
+        .with_vram_mb(Some(15_000));
+        let wid = uuid::Uuid::new_v4();
+        let t0 = tokio::time::Instant::now();
+        let low = GpuFreeMemoryProbeOutcome::Reading(GpuFreeMemorySample {
+            card_free_mb: 6_000,
+            card_total_mb: 16_384,
+            engine_held_mb: 0,
+        });
+
+        // Fill a 1-slot control channel so `try_send` returns `TrySendError::Full`.
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel(1);
+        ctrl_tx
+            .try_send(rusty_grid_core::WorkerMessage::Heartbeat {
+                worker_id: wid,
+                timestamp: 1,
+                active_tasks: 0,
+                cpu_usage_pct: 0.0,
+                ram_available_mb: 8_192,
+            })
+            .expect("fill 1-slot control channel");
+
+        // Start drift at t0, sustain 30 s at t0 + 30 s: send fails with Full.
+        apply_idle_gpu_memory_poll(&mut monitor, &mut caps, wid, true, t0, low, &ctrl_tx);
+        apply_idle_gpu_memory_poll(
+            &mut monitor,
+            &mut caps,
+            wid,
+            true,
+            t0 + Duration::from_secs(30),
+            low,
+            &ctrl_tx,
+        );
+        assert_eq!(
+            monitor.reported_vram_mb(),
+            Some(15_000),
+            "tracker must revert to old VRAM on Full"
+        );
+        assert_eq!(
+            caps.vram_mb,
+            Some(15_000),
+            "capabilities.vram_mb must stay at old VRAM on Full"
+        );
+
+        // Drain the queued heartbeat; the very next 15 s poll must retry immediately and succeed.
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(rusty_grid_core::WorkerMessage::Heartbeat { .. })
+        ));
+        apply_idle_gpu_memory_poll(
+            &mut monitor,
+            &mut caps,
+            wid,
+            true,
+            t0 + Duration::from_secs(45),
+            low,
+            &ctrl_tx,
+        );
+        assert_eq!(monitor.reported_vram_mb(), Some(6_000));
+        assert_eq!(caps.vram_mb, Some(6_000));
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(rusty_grid_core::WorkerMessage::GpuMemory {
+                worker_id,
+                free_mb: 6_000,
+            }) if worker_id == wid
+        ));
+
+        // When the control channel is closed, capabilities still updates so next Register carries it.
+        drop(ctrl_rx);
+        let recovered = GpuFreeMemoryProbeOutcome::Reading(GpuFreeMemorySample {
+            card_free_mb: 14_500,
+            card_total_mb: 16_384,
+            engine_held_mb: 0,
+        });
+        apply_idle_gpu_memory_poll(
+            &mut monitor,
+            &mut caps,
+            wid,
+            true,
+            t0 + Duration::from_secs(120),
+            recovered,
+            &ctrl_tx,
+        );
+        apply_idle_gpu_memory_poll(
+            &mut monitor,
+            &mut caps,
+            wid,
+            true,
+            t0 + Duration::from_secs(150),
+            recovered,
+            &ctrl_tx,
+        );
+        assert_eq!(monitor.reported_vram_mb(), Some(14_500));
+        assert_eq!(caps.vram_mb, Some(14_500));
     }
 }

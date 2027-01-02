@@ -2341,6 +2341,9 @@ impl WorkerClient {
         session: &Session,
     ) {
         let is_idle = self.active_task_table.read().await.is_empty();
+        let negotiated_gpu_memory = self
+            .negotiated_features()
+            .contains(ProtocolCapabilities::GPU_MEMORY);
         let Some(monitor) = self.gpu_memory_monitor.as_mut() else {
             return;
         };
@@ -2351,52 +2354,15 @@ impl WorkerClient {
         let Ok(outcome) = res else {
             return;
         };
-        match monitor.observe_idle(tokio::time::Instant::now(), outcome) {
-            crate::gpu_memory::GpuMemoryDecision::NoChange => {
-                if monitor.take_ambiguous_warning_needed() {
-                    warn!(
-                        worker_id = %worker_id,
-                        "Multiple NVIDIA GPUs detected and adapter name did not uniquely match one; keeping initial VRAM figure"
-                    );
-                }
-            }
-            crate::gpu_memory::GpuMemoryDecision::DisabledAfterFailures { failures, kept_mb } => {
-                warn!(
-                    worker_id = %worker_id,
-                    consecutive_failures = failures,
-                    kept_vram_mb = kept_mb,
-                    "Live GPU free-memory probe failed repeatedly; stopping live VRAM polling and keeping start value"
-                );
-            }
-            crate::gpu_memory::GpuMemoryDecision::Report { old_mb, new_mb } => {
-                self.capabilities.vram_mb = Some(new_mb);
-                if self
-                    .negotiated_features()
-                    .contains(ProtocolCapabilities::GPU_MEMORY)
-                {
-                    let msg = WorkerMessage::GpuMemory {
-                        worker_id,
-                        free_mb: new_mb,
-                    };
-                    if let Err(err) = session.control_tx.try_send(msg) {
-                        warn!(
-                            worker_id = %worker_id,
-                            old_vram_mb = old_mb,
-                            new_vram_mb = new_mb,
-                            error = %err,
-                            "Could not enqueue GpuMemory update on control channel"
-                        );
-                    } else {
-                        info!(
-                            worker_id = %worker_id,
-                            old_vram_mb = old_mb,
-                            new_vram_mb = new_mb,
-                            "Idle GPU free memory changed by more than 1 GiB for 30 s; sent GpuMemory update"
-                        );
-                    }
-                }
-            }
-        }
+        crate::gpu_memory::apply_idle_gpu_memory_poll(
+            monitor,
+            &mut self.capabilities,
+            worker_id,
+            negotiated_gpu_memory,
+            tokio::time::Instant::now(),
+            outcome,
+            &session.control_tx,
+        );
     }
 
     /// The event loop of one registered connection: reacts to the Master's frames, watches for a
