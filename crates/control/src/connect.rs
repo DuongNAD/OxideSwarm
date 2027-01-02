@@ -1059,6 +1059,14 @@ fn combine_route_errors(
     second_label: &str,
     second_err: GridError,
 ) -> GridError {
+    // Only surface a pre-authentication version refusal once EVERY configured route has failed,
+    // so a stranger on the home LAN address can never block the pinned P2P route (design 0130 CT2).
+    if matches!(first_err, GridError::IncompatibleVersion(_)) {
+        return first_err;
+    }
+    if matches!(second_err, GridError::IncompatibleVersion(_)) {
+        return second_err;
+    }
     match second_err {
         GridError::ConnectionFailed(detail) => GridError::ConnectionFailed(format!(
             "{first_label} failed ({first_err}); {second_label} also failed ({detail})"
@@ -1129,9 +1137,6 @@ pub async fn connect_control_target_with_preference(
             .await
             {
                 Ok(ok) => Ok(ok),
-                Err(p2p_err) if matches!(p2p_err, GridError::IncompatibleVersion(_)) => {
-                    Err(p2p_err)
-                }
                 Err(p2p_err) => {
                     info!(
                         lan_addr = %lan_addr,
@@ -1165,7 +1170,6 @@ pub async fn connect_control_target_with_preference(
             let lan_early_err = tokio::select! {
                 res = &mut lan_fut => match res {
                     Ok(ok) => return Ok(ok),
-                    Err(err) if matches!(err, GridError::IncompatibleVersion(_)) => return Err(err),
                     Err(err) => Some(err),
                 },
                 () = &mut head_start => None,
@@ -1205,18 +1209,12 @@ pub async fn connect_control_target_with_preference(
             tokio::select! {
                 lan_res = &mut lan_fut => match lan_res {
                     Ok(ok) => Ok(ok),
-                    Err(lan_err) if matches!(lan_err, GridError::IncompatibleVersion(_)) => {
-                        Err(lan_err)
-                    }
                     Err(lan_err) => p2p_fut.await.map_err(|p2p_err| {
                         combine_route_errors(&format!("LAN ({lan_addr})"), lan_err, "P2P", p2p_err)
                     }),
                 },
                 p2p_res = &mut p2p_fut => match p2p_res {
                     Ok(ok) => Ok(ok),
-                    Err(p2p_err) if matches!(p2p_err, GridError::IncompatibleVersion(_)) => {
-                        Err(p2p_err)
-                    }
                     Err(p2p_err) => lan_fut.await.map_err(|lan_err| {
                         combine_route_errors("P2P", p2p_err, &format!("LAN ({lan_addr})"), lan_err)
                     }),

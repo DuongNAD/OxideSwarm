@@ -188,15 +188,14 @@ pub fn unlock_session_json(
             .unwrap_or_else(|e| e.into_inner())
             .replace(client);
         if let Some(old) = prev {
-            if let Ok(rt) = runtime() {
-                rt.block_on(old.close_connection());
-            }
+            old.cancel();
         }
         encode_ok(&identity, None)
     })
 }
 
-/// Closes any cached connection and wipes the in-memory `ControlClient` immediately (D3).
+/// Cancels any in-flight request immediately and wipes the in-memory `ControlClient` without
+/// blocking (design 0130 D3 / CT2).
 pub fn clear_session() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let prev = CONTROL_SESSION
@@ -204,11 +203,23 @@ pub fn clear_session() {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(client) = prev {
-            if let Ok(rt) = runtime() {
-                rt.block_on(client.close_connection());
-            }
+            client.cancel();
         }
     }));
+}
+
+/// Drops the cached connection and forgets the remembered route while keeping the unlocked
+/// session intact (called when the OS reports a network change, design 0130a). Never blocks on a
+/// stalled request.
+pub fn reset_connection_json() -> String {
+    catch_json_panic(|| {
+        let client = match current_client() {
+            Ok(c) => c,
+            Err(msg) => return encode_err("not_unlocked", &msg, None),
+        };
+        client.reset_connection();
+        encode_ok(&serde_json::json!({ "reset": true }), None)
+    })
 }
 
 pub fn update_target_json(
@@ -222,12 +233,7 @@ pub fn update_target_json(
             Err(msg) => return encode_err("not_unlocked", &msg, None),
         };
         match client.update_target_addresses(lan_addr, p2p_ticket, relay_url) {
-            Ok(()) => {
-                if let Ok(rt) = runtime() {
-                    rt.block_on(client.close_connection());
-                }
-                encode_ok(&serde_json::json!({ "updated": true }), None)
-            }
+            Ok(()) => encode_ok(&serde_json::json!({ "updated": true }), None),
             Err(e) => encode_err(classify_error(&e), &e.to_string(), None),
         }
     })
@@ -435,15 +441,21 @@ pub fn poll_enroll_json() -> String {
 
 pub fn cancel_enroll_json() -> String {
     catch_json_panic(|| {
-        if let Some(session) = ENROLL_SESSION
+        let final_state = ENROLL_SESSION
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-        {
-            session.cancel();
-        }
-        encode_ok(&EnrollState::Cancelled, None)
+            .map_or(EnrollState::Cancelled, |session| session.cancel());
+        encode_ok(&final_state, None)
     })
+}
+
+/// Helper used by tests and golden envelope checks to serialize any `OkEnvelope`.
+pub fn encode_ok_for_testing<T: serde::Serialize>(
+    data: &T,
+    meta: Option<&ControlCallMeta>,
+) -> String {
+    encode_ok(data, meta)
 }
 
 /// Helper used by tests to serialize a [`ControlError`] with the exact JNI error envelope.
@@ -605,6 +617,18 @@ pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nat
         Ok(()) => JNI_TRUE,
         Err(_) => JNI_FALSE,
     }
+}
+
+// LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "system" fn Java_com_oxideswarm_control_bridge_OxideControlBridge_nativeResetConnection<
+    'local,
+>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    jni_json_entry(&mut env, |_| Ok(reset_connection_json()))
 }
 
 // LV-4: JNI C ABI export requires an unmangled symbol (`unsafe_code`).

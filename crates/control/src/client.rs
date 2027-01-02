@@ -38,8 +38,14 @@ use crate::types::{
     RenameOutcome, RevokeOutcome, WorkerInfoData,
 };
 
-/// Maximum wait for a single RPC reply after the connection and `Hello` check succeed.
-pub const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum wait for a read-only control RPC reply (design 0130 CT2).
+pub const CONTROL_READ_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum wait for a mutating control RPC reply (design 0130 CT2).
+pub const CONTROL_MUTATE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Backwards-compatible alias for [`CONTROL_MUTATE_RPC_TIMEOUT`].
+pub const CONTROL_RPC_TIMEOUT: Duration = CONTROL_MUTATE_RPC_TIMEOUT;
 
 /// Idle duration after which a cached control connection is closed automatically (design 0130 D4).
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -117,6 +123,8 @@ pub struct ControlClient {
     preferred_route: Arc<Mutex<Option<ConnectionKind>>>,
     conn: Arc<tokio::sync::Mutex<Option<CachedConnection>>>,
     idle_gen: Arc<AtomicU64>,
+    cancel_tx: watch::Sender<bool>,
+    reset_tx: watch::Sender<u64>,
     node_key: NodeKeypair,
     lan_head_start: Duration,
     idle_timeout: Duration,
@@ -149,11 +157,15 @@ impl ControlClient {
                 "ControlClient requires at least a LAN address or a P2P ticket".into(),
             ));
         }
+        let (cancel_tx, _) = watch::channel(false);
+        let (reset_tx, _) = watch::channel(0u64);
         Ok(Self {
             target: Arc::new(Mutex::new(target)),
             preferred_route: Arc::new(Mutex::new(None)),
             conn: Arc::new(tokio::sync::Mutex::new(None)),
             idle_gen: Arc::new(AtomicU64::new(0)),
+            cancel_tx,
+            reset_tx,
             node_key,
             lan_head_start: DEFAULT_LAN_HEAD_START,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
@@ -197,16 +209,47 @@ impl ControlClient {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Closes any cached persistent connection immediately (e.g. when locking the app or changing
-    /// targets).
+    /// Closes any cached persistent connection immediately (e.g. in tests or graceful teardown).
     pub async fn close_connection(&self) {
         self.idle_gen.fetch_add(1, Ordering::SeqCst);
         let mut slot = self.conn.lock().await;
         *slot = None;
     }
 
+    /// Cancels this session immediately without waiting for any in-flight request (design 0130
+    /// D3 / CT2). Every running or queued RPC aborts at once with [`ControlErrorKind::NotUnlocked`]
+    /// and drops its connection and handle.
+    pub fn cancel(&self) {
+        let _ = self.cancel_tx.send(true);
+        self.idle_gen.fetch_add(1, Ordering::SeqCst);
+        *self
+            .preferred_route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Ok(mut slot) = self.conn.try_lock() {
+            *slot = None;
+        }
+    }
+
+    /// Drops the cached connection and forgets the remembered route without locking the session
+    /// (called on OS network change such as Wi-Fi -> mobile, design 0130a). Never blocks on a
+    /// stalled request: any in-flight RPC on the dead socket aborts immediately with
+    /// [`ControlErrorKind::ConnectionFailed`].
+    pub fn reset_connection(&self) {
+        self.idle_gen.fetch_add(1, Ordering::SeqCst);
+        *self
+            .preferred_route
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.reset_tx.send_modify(|g| *g = g.wrapping_add(1));
+        if let Ok(mut slot) = self.conn.try_lock() {
+            *slot = None;
+        }
+    }
+
     /// Replaces the mutable LAN address, P2P ticket, and/or relay URL while keeping the pinned
-    /// `master_key`. Forgets the remembered route and drops any cached connection.
+    /// `master_key`. Forgets the remembered route and drops/interrupts any cached connection
+    /// without blocking on a stalled request.
     pub fn update_target_addresses(
         &self,
         lan_addr: Option<String>,
@@ -226,14 +269,7 @@ impl ControlClient {
             guard.p2p_ticket = p2p_ticket.filter(|s| !s.trim().is_empty());
             guard.relay_url = relay_url.filter(|s| !s.trim().is_empty());
         }
-        *self
-            .preferred_route
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.idle_gen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut slot) = self.conn.try_lock() {
-            *slot = None;
-        }
+        self.reset_connection();
         Ok(())
     }
 
@@ -339,11 +375,58 @@ impl ControlClient {
         msg: &ClientMessage,
         parse: impl FnOnce(ClientResponse, &ControlCallMeta) -> GridResult<T>,
     ) -> ControlResult<ControlOutcome<T>> {
-        let mut slot = self.conn.lock().await;
+        let mut cancel_rx = self.cancel_tx.subscribe();
+        if *cancel_rx.borrow() {
+            return Err(ControlError::new(
+                ControlErrorKind::NotUnlocked,
+                "control session is locked; unlock with device key first",
+            ));
+        }
+        let mut reset_rx = self.reset_tx.subscribe();
+        let _ = reset_rx.borrow_and_update();
+
+        let mut slot = tokio::select! {
+            biased;
+            () = wait_session_cancelled(&mut cancel_rx) => {
+                return Err(ControlError::new(
+                    ControlErrorKind::NotUnlocked,
+                    "control session is locked; unlock with device key first",
+                ));
+            }
+            guard = self.conn.lock() => guard,
+        };
+        if *cancel_rx.borrow() {
+            *slot = None;
+            return Err(ControlError::new(
+                ControlErrorKind::NotUnlocked,
+                "control session is locked; unlock with device key first",
+            ));
+        }
         let mut parse_opt = Some(parse);
+        let rpc_timeout = match safety {
+            RpcSafety::ReadOnly => CONTROL_READ_RPC_TIMEOUT,
+            RpcSafety::Mutating => CONTROL_MUTATE_RPC_TIMEOUT,
+        };
 
         for attempt in 0..=1u8 {
-            let (reused, connect_handover) = self.ensure_connected(&mut slot).await?;
+            let (reused, connect_handover) = tokio::select! {
+                biased;
+                () = wait_session_cancelled(&mut cancel_rx) => {
+                    *slot = None;
+                    return Err(ControlError::new(
+                        ControlErrorKind::NotUnlocked,
+                        "control session is locked; unlock with device key first",
+                    ));
+                }
+                () = wait_connection_reset(&mut reset_rx) => {
+                    *slot = None;
+                    return Err(ControlError::new(
+                        ControlErrorKind::ConnectionFailed,
+                        "control connection reset due to network or target change",
+                    ));
+                }
+                res = self.ensure_connected(&mut slot) => res?,
+            };
             let cached = slot.as_mut().expect("connection ensured");
             let meta = ControlCallMeta {
                 via: cached.via,
@@ -351,13 +434,30 @@ impl ControlClient {
                 handover: connect_handover.clone(),
             };
 
-            let io_res = tokio::time::timeout(CONTROL_RPC_TIMEOUT, async {
-                cached.transport.send_msg(msg).await?;
-                cached.transport.recv_msg::<ClientResponse>().await
-            })
-            .await;
+            let io_outcome = tokio::select! {
+                biased;
+                () = wait_session_cancelled(&mut cancel_rx) => {
+                    *slot = None;
+                    return Err(ControlError::new(
+                        ControlErrorKind::NotUnlocked,
+                        "control session is locked; unlock with device key first",
+                    ));
+                }
+                () = wait_connection_reset(&mut reset_rx) => {
+                    *slot = None;
+                    return Err(ControlError::new(
+                        ControlErrorKind::ConnectionFailed,
+                        "control connection reset due to network or target change",
+                    )
+                    .with_handover(connect_handover));
+                }
+                res = tokio::time::timeout(rpc_timeout, async {
+                    cached.transport.send_msg(msg).await?;
+                    cached.transport.recv_msg::<ClientResponse>().await
+                }) => res,
+            };
 
-            match io_res {
+            match io_outcome {
                 Ok(Ok(Some(reply))) => {
                     cached.last_used = tokio::time::Instant::now();
                     let gen_id = self.idle_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -409,10 +509,7 @@ impl ControlClient {
                         .unwrap_or_else(|e| e.into_inner()) = None;
                     return Err(ControlError::new(
                         ControlErrorKind::Timeout,
-                        format!(
-                            "control request timed out after {}s",
-                            CONTROL_RPC_TIMEOUT.as_secs()
-                        ),
+                        format!("control request timed out after {}s", rpc_timeout.as_secs()),
                     )
                     .with_handover(connect_handover));
                 }
@@ -1067,13 +1164,35 @@ impl EnrollSession {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Cancels the background enrollment task cleanly.
-    pub fn cancel(&self) {
-        if let Ok(mut g) = self.state.lock() {
+    /// Cancels the background enrollment task cleanly and returns the authoritative final state:
+    /// if the master's approval already completed (`EnrollState::Enrolled`), returns `Enrolled`
+    /// rather than `Cancelled` so the caller does not delete an already-enrolled device key.
+    pub fn cancel(&self) -> EnrollState {
+        let final_state = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(*g, EnrollState::Connecting | EnrollState::Pending(_)) {
                 *g = EnrollState::Cancelled;
             }
-        }
+            g.clone()
+        };
         let _ = self.cancel_tx.send(true);
+        final_state
+    }
+}
+
+async fn wait_session_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_connection_reset(rx: &mut watch::Receiver<u64>) {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }

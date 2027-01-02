@@ -776,3 +776,189 @@ async fn ct2_finding2_mutating_approve_sent_once_when_connection_breaks() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn ct2_point1_instant_cancel_interrupts_stalled_master_with_not_unlocked() {
+    let master_kp = NodeKeypair::generate().unwrap();
+    let master_pub = *master_kp.public_key();
+    let phone_kp = NodeKeypair::generate().unwrap();
+
+    // Master accepts TCP and never replies.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let accepted_notify = Arc::new(Notify::new());
+    let accepted_notify_task = Arc::clone(&accepted_notify);
+    let stalled_server = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            accepted_notify_task.notify_one();
+            std::future::pending::<()>().await;
+        }
+    });
+
+    let client = ControlClient::new(
+        ControlTarget {
+            lan_addr: Some(addr),
+            p2p_ticket: None,
+            master_key: master_pub,
+            relay_url: None,
+        },
+        phone_kp,
+    )
+    .unwrap();
+
+    let accept_wait = accepted_notify.notified();
+    let call_client = client.clone();
+    let call_task = tokio::spawn(async move { call_client.cluster_status().await });
+
+    // Once the stalled master has accepted the TCP stream, cancel the session immediately.
+    accept_wait.await;
+    client.cancel();
+
+    let err = call_task.await.unwrap().unwrap_err();
+    assert_eq!(err.kind, ControlErrorKind::NotUnlocked);
+    stalled_server.abort();
+}
+
+#[tokio::test]
+async fn ct2_point2_stranger_version_refusal_on_lan_does_not_block_p2p() {
+    set_client_p2p_minimal_preset_for_testing(true);
+
+    let dir = tempfile::tempdir().unwrap();
+    let master_kp = NodeKeypair::generate().unwrap();
+    let master_pub = *master_kp.public_key();
+    let phone_kp = NodeKeypair::generate().unwrap();
+    let members = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+    members
+        .ensure_local_host_admin(*phone_kp.public_key(), "phone", true)
+        .unwrap();
+
+    let master = spawn_v3_master(dir.path(), master_kp, members, true).await;
+    let p2p_ticket = master
+        .p2p_ticket()
+        .map(str::to_string)
+        .expect("master with_p2p(true) must publish a ticket");
+
+    // Fake stranger on the LAN address sends a pre-authentication v3 REJECT naming an
+    // incompatible protocol version without ever proving the pinned master key.
+    let fake_lan = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_lan_addr = fake_lan.local_addr().unwrap().to_string();
+    let fake_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = fake_lan.accept().await {
+            tokio::spawn(async move {
+                let mut t = MessageTransport::new(stream);
+                let _ = rusty_grid_core::cluster_auth::recv_auth_frame(&mut t).await;
+                let _ = rusty_grid_core::cluster_auth::send_reject(
+                    &mut t,
+                    "Incompatible protocol version 12 from client (supported: 99..=99)",
+                )
+                .await;
+            });
+        }
+    });
+
+    // With both fake LAN and real P2P configured, P2P must still be tried and succeed!
+    let client = ControlClient::new(
+        ControlTarget {
+            lan_addr: Some(fake_lan_addr.clone()),
+            p2p_ticket: Some(p2p_ticket),
+            master_key: master_pub,
+            relay_url: None,
+        },
+        phone_kp.clone(),
+    )
+    .unwrap();
+    let res = client.cluster_status().await.unwrap();
+    assert_eq!(res.meta.via, ConnectionKind::P2p);
+
+    // When ONLY the fake LAN route exists (every configured route fails), surface IncompatibleVersion.
+    let lan_only = ControlClient::new(
+        ControlTarget {
+            lan_addr: Some(fake_lan_addr),
+            p2p_ticket: None,
+            master_key: master_pub,
+            relay_url: None,
+        },
+        phone_kp,
+    )
+    .unwrap();
+    let err = lan_only.cluster_status().await.unwrap_err();
+    assert_eq!(err.kind, ControlErrorKind::IncompatibleVersion);
+
+    fake_task.abort();
+    let _ = master.shutdown();
+}
+
+#[tokio::test]
+async fn ct2_point4_reset_connection_drops_route_and_interrupts_stalled_call_without_locking() {
+    assert_eq!(
+        rusty_grid_control::CONTROL_READ_RPC_TIMEOUT,
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        rusty_grid_control::CONTROL_MUTATE_RPC_TIMEOUT,
+        Duration::from_secs(15)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let master_kp = NodeKeypair::generate().unwrap();
+    let master_pub = *master_kp.public_key();
+    let phone_kp = NodeKeypair::generate().unwrap();
+    let members = MemberStore::load_from_dir(Some(dir.path())).unwrap();
+    members
+        .ensure_local_host_admin(*phone_kp.public_key(), "phone", true)
+        .unwrap();
+
+    let master = spawn_v3_master(dir.path(), master_kp, members, false).await;
+    let real_addr = master.server_addr().to_string();
+
+    // Start connected to a stalled listener, interrupt with reset_connection, then repoint to real master.
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = stalled.local_addr().unwrap().to_string();
+    let accepted = Arc::new(Notify::new());
+    let accepted_task = Arc::clone(&accepted);
+    let stalled_task = tokio::spawn(async move {
+        if let Ok((_stream, _)) = stalled.accept().await {
+            accepted_task.notify_one();
+            std::future::pending::<()>().await;
+        }
+    });
+
+    let client = ControlClient::new(
+        ControlTarget {
+            lan_addr: Some(stalled_addr),
+            p2p_ticket: None,
+            master_key: master_pub,
+            relay_url: None,
+        },
+        phone_kp,
+    )
+    .unwrap();
+
+    let wait_accept = accepted.notified();
+    let c2 = client.clone();
+    let stalled_call = tokio::spawn(async move { c2.cluster_status().await });
+    wait_accept.await;
+
+    // Network change reset interrupts the stalled call immediately without locking the session.
+    client.reset_connection();
+    let err = stalled_call.await.unwrap().unwrap_err();
+    assert_eq!(err.kind, ControlErrorKind::ConnectionFailed);
+    assert_eq!(client.preferred_route(), None);
+
+    // Session is still unlocked and succeeds after updating target addresses.
+    client
+        .update_target_addresses(Some(real_addr), None, None)
+        .unwrap();
+    let ok = client.cluster_status().await.unwrap();
+    assert_eq!(ok.meta.via, ConnectionKind::Lan);
+    assert_eq!(client.preferred_route(), Some(ConnectionKind::Lan));
+
+    // Resetting while idle drops the remembered route while keeping the session unlocked.
+    client.reset_connection();
+    assert_eq!(client.preferred_route(), None);
+    let ok2 = client.cluster_status().await.unwrap();
+    assert_eq!(ok2.meta.via, ConnectionKind::Lan);
+
+    stalled_task.abort();
+    let _ = master.shutdown();
+}

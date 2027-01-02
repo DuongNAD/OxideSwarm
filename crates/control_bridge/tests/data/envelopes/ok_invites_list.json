@@ -1,0 +1,1 @@
+{"ok":true,"data":[{"invite_id":"0102030405060708","roles":["worker"],"uses_remaining":1,"max_uses":1,"expires_at":1767229200,"require_approval":true,"revoked":false}],"meta":{"via":"lan","connected_addr":"192.0.2.10:8088"}}

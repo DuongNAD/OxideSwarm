@@ -1,0 +1,1 @@
+{"ok":false,"error_kind":"refused","message":"only admin members can list members","handover":{"old_master_addr":"192.0.2.10:8088","new_master_addr":"192.0.2.20:8088","epoch":2,"all_addrs":["192.0.2.20:8088","iroh://sample-ticket"]}}

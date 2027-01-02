@@ -19,7 +19,8 @@ pub mod types;
 
 pub use client::{
     derive_device_identity, enroll_with_invite, generate_device_keypair, parse_invite_token,
-    ControlClient, EnrollSession, DEFAULT_IDLE_TIMEOUT,
+    ControlClient, EnrollSession, CONTROL_MUTATE_RPC_TIMEOUT, CONTROL_READ_RPC_TIMEOUT,
+    DEFAULT_IDLE_TIMEOUT,
 };
 pub use connect::DEFAULT_LAN_HEAD_START;
 pub use handover::{
